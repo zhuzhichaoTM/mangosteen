@@ -351,7 +351,9 @@ fn default_llama_server_sha256() -> String {
 /// 需要回退旧版 llama.cpp 包的老 GPU 型号（CUDA 13.2 包不兼容）。
 pub fn is_legacy_gpu(gpu_model: &str) -> bool {
     let m = gpu_model.to_ascii_lowercase();
-    m.contains("p40") || m.contains("v100s")
+    // P40 变体：P40 / P40_24G / P40-PCIE / Tesla P40 等
+    // V100S 变体：V100S / V100S-PCIE / Tesla V100S 等
+    m.contains("p40") || m.contains("v100s") || m.contains("v100")
 }
 
 fn default_github_proxy() -> String {
