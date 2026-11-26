@@ -616,7 +616,9 @@ impl<T: Transport> CompshareDriver<T> {
                         gpu_type: item.name.clone(),
                         machine_type: self.config.machine_type.clone(),
                         cpu_platform: self.config.cpu_platform.clone(),
-                        image_id: self.config.image_id.clone(),
+                        // 镜像按 GPU 型号选择（2026-11-26 用户裁决）：
+                        // P40/V100S 用旧镜像 compshareImage-1k99rzcvdg6j
+                        image_id: image_id_for_gpu(&self.config.image_id, &item.name),
                         charge_type: self.config.charge_type.clone(),
                         disk_type: self.config.disk_type.clone(),
                         disk_size_gb: self.config.disk_size_gb,
@@ -672,7 +674,7 @@ impl<T: Transport> CompshareDriver<T> {
                     cpu,
                     memory_gb,
                     price.as_ref(),
-                    &self.config.image_id,
+                    &image_id_for_gpu(&self.config.image_id, &item.name),
                     stock,
                 ) {
                     // 打区域标签（2026-11-26）：UI 展示 region/zone
