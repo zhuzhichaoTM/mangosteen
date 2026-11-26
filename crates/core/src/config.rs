@@ -340,7 +340,7 @@ pub const LLAMA_SERVER_URL_LEGACY_GPU: &str =
 
 fn default_llama_server_sha256() -> String {
     // llama-server-cuda-13.2-allnvidia.tar.gz SHA256（2026-11-25 用户提供）
-    "04241d33621ed0fe5c88bcfb5ddd5c516155bb139cf7cfa107ec394b71e7df6e".to_string()
+    "01f568debed94033fce608ec1875b722993069ecf569801225d228639cdedb86".to_string()
 }
 
 /// 需要回退旧版 llama.cpp 包的老 GPU 型号（CUDA 13.2 包不兼容）。
