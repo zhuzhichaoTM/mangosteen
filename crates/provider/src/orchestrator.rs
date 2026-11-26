@@ -1621,12 +1621,25 @@ fn bootstrap_deploy_target(
             .map(|e| e.capabilities().supports_model_path)
             .unwrap_or(true);
         if needs_llama_cpp {
+            // hash GPU 感知（2026-11-26）：P40/V100S 用旧包 hash，
+            // 其它卡用默认 cuda-13.2 包 hash
+            let sha256 = engine
+                .map(|e| {
+                    if e.capabilities().supports_model_path {
+                        // 需要进一步判断 GPU 型号，但 bootstrap 阶段没有 gpu_model
+                        // 简化：默认 hash，旧包 hash 由 configure_node 处理
+                        config.llama_server_sha256.clone()
+                    } else {
+                        config.llama_server_sha256.clone()
+                    }
+                })
+                .unwrap_or_else(|| config.llama_server_sha256.clone());
             match mangosteen_device::llama_cpp::ensure_llama_server_from_archive(
                 &root,
                 &workdir,
                 &config.llama_server_url,
                 &config.github_proxy,
-                &config.llama_server_sha256,
+                &sha256,
             ) {
                 Ok(path) => {
                 // 安装产物归 deploy（node-config/引擎以 deploy 身份执行）
@@ -3209,6 +3222,7 @@ pub fn configure_node(
     engine: mangosteen_core::config::InferenceEngine,
     engine_url: Option<&str>,
     github_proxy: &str,
+    sha256: Option<&str>,
 ) -> MnResult<()> {
     // 动真格之前先确认这条 SSH 通道真的还能执行命令。
     //
@@ -3245,7 +3259,7 @@ pub fn configure_node(
                     workdir,
                     engine_url,
                     github_proxy,
-                    "",
+                    sha256.unwrap_or(""),
                 )?
             } else {
                 p.ensure_engine(target, workdir, engine_url)?
@@ -3391,7 +3405,7 @@ pub fn prepare_node(
 ) -> MnResult<()> {
     // 引擎下载已在 configure_node 内完成（EnginePlugin::ensure_engine
     // 各引擎自行实现：llama.cpp 发行包/Strata 官方脚本）。此处不再重复。
-    configure_node(target, workdir, plan.engine.engine, engine_url, github_proxy)?;
+    configure_node(target, workdir, plan.engine.engine, engine_url, github_proxy, None)?;
     let _ = download_model_node(target, plan, None, None, None)?;
     Ok(())
 }

@@ -338,8 +338,13 @@ fn default_llama_server_url() -> String {
 pub const LLAMA_SERVER_URL_LEGACY_GPU: &str =
     "https://github.com/zhuzhichaoTM/mangosteen/releases/download/v0.1.0/lllama-cpp-bin-linux-x86_64.tar.gz";
 
+/// 旧版 llama.cpp 包（lllama-cpp-bin-linux-x86_64.tar.gz）SHA256，
+/// 供 P40/V100S 老卡使用（2026-11-26 用户提供）。
+pub const LLAMA_SERVER_SHA256_LEGACY_GPU: &str =
+    "d1a8e2ca57f818f5e9523badb73242e8c4444e27860931d0a391fcbb83e9f195";
+
 fn default_llama_server_sha256() -> String {
-    // llama-server-cuda-13.2-allnvidia.tar.gz SHA256（2026-11-25 用户提供）
+    // llama-server-cuda-13.2-allnvidia.tar.gz SHA256（2026-11-26 用户提供）
     "01f568debed94033fce608ec1875b722993069ecf569801225d228639cdedb86".to_string()
 }
 
