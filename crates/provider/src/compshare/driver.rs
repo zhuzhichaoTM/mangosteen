@@ -586,59 +586,16 @@ impl<T: Transport> CompshareDriver<T> {
         self.client.delete_stop_scheduler(id, &project_id)?;
         Ok(())
     }
-}
 
-impl<T: Transport> ProviderDriver for CompshareDriver<T> {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn display_name(&self) -> &str {
-        "优云智算（Compshare）"
-    }
-
-    fn capabilities(&self) -> DriverCapabilities {
-        DriverCapabilities {
-            on_demand_create: true,
-            stop_start: true,
-            price_query: true,
-            // 厂商提供公网 IP，但推理端口需自行放通防火墙；
-            // 默认仍走 SSH 隧道，避免依赖用户手工配置安全组
-            public_inference_url: false,
-            custom_image: true,
-            gpu_models: [
-                "4090", "4090_48G", "5090", "3090", "3080Ti", "2080Ti", "2080", "A100", "A800",
-                "H20", "P40", "V100S",
-            ]
-            .iter()
-            .map(|c| mapping::normalize_gpu_model(c))
-            .collect(),
-        }
-    }
-
-    /// 列出可创建规格：机型表 × 库存检查 × 价格查询。
-    ///
-    /// 调用量控制：每个 GPU 型号 1 次库存检查 + 每个候选 1 次价格查询，
-    /// 价格查询总量受 `max_price_queries` 限制（默认 10）。
-    ///
-    /// ## 库存检查并发化（2026-11-17）
-    ///
-    /// 原为逐型号串行：6 个型号 × 单次 ~1-2s = 6-12s 墙钟，期间占着
-    /// 部署主流程。现在用 `thread::scope` 并发发起全部型号的
-    /// `check_capacity`（scoped 线程借用 &self.client，无需 'static），
-    /// 墙钟降到最慢一次调用的时长。调用总量不变（仍是每型号 1 次），
-    /// 厂商限频按次数计算而非并发数，且 6 个并发远低于常见 QPS 阈值。
-    fn list_available_specs(&self) -> MnResult<Vec<AvailableSpec>> {
-        // P3 缓存（2026-11-21）：60s TTL 内直接返回缓存，避免重复查询
-        // 厂商 API（available_types + check_capacity + price_detail 多次
-        // 往返，10-30s）。UI「云端搜索」每次打开弹窗都触发 preview。
-        const CACHE_TTL: Duration = Duration::from_secs(60);
-        if let Some((ts, cached)) = self.spec_cache.lock().unwrap().as_ref() {
-            if ts.elapsed() < CACHE_TTL {
-                return Ok(cached.clone());
-            }
-        }
-        let types = self.client.available_types()?;
+    /// 单区域 specs 查询（内部方法，供 list_available_specs 多区域循环调用）。
+    /// `client` 为 scoped client（region/zone 已绑定），`region`/`zone` 用于打标签。
+    fn list_available_specs_for_zone(
+        &self,
+        client: &CompshareClient<&T>,
+        region: &str,
+        zone: &str,
+    ) -> MnResult<Vec<AvailableSpec>> {
+        let types = client.available_types()?;
         let mut out = Vec::new();
         let mut price_budget = self.config.max_price_queries;
 
@@ -654,7 +611,7 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
             let handles: Vec<_> = candidates
                 .iter()
                 .map(|item| {
-                    let client = &self.client;
+                    let client = client;
                     let capacity_req = CapacityRequest {
                         gpu_type: item.name.clone(),
                         machine_type: self.config.machine_type.clone(),
@@ -708,7 +665,7 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
                     None
                 };
 
-                if let Some(spec) = mapping::to_available_spec(
+                if let Some(mut spec) = mapping::to_available_spec(
                     item,
                     size.gpu,
                     cpu,
@@ -717,13 +674,98 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
                     &self.config.image_id,
                     stock,
                 ) {
+                    // 打区域标签（2026-11-26）：UI 展示 region/zone
+                    spec.region = region.to_string();
+                    spec.extra.insert("zone".to_string(), zone.to_string());
                     out.push(spec);
                 }
             }
         }
-        *self.spec_cache.lock().unwrap() = Some((Instant::now(), out.clone()));
         Ok(out)
     }
+}
+
+
+impl<T: Transport> ProviderDriver for CompshareDriver<T> {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn display_name(&self) -> &str {
+        "优云智算（Compshare）"
+    }
+
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            on_demand_create: true,
+            stop_start: true,
+            price_query: true,
+            // 厂商提供公网 IP，但推理端口需自行放通防火墙；
+            // 默认仍走 SSH 隧道，避免依赖用户手工配置安全组
+            public_inference_url: false,
+            custom_image: true,
+            gpu_models: [
+                "4090", "4090_48G", "5090", "3090", "3080Ti", "2080Ti", "2080", "A100", "A800",
+                "H20", "P40", "V100S",
+            ]
+            .iter()
+            .map(|c| mapping::normalize_gpu_model(c))
+            .collect(),
+        }
+    }
+
+    /// 列出可创建规格：机型表 × 库存检查 × 价格查询。
+    ///
+    /// 调用量控制：每个 GPU 型号 1 次库存检查 + 每个候选 1 次价格查询，
+    /// 价格查询总量受 `max_price_queries` 限制（默认 10）。
+    ///
+    /// ## 库存检查并发化（2026-11-17）
+    ///
+    /// 原为逐型号串行：6 个型号 × 单次 ~1-2s = 6-12s 墙钟，期间占着
+    /// 部署主流程。现在用 `thread::scope` 并发发起全部型号的
+    /// `check_capacity`（scoped 线程借用 &self.client，无需 'static），
+    /// 墙钟降到最慢一次调用的时长。调用总量不变（仍是每型号 1 次），
+    /// 厂商限频按次数计算而非并发数，且 6 个并发远低于常见 QPS 阈值。
+    fn list_available_specs(&self) -> MnResult<Vec<AvailableSpec>> {
+        // P3 缓存（2026-11-21）：60s TTL 内直接返回缓存，避免重复查询
+        // 厂商 API（available_types + check_capacity + price_detail 多次
+        // 往返，10-30s）。UI「云端搜索」每次打开弹窗都触发 preview。
+        const CACHE_TTL: Duration = Duration::from_secs(60);
+        if let Some((ts, cached)) = self.spec_cache.lock().unwrap().as_ref() {
+            if ts.elapsed() < CACHE_TTL {
+                return Ok(cached.clone());
+            }
+        }
+
+        // 多区域查询（2026-11-26 用户裁决）：遍历所有可用区，
+        // 每个区域独立查询 specs 并打上 region/zone 标签。
+        // compshare 支持 5 个区域（华北二A/华东/华南/西南/华北），
+        // 当前只查配置 region 会漏掉其它区域的可用规格。
+        let zones = self.client.zones()?;
+        let mut all_specs = Vec::new();
+        for zone_info in &zones.zones {
+            let region = zone_info.region.clone();
+            let zone = zone_info.zone.clone();
+            // 为每个区域创建 scoped client（region/zone 不同）
+            let scoped_client = match self.client.with_scope(
+                self.client.transport(),
+                region.clone(),
+                zone.clone(),
+            ) {
+                Ok(c) => c,
+                Err(_) => continue, // 该区域不可用，跳过
+            };
+            // 查询该区域的 specs（复用现有逻辑，但 client 换成 scoped）
+            if let Ok(mut specs) = self.list_available_specs_for_zone(&scoped_client, &region, &zone) {
+                all_specs.append(&mut specs);
+            }
+        }
+        // 缓存并返回
+        *self.spec_cache.lock().unwrap() = Some((Instant::now(), all_specs.clone()));
+        Ok(all_specs)
+    }
+
+
 
     fn create(&self, spec_id: &str, name: Option<&str>) -> MnResult<Instance> {
         let (gpu_type, gpu, cpu, memory_gb) = mapping::parse_spec_id(spec_id)?;
