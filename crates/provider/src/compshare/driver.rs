@@ -596,6 +596,9 @@ impl<T: Transport> CompshareDriver<T> {
         zone: &str,
     ) -> MnResult<Vec<AvailableSpec>> {
         let types = client.available_types()?;
+        eprintln!("[types-debug] region={} zone={} 可用型号: {:?}", 
+            region, zone,
+            types.types.iter().map(|t| t.name.as_str()).collect::<Vec<_>>());
         let mut out = Vec::new();
         let mut price_budget = self.config.max_price_queries;
 
@@ -658,9 +661,21 @@ impl<T: Transport> CompshareDriver<T> {
 
                 let price = if price_budget > 0 {
                     price_budget -= 1;
-                    self.price_detail(&item.name, size.gpu, cpu, memory_gb)
-                        .ok()
-                        .flatten()
+                    match self.price_detail(&item.name, size.gpu, cpu, memory_gb) {
+                        Ok(Some(p)) => {
+                            eprintln!("[price-debug] {} {}c/{}g: {:?}", item.name, cpu, memory_gb, p.charge_type);
+                            Some(p)
+                        }
+                        Ok(None) => {
+                            eprintln!("[price-debug] {} {}c/{}g: None（厂商未返回价格）", item.name, cpu, memory_gb);
+                            None
+                        }
+                        Err(e) => {
+                            eprintln!("[price-debug] {} {}c/{}g: ERROR {}", item.name, cpu, memory_gb, e);
+                            // 价格查询失败时跳过该规格（避免"未知"价格误导用户）
+                            continue;
+                        }
+                    }
                 } else {
                     None
                 };
