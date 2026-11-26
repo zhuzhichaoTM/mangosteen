@@ -1433,27 +1433,12 @@ impl Config {
             },
         );
 
-        // 内置模型配置模板：config init 直接生成，部署页下拉框开箱可用。
-        // 与 GatewayBuilder::build 的 seed_builtin_templates 同一真源
-        // （BUILTIN_TEMPLATES），seed 只补缺失槽位、不覆盖用户已改内容，
-        // 两边不会产生漂移。
-        //
-        // 主段辅助字段（display_name / source_spec / template）留空：
-        // 空值不序列化，生成的 TOML 只含 templates 段；展示端空时回落模型 ID。
-        let mut model_whitelist: BTreeMap<String, WhitelistedModel> = BTreeMap::new();
-        for (model, slot, _display, text) in crate::template::BUILTIN_TEMPLATES {
-            let entry = model_whitelist
-                .entry((*model).to_string())
-                .or_insert_with(|| WhitelistedModel {
-                    display_name: String::new(),
-                    source_spec: String::new(),
-                    template: String::new(),
-                    templates: Default::default(),
-                });
-            entry
-                .templates
-                .insert((*slot).to_string(), (*text).to_string());
-        }
+        // 内置模型配置模板：config init 不再生成 model_whitelist（2026-11-26 用户裁决）。
+        // 内置大模型配置已内置在 crates/core/src/template/ 中，
+        // 由 GatewayBuilder::build 的 seed_builtin_templates 运行时补齐
+        // （只补缺失槽位、不覆盖用户已改内容）。
+        // 生成的 config.toml 只含用户配置，内置模板不落地到配置文件。
+        let model_whitelist: BTreeMap<String, WhitelistedModel> = BTreeMap::new();
 
         Self {
             config_version: 1,
