@@ -452,12 +452,13 @@ fn pick(args: Args) -> MnResult<i32> {
         "  {}",
         output::dim("  服务商/GPU型号/地域 | 显存 | 内存 | CPU | 磁盘 | 单价 | 得分")
     );
-    for (i, c) in ranked.iter().enumerate() {
-        let price_str = if c.price_per_hour >= f64::MAX {
-            "未知".to_string()
-        } else {
-            format!("¥{:.3}/h", c.price_per_hour)
-        };
+    // 过滤掉价格未知的候选（2026-11-26 用户裁决：未知价格不显示）
+    let filtered: Vec<_> = ranked
+        .iter()
+        .filter(|c| c.price_per_hour < f64::MAX)
+        .collect();
+    for (i, c) in filtered.iter().enumerate() {
+        let price_str = format!("¥{:.3}/h", c.price_per_hour);
         let mem_str = c.memory_bytes
             .map(|b| format!("{:.1}GiB", b as f64 / (1u64 << 30) as f64))
             .unwrap_or_else(|| "--".to_string());
@@ -544,14 +545,15 @@ fn cheapest(args: Args) -> MnResult<i32> {
     println!("{}", output::bold("最便宜候选（按价格升序）："));
     println!();
 
-    let rows: Vec<Vec<String>> = ordered
+    // 过滤掉价格未知的候选（2026-11-26 用户裁决：未知价格不显示）
+    let filtered: Vec<_> = ordered
+        .iter()
+        .filter(|(_, spec)| spec.price.per_hour_cny < f64::MAX)
+        .collect();
+    let rows: Vec<Vec<String>> = filtered
         .iter()
         .map(|(provider, spec)| {
-            let price_str = if spec.price.per_hour_cny >= f64::MAX {
-                "未知".to_string()
-            } else {
-                format!("¥{:.3}/h", spec.price.per_hour_cny)
-            };
+            let price_str = format!("¥{:.3}/h", spec.price.per_hour_cny);
             vec![
                 provider.clone(),
                 spec.spec.gpu.model.clone(),
