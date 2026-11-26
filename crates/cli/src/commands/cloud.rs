@@ -448,20 +448,36 @@ fn pick(args: Args) -> MnResult<i32> {
     }
 
     println!("{}", output::dim("全部候选（按综合得分降序）："));
+    println!(
+        "  {}",
+        output::dim("  服务商/GPU型号/地域 | 显存 | 内存 | CPU | 磁盘 | 单价 | 得分")
+    );
     for (i, c) in ranked.iter().enumerate() {
         let price_str = if c.price_per_hour >= f64::MAX {
             "未知".to_string()
         } else {
             format!("¥{:.3}/h", c.price_per_hour)
         };
+        let mem_str = c.memory_bytes
+            .map(|b| format!("{:.1}GiB", b as f64 / (1u64 << 30) as f64))
+            .unwrap_or_else(|| "--".to_string());
+        let cpu_str = c.cpu_cores
+            .map(|n| format!("{}核", n))
+            .unwrap_or_else(|| "--".to_string());
+        let disk_str = c.disk_bytes
+            .map(|b| format!("{:.0}GiB", b as f64 / (1u64 << 30) as f64))
+            .unwrap_or_else(|| "--".to_string());
         println!(
-            "  {}. {}/{} [{}] {} · {:.1}GiB → {:.4}",
+            "  {}. {}/{} [{}] | {:.1}GiB | {} | {} | {} | {} | {:.4}",
             i + 1,
             c.provider,
             c.gpu_model,
             c.region,
-            price_str,
             c.vram_bytes as f64 / (1u64 << 30) as f64,
+            mem_str,
+            cpu_str,
+            disk_str,
+            price_str,
             c.score_total
         );
     }
@@ -541,6 +557,9 @@ fn cheapest(args: Args) -> MnResult<i32> {
                 spec.spec.gpu.model.clone(),
                 format!("{}x", spec.spec.gpu.count),
                 format!("{:.1} GiB", spec.spec.gpu.total_vram_bytes() as f64 / (1u64 << 30) as f64),
+                format!("{:.1} GiB", spec.spec.memory_bytes as f64 / (1u64 << 30) as f64),
+                format!("{}核", spec.spec.cpu_cores),
+                format!("{:.0} GiB", spec.spec.disk_bytes as f64 / (1u64 << 30) as f64),
                 price_str,
                 spec.region.clone(),
             ]
@@ -548,7 +567,7 @@ fn cheapest(args: Args) -> MnResult<i32> {
         .collect();
 
     output::print_table(
-        &["服务商", "GPU型号", "数量", "显存", "价格", "地域"],
+        &["服务商", "GPU型号", "数量", "显存", "内存", "CPU", "磁盘", "价格", "地域"],
         &rows,
     );
 

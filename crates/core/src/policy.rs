@@ -140,6 +140,15 @@ pub struct ScoredCandidate {
     /// 用字符串而不是枚举，是为了让 CLI 与 UI 都能原样透传。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
+    /// 内存字节数（2026-11-26 新增：pick/cheapest 展示用）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    /// CPU 核数
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<u32>,
+    /// 磁盘字节数
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_bytes: Option<u64>,
 }
 
 impl ScoredCandidate {
@@ -474,6 +483,9 @@ impl NodeSelector {
                     score_hardware: s_hw,
                     score_total: total,
                     tier: None,
+                    memory_bytes: Some(c.spec.memory_bytes),
+                    cpu_cores: Some(c.spec.cpu_cores),
+                    disk_bytes: Some(c.spec.disk_bytes),
                 }
             })
             .collect();
