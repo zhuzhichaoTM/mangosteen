@@ -1187,12 +1187,13 @@ impl Orchestrator {
         // 监听端口，再建立隧道——隧道建立即通，无空闲窗口。
         {
             let caps = cloud_plan.engine.engine.capabilities();
+            let health_path = caps.health_path;
             // 2026-11-25 修复：端口监听检测（ss）改为 curl 探测。
             // ss 输出格式因 OS 版本不同，grep 模式可能不匹配。
-            // Strata /v1/models 确认可用，改为 curl 探测（更可靠）。
+            // 健康检查路径由引擎插件决定（llama.cpp /health，Strata /v1/models）。
             let engine_port = cloud_plan.engine_port;
             let ready_probe = format!(
-                "curl -fsS --max-time 3 http://127.0.0.1:{engine_port}/v1/models >/dev/null 2>&1 && echo ready || echo not_ready"
+                "curl -fsS --max-time 3 http://127.0.0.1:{engine_port}{health_path} >/dev/null 2>&1 && echo ready || echo not_ready"
             );
             // 部署去重（2026-11-25 用户要求）：启动前检查端口是否已监听，
             // 已监听则跳过启动（模型可能已部署）。
@@ -1201,7 +1202,7 @@ impl Orchestrator {
                 .next()
                 .unwrap_or(&cloud_plan.model_path);
             let dedup_probe = format!(
-                "curl -fsS --max-time 3 http://127.0.0.1:{engine_port}/v1/models 2>/dev/null | grep -q '{model_name}' && echo already_running || echo not_running"
+                "curl -fsS --max-time 3 http://127.0.0.1:{engine_port}{health_path} 2>/dev/null | grep -q '{model_name}' && echo already_running || echo not_running"
             );
             let mut already_running = false;
             if let Ok(out) = mangosteen_engine::remote::ssh_exec(&ssh, &dedup_probe, 15) {
@@ -1400,7 +1401,8 @@ impl Orchestrator {
             DeployStage::Launching,
             StageOutcome::Done,
             format!(
-                "推理进程已就绪（/health 通过）· 节点 {}@{}",
+                "推理进程已就绪（{} 通过）· 节点 {}@{}",
+                cloud_plan.engine.engine.capabilities().health_path,
                 ssh.user, ssh.host
             ),
         );

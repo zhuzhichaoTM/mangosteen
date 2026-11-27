@@ -168,8 +168,14 @@ impl Orchestrator {
                     }
                 }
 
-                // 等待健康检查通过
-                let health = format!("http://127.0.0.1:{local_port}/health");
+                // 等待健康检查通过（引擎插件决定健康检查路径）
+                let engine = cloud_plan.engine.engine;
+                let plugin = mangosteen_engine::builtin_plugin(engine);
+                let health_url = plugin.map_or_else(
+                    || format!("http://127.0.0.1:{local_port}/health"),
+                    |p| p.health_url("127.0.0.1", local_port, cloud_plan.tls),
+                );
+                let health = health_url;
                 let timeout = Duration::from_secs(self.config().scheduler.launch_timeout_secs);
                 // safety 分支（改动点 2）：探活携带 API Key——启用
                 // --api-key-file 的 llama-server 对 /health 同样鉴权
@@ -267,16 +273,20 @@ impl Orchestrator {
         // UI 立刻显示 active——不再需要手动 restart。
         if let Ok(Some(record)) = self.state.get(id) {
             if record.status == DeploymentStatus::Ready {
-                if let Some(cloud_plan) = record.plan.cloud.as_ref() {
-                    let port = cloud_plan.local_port;
-                    let key = cloud_plan.api_key.as_deref();
-                    let active = mangosteen_platform::process::probe_http_ok_with_auth(
-                        "127.0.0.1",
-                        port,
-                        "/v1/models",
-                        key.unwrap_or(""),
-                        std::time::Duration::from_secs(3),
-                    );
+                    if let Some(cloud_plan) = record.plan.cloud.as_ref() {
+                        let port = cloud_plan.local_port;
+                        let key = cloud_plan.api_key.as_deref();
+                        // 健康检查路径由引擎插件决定
+                        let engine = cloud_plan.engine.engine;
+                        let plugin = mangosteen_engine::builtin_plugin(engine);
+                        let health_path = plugin.map_or("/health", |p| p.capabilities().health_path);
+                        let active = mangosteen_platform::process::probe_http_ok_with_auth(
+                            "127.0.0.1",
+                            port,
+                            health_path,
+                            key.unwrap_or(""),
+                            std::time::Duration::from_secs(3),
+                        );
                     let _ = self.update_run_status(id, active);
                 }
             }
@@ -1682,6 +1692,7 @@ impl Orchestrator {
                         target.port,
                         sink,
                         cloud_plan.api_key.as_deref(),
+                        cloud_plan.engine.engine,
                     ) {
                         mark_failed(&self.state, &e);
                         return Err(e);
@@ -1758,6 +1769,7 @@ impl Orchestrator {
                     ssh_port,
                     sink,
                     cloud_plan.api_key.as_deref(),
+                    cloud_plan.engine.engine,
                 ) {
                     mark_failed(&self.state, &e);
                     return Err(e);
@@ -1776,10 +1788,14 @@ impl Orchestrator {
         node_ssh_port: u16,
         sink: crate::progress::ProgressSink<'_>,
         api_key: Option<&str>,
+        engine: mangosteen_core::config::InferenceEngine,
     ) -> MnResult<()> {
         use crate::progress::{DeployStage, StageOutcome};
 
-        let health = format!("http://127.0.0.1:{local_port}/health");
+        // 健康检查路径由引擎插件决定
+        let plugin = mangosteen_engine::builtin_plugin(engine);
+        let health_path = plugin.map_or("/health", |p| p.capabilities().health_path);
+        let health = format!("http://127.0.0.1:{local_port}{health_path}");
         let timeout = Duration::from_secs(self.config().scheduler.launch_timeout_secs);
         mangosteen_engine::remote::wait_http_ready_with_key(
             &health, timeout, Duration::from_secs(2), api_key,
