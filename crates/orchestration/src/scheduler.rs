@@ -430,7 +430,6 @@ impl Scheduler {
             min_disk_bytes: required_disk,
             max_price_per_hour: req
                 .max_price_per_hour
-                .or_else(|| template_price_cap(&deploy_spec))
                 .or(self.config.max_price_per_hour),
             allowed_providers: Vec::new(),
             allowed_regions: Vec::new(),
@@ -531,7 +530,6 @@ impl Scheduler {
             engine,
             max_price_per_hour: req
                 .max_price_per_hour
-                .or_else(|| template_price_cap(&deploy_spec))
                 .or(self.config.max_price_per_hour),
             // 主链路：**远端自己下载**。设备选云端时，下载就该发生在云端——
             // 不要求本地先下一份再传上去。地址由模板决定（仓库 + 文件名），
@@ -700,21 +698,6 @@ pub(crate) fn model_file_name(model: &str) -> String {
 
 /// 模板声明的价格上限（`max_price_per_hour` 字段，元/小时）。
 ///
-/// 商用水平验证要求：Strata 这类 MoE 模型先用 ≤2 元/时 的 GPU 节点
-/// （RTX 3090/4090 竞价实例）跑通链路，再考虑放开价格上限。
-/// `None` = 未声明，沿用全局默认（scheduler.max_price_per_hour）。
-fn template_price_cap(spec: &ModelDeploySpec) -> Option<f64> {
-    // 商用水平验证：Strata 部署 ≤2 元/小时（用户指定 V100S / 2 元以下节点）
-    if spec.engine.as_deref() == Some("strata") {
-        return Some(2.0);
-    }
-    // ModelDeploySpec 目前不携带价格字段（schema 层未解析）；
-    // 预留接口——未来模板可加 `max_price_per_hour: 2.0`，
-    // 由 schema 解析进 extra_args 或新增字段，这里统一收口。
-    let _ = spec;
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
