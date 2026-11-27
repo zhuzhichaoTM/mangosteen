@@ -5,7 +5,7 @@ members = [
     "crates/platform",
     "crates/base",
     "crates/session",
-    "crates/device",
+    "crates/engine",
     "crates/provider",
     "crates/orchestration",
     "crates/gateway",
@@ -26,7 +26,7 @@ mangosteen-core = { path = "crates/core" }
 mangosteen-platform = { path = "crates/platform" }
 mangosteen-base = { path = "crates/base" }
 mangosteen-session = { path = "crates/session" }
-mangosteen-device = { path = "crates/device" }
+mangosteen-engine = { path = "crates/engine" }
 mangosteen-provider = { path = "crates/provider" }
 mangosteen-orchestration = { path = "crates/orchestration" }
 mangosteen-gateway = { path = "crates/gateway" }

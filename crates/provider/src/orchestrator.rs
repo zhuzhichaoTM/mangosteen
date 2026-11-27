@@ -64,7 +64,7 @@ pub struct Provisioned {
     /// 实际使用的本地映射端口（`None` 表示服务商直接提供了公网入口）
     pub local_port: Option<u16>,
     /// 远端连接信息（设备配置阶段拿到，启动阶段复用）。
-    pub ssh: mangosteen_device::remote::SshTarget,
+    pub ssh: mangosteen_engine::remote::SshTarget,
     /// 远端工作目录
     pub workdir: String,
 }
@@ -758,7 +758,7 @@ impl CloudOrchestrator {
         &self,
         provider: &str,
         instance_id: &str,
-    ) -> MnResult<mangosteen_device::remote::SshTarget> {
+    ) -> MnResult<mangosteen_engine::remote::SshTarget> {
         let driver = self.registry.get(provider)?;
         let inst = driver.describe(instance_id)?;
         // P0-1（2026-11-19）：不再覆盖固定密码——restore_login_credential
@@ -823,14 +823,14 @@ impl CloudOrchestrator {
         // 模型名匹配已下沉到 LlamaCppEngine::stop_by_model。
         // engine=None（旧台账/未知引擎）回落 LlamaCpp 插件（历史行为）。
         let engine = engine.unwrap_or(mangosteen_core::config::InferenceEngine::LlamaCpp);
-        let result = match mangosteen_device::plugin_for(engine) {
-            Some(p) => p.stop_by_model(&target, &self.config.remote_workdir, model_name),
-            None => mangosteen_device::llama_cpp::stop_llama_server_by_model(
-                &target,
-                &self.config.remote_workdir,
-                model_name,
-            ),
-        };
+        let plugin = mangosteen_engine::builtin_plugin(engine);
+        let result = plugin.map_or_else(
+            || {
+                // 未注册引擎：保守判断，不停止
+                Ok(())
+            },
+            |p| p.stop_by_model(&target, &self.config.remote_workdir, model_name),
+        );
         match &result {
             Ok(()) => eprintln!(
                 "[cloud] ✓ 实例 {} 模型 {} 的推理进程已停止（不影响同节点其它模型）",
@@ -876,14 +876,9 @@ impl CloudOrchestrator {
         let target = self.service_target(provider, instance_id)?;
         // 多态分发（2026-11-25）：按引擎标识查插件，调用 stop_on_port。
         let engine = engine.unwrap_or(mangosteen_core::config::InferenceEngine::LlamaCpp);
-        match mangosteen_device::plugin_for(engine) {
-            Some(p) => p.stop_on_port(&target, &self.config.remote_workdir, engine_port),
-            None => mangosteen_device::llama_cpp::stop_llama_server_on_port(
-                &target,
-                &self.config.remote_workdir,
-                Some(engine_port),
-            ),
-        }
+        let plugin = mangosteen_engine::builtin_plugin(engine);
+        let _ = plugin.map(|p| p.stop_on_port(&target, &self.config.remote_workdir, engine_port));
+        Ok(())
     }
 
     /// 检查远端**引擎端口集合**的占用情况（stop 关闭实例的判据）。
@@ -933,7 +928,7 @@ impl CloudOrchestrator {
                fi; \
              done; echo \"BUSY:$busy\""
         );
-        let out = mangosteen_device::remote::ssh_exec(&target, &script, 60)?;
+        let out = mangosteen_engine::remote::ssh_exec(&target, &script, 60)?;
         let busy = out
             .lines()
             .find_map(|l| l.trim().strip_prefix("BUSY:"))
@@ -967,13 +962,13 @@ impl CloudOrchestrator {
     ) -> MnResult<bool> {
         let target = self.service_target(provider, instance_id)?;
         let engine = engine.unwrap_or(mangosteen_core::config::InferenceEngine::LlamaCpp);
-        match mangosteen_device::plugin_for(engine) {
+        let plugin = mangosteen_engine::builtin_plugin(engine);
+        match plugin {
             Some(p) => p.is_running(&target, &self.config.remote_workdir, engine_port),
-            None => mangosteen_device::llama_cpp::llama_server_running_on_port(
-                &target,
-                &self.config.remote_workdir,
-                engine_port,
-            ),
+            None => Err(MnError::Network {
+                stage: "检查引擎运行状态".to_string(),
+                reason: format!("引擎 {:?} 未注册插件，无法检查运行状态", engine),
+            }),
         }
     }
 
@@ -993,7 +988,7 @@ impl CloudOrchestrator {
         let bin = format!("{workdir}/bin/llama-server");
         // 二进制丢了（用户清理过系统盘 / 换了实例）就不能假装能启动，
         // 直接说清楚要重新部署，而不是抛一个看不懂的 no such file。
-        let probe = mangosteen_device::remote::ssh_exec(
+        let probe = mangosteen_engine::remote::ssh_exec(
             &target,
             &format!("if [ -x {bin} ]; then echo ok; else echo missing; fi"),
             60,
@@ -1006,7 +1001,7 @@ impl CloudOrchestrator {
                 ),
             });
         }
-        mangosteen_device::llama_cpp::start_llama_server(&target, &bin, &launch.args, &workdir)
+        mangosteen_engine::llama_cpp::start_llama_server(&target, &bin, &launch.args, &workdir)
     }
 
     /// 隧道管理器（可变访问，用于关闭全部隧道）。
@@ -1365,17 +1360,17 @@ const DEPLOY_USER: &str = "deploy";
 /// （探活语义——Permission denied 也返回 true，会把「deploy 用户不
 /// 存在」误判为「密钥已就绪」，引导被跳过，密钥永远装不上）。
 /// 同时 BatchMode 避免 deploy 用户不存在时卡在交互式密码提示。
-fn deploy_key_target(instance: &Instance) -> Option<mangosteen_device::remote::SshTarget> {
+fn deploy_key_target(instance: &Instance) -> Option<mangosteen_engine::remote::SshTarget> {
     let host = instance.network.ssh_host.clone()?;
-    let key = mangosteen_device::remote::default_identity_key()?;
-    let probe = mangosteen_device::remote::SshTarget {
+    let key = mangosteen_engine::remote::default_identity_key()?;
+    let probe = mangosteen_engine::remote::SshTarget {
         host,
         port: instance.network.ssh_port.unwrap_or(22),
         user: DEPLOY_USER.to_string(),
         password: None,
         identity_file: Some(key),
     };
-    if mangosteen_device::remote::ssh_key_auth_ok(&probe) {
+    if mangosteen_engine::remote::ssh_key_auth_ok(&probe) {
         Some(probe)
     } else {
         None
@@ -1400,7 +1395,7 @@ fn bootstrap_deploy_target(
     instance: &Instance,
     config: &OrchestratorConfig,
     engine: Option<mangosteen_core::config::InferenceEngine>,
-) -> MnResult<mangosteen_device::remote::SshTarget> {
+) -> MnResult<mangosteen_engine::remote::SshTarget> {
     // 1. 幂等短路：已加固的实例直接返回 deploy 密钥 target。
     //    但不能只短路——存量实例可能缺 workdir 或 aria2（旧引导没装）：
     //    用 root 密钥通道幂等补齐（mkdir workdir + apt 装 aria2）。
@@ -1412,7 +1407,7 @@ fn bootstrap_deploy_target(
         // deploy 密钥通道可用（加固后仍有效）——用 deploy 身份（家目录可写）
         // 幂等补齐 workdir / aria2 / TLS 证书；均不需要 root。
         // P0 修复：root 密钥引导用公钥（与 4c 同源 default_identity_key）。
-        let root_pub = mangosteen_device::remote::default_identity_key()
+        let root_pub = mangosteen_engine::remote::default_identity_key()
             .and_then(|k| std::fs::read_to_string(format!("{}.pub", k.display())).ok())
             .map(|t| t.trim().to_string())
             .unwrap_or_default();
@@ -1425,7 +1420,7 @@ fn bootstrap_deploy_target(
         if let Ok(root) = vendor_password_target(instance, config) {
             let chown_cmd =
                 format!("chown -R {DEPLOY_USER}:{DEPLOY_USER} {workdir} 2>/dev/null || true");
-            let _ = mangosteen_device::remote::ssh_exec(&root, &chown_cmd, 15);
+            let _ = mangosteen_engine::remote::ssh_exec(&root, &chown_cmd, 15);
             // P0 修复（2026-11-19 实测根因）：旧实例（加固功能上线前引导）
             // 无 root 密钥通道 → 幂等短路永远跳过 4c → sshd 加固永远
             // 跳过 → root 密码登录一直开着。用 root 密码通道补装 4c
@@ -1438,7 +1433,7 @@ fn bootstrap_deploy_target(
                  grep -qxF '{root_pub}' /root/.ssh/authorized_keys || \
                  printf '%s\\n' '{root_pub}' >> /root/.ssh/authorized_keys"
             );
-            let _ = mangosteen_device::remote::ssh_exec(&root, &root_key_cmd, 15);
+            let _ = mangosteen_engine::remote::ssh_exec(&root, &root_key_cmd, 15);
             let host = target.host.clone();
             let port = target.port;
             harden_sshd_after_node_config(&host, port).unwrap_or_else(|e| {
@@ -1446,7 +1441,7 @@ fn bootstrap_deploy_target(
             });
         }
         let workdir_cmd = format!("mkdir -p {workdir}");
-        let _ = mangosteen_device::remote::ssh_exec(&target, &workdir_cmd, 15);
+        let _ = mangosteen_engine::remote::ssh_exec(&target, &workdir_cmd, 15);
         // 模型加密密钥幂等补齐（2026-11-19 实测）：复用实例走幂等短路
         // 时 4d-3（root 引导链）不会执行——.model_key 缺失导致模型
         // AES-256 加密被跳过（明文保留）。deploy 身份即可生成（tls
@@ -1460,7 +1455,7 @@ fn bootstrap_deploy_target(
              chmod 600 {workdir}/tls/.model_key 2>/dev/null || true; \
              echo model-key-ready"
         );
-        if let Ok(out) = mangosteen_device::remote::ssh_exec(&target, &model_key_cmd, 20) {
+        if let Ok(out) = mangosteen_engine::remote::ssh_exec(&target, &model_key_cmd, 20) {
             if out.contains("model-key-ready") {
                 eprintln!("[cloud] ✓ 实例 {} 模型加密密钥已就绪（幂等补齐）", instance.id);
             }
@@ -1468,7 +1463,7 @@ fn bootstrap_deploy_target(
         // aria2c 检查（2026-11-25 用户裁决）：所有模型统一使用 aria2c
         // 提前预下载（Strata 后续直接使用），缺失警告保留。
         let aria_cmd = "command -v aria2c >/dev/null 2>&1 || echo aria2-missing";
-        if let Ok(out) = mangosteen_device::remote::ssh_exec(&target, &aria_cmd, 15) {
+        if let Ok(out) = mangosteen_engine::remote::ssh_exec(&target, &aria_cmd, 15) {
             if out.trim() != "aria2c" {
                 eprintln!("[cloud] ⚠ 实例 {} aria2c 缺失（模型/引擎下载将失败）", instance.id);
             }
@@ -1495,7 +1490,7 @@ fn bootstrap_deploy_target(
                    echo tls-ready; \
                  fi"
             );
-            if let Ok(out) = mangosteen_device::remote::ssh_exec(&target, &tls_cmd, 30) {
+            if let Ok(out) = mangosteen_engine::remote::ssh_exec(&target, &tls_cmd, 30) {
                 if out.contains("tls-ready") {
                     eprintln!("[cloud] ✓ 实例 {} TLS 证书已就绪", instance.id);
                 }
@@ -1509,7 +1504,7 @@ fn bootstrap_deploy_target(
     let root = vendor_password_target(instance, config)?;
 
     // 3. 建 deploy 用户（幂等：已存在则跳过）
-    mangosteen_device::remote::ssh_exec(
+    mangosteen_engine::remote::ssh_exec(
         &root,
         &format!("id {DEPLOY_USER} >/dev/null 2>&1 || useradd -m -s /bin/bash {DEPLOY_USER}"),
         20,
@@ -1517,7 +1512,7 @@ fn bootstrap_deploy_target(
     .map_err(|e| describe_bootstrap_error(instance, "创建 deploy 用户", &e))?;
 
     // 4. 本机公钥写入 deploy 的 authorized_keys（幂等去重）
-    let key = mangosteen_device::remote::default_identity_key().ok_or_else(|| {
+    let key = mangosteen_engine::remote::default_identity_key().ok_or_else(|| {
         MnError::Network {
             stage: "deploy 引导".to_string(),
             reason: "本机没有可用的 SSH 密钥（~/.ssh/id_ed25519 不存在）".to_string(),
@@ -1546,7 +1541,7 @@ fn bootstrap_deploy_target(
          grep -qxF '{restricted_pub}' /home/{DEPLOY_USER}/.ssh/authorized_keys || \
          printf '%s\\n' '{restricted_pub}' >> /home/{DEPLOY_USER}/.ssh/authorized_keys"
     );
-    mangosteen_device::remote::ssh_exec(&root, &append_cmd, 20)
+    mangosteen_engine::remote::ssh_exec(&root, &append_cmd, 20)
         .map_err(|e| describe_bootstrap_error(instance, "安装 deploy 公钥", &e))?;
 
     // 4b. workdir 创建与授权（2026-11-17 用户裁决 workdir = /home/deploy/mangosteen）：
@@ -1556,7 +1551,7 @@ fn bootstrap_deploy_target(
     let mkdir_cmd = format!(
         "mkdir -p {workdir} && chown {DEPLOY_USER}:{DEPLOY_USER} {workdir}"
     );
-    mangosteen_device::remote::ssh_exec(&root, &mkdir_cmd, 15)
+    mangosteen_engine::remote::ssh_exec(&root, &mkdir_cmd, 15)
         .map_err(|e| describe_bootstrap_error(instance, "创建远端工作目录", &e))?;
 
     // 4c. root 密钥通道（加固禁密码后的运维通道，幂等）：
@@ -1572,7 +1567,7 @@ fn bootstrap_deploy_target(
          grep -qxF '{pub_text}' /root/.ssh/authorized_keys || \
          printf '%s\\n' '{pub_text}' >> /root/.ssh/authorized_keys"
     );
-    mangosteen_device::remote::ssh_exec(&root, &root_key_cmd, 15)
+    mangosteen_engine::remote::ssh_exec(&root, &root_key_cmd, 15)
         .map_err(|e| describe_bootstrap_error(instance, "配置 root 密钥通道", &e))?;
 
     // 4d. 外部依赖安装（2026-11-17 用户裁决：root 密码登录成功后立即执行）。
@@ -1589,7 +1584,7 @@ fn bootstrap_deploy_target(
          yum install -y aria2 curl wget tar unzip 2>/dev/null || true); \
         printf 'deps:'; \
         for c in aria2c curl wget tar unzip; do command -v $c >/dev/null 2>&1 && printf \" $c\"; done; echo";
-    let deps_out = mangosteen_device::remote::ssh_exec(&root, deps_cmd, 300)
+    let deps_out = mangosteen_engine::remote::ssh_exec(&root, deps_cmd, 300)
         .map_err(|e| describe_bootstrap_error(instance, "安装外部依赖", &e))?;
     // aria2c 是模型/引擎下载的唯一通道，缺失即失败（不静默降级）
     if !deps_out.contains("aria2c") {
@@ -1624,12 +1619,12 @@ fn bootstrap_deploy_target(
             // 引擎感知下载（2026-11-27 收敛）：不再直接调 ensure_llama_server_from_archive，
             // 统一通过 EnginePlugin::ensure_engine_with_proxy 让引擎自己决定下载逻辑。
             // GPU 感知（P40/V100S 用旧包 URL/hash）由引擎插件内部处理，编排层不再做 is_legacy_gpu 判断。
-            let plugin = mangosteen_device::builtin_plugin(engine.unwrap_or_default());
+            let plugin = mangosteen_engine::builtin_plugin(engine.unwrap_or_default());
             // gpu_model 从 instance.spec.gpu.model 获取（Instance.spec 是 InstanceSpec）
             let gpu_model = Some(instance.spec.gpu.model.as_str())
                 .filter(|s| !s.trim().is_empty());
             match plugin
-                .map(|p| p.ensure_engine_with_proxy(
+                .map(|p| p.download_engine(
                     &root,
                     &workdir,
                     Some(config.llama_server_url.as_str()),
@@ -1643,7 +1638,7 @@ fn bootstrap_deploy_target(
                 // 安装产物归 deploy（node-config/引擎以 deploy 身份执行）
                 let chown_cmd =
                     format!("chown -R {DEPLOY_USER}:{DEPLOY_USER} {workdir} 2>/dev/null || true");
-                let _ = mangosteen_device::remote::ssh_exec(&root, &chown_cmd, 15);
+                let _ = mangosteen_engine::remote::ssh_exec(&root, &chown_cmd, 15);
                 eprintln!(
                     "[cloud] ✓ 实例 {} llama-server 已就绪（root 下载安装）：{}",
                     instance.id, path
@@ -1653,7 +1648,7 @@ fn bootstrap_deploy_target(
                 // 插件返回 None（未安装，镜像预装或 PATH 中已有）
                 let chown_cmd =
                     format!("chown -R {DEPLOY_USER}:{DEPLOY_USER} {workdir} 2>/dev/null || true");
-                let _ = mangosteen_device::remote::ssh_exec(&root, &chown_cmd, 15);
+                let _ = mangosteen_engine::remote::ssh_exec(&root, &chown_cmd, 15);
                 eprintln!(
                     "[cloud] ⚠ 实例 {} llama-server 未安装（镜像预装或 PATH 中已有），跳过下载",
                     instance.id
@@ -1667,7 +1662,7 @@ fn bootstrap_deploy_target(
                 // 才能删除坏文件重下。
                 let chown_cmd =
                     format!("chown -R {DEPLOY_USER}:{DEPLOY_USER} {workdir} 2>/dev/null || true");
-                let _ = mangosteen_device::remote::ssh_exec(&root, &chown_cmd, 15);
+                let _ = mangosteen_engine::remote::ssh_exec(&root, &chown_cmd, 15);
                 eprintln!(
                     "[cloud] ⚠ 实例 {} llama-server root 下载失败（{}），node-config 将以 deploy 身份重试",
                     instance.id, e
@@ -1699,7 +1694,7 @@ fn bootstrap_deploy_target(
                echo tls-unavailable; \
              fi"
         );
-        match mangosteen_device::remote::ssh_exec(&root, &tls_cmd, 30) {
+        match mangosteen_engine::remote::ssh_exec(&root, &tls_cmd, 30) {
             Ok(out) if out.contains("tls-ready") => {
                 eprintln!("[cloud] ✓ 实例 {} TLS 证书已就绪（llama-server 将启用 https）", instance.id);
                 // P0 TLS 证书钉扎（2026-11-19）：服务器证书拉回本地
@@ -1714,7 +1709,7 @@ fn bootstrap_deploy_target(
                     eprintln!("[cloud] ⚠ 实例 {} 本地 TLS 目录创建失败（{e}）", instance.id);
                 } else {
                     let local_cert = local_tls_dir.join(format!("{}.crt", instance.id));
-                    match mangosteen_device::remote::ssh_exec(
+                    match mangosteen_engine::remote::ssh_exec(
                         &root,
                         &format!("cat {workdir}/tls/server.crt"),
                         30,
@@ -1766,7 +1761,7 @@ fn bootstrap_deploy_target(
         chown {DEPLOY_USER}:{DEPLOY_USER} /home/deploy/mangosteen/tls/.model_key 2>/dev/null || true; \
         echo model-key-ready";
     let model_key_cmd = model_key_cmd.replace("{DEPLOY_USER}", DEPLOY_USER);
-    match mangosteen_device::remote::ssh_exec(&root, &model_key_cmd, 20) {
+    match mangosteen_engine::remote::ssh_exec(&root, &model_key_cmd, 20) {
         Ok(out) if out.contains("model-key-ready") => {
             eprintln!("[cloud] ✓ 实例 {} 模型加密密钥已就绪", instance.id);
         }
@@ -1793,7 +1788,7 @@ fn bootstrap_deploy_target(
           \"$(touch {shm_tmp}/.w 2>/dev/null && echo writable && rm -f {shm_tmp}/.w || echo unavailable)\""
         .replace("{shm_tmp}", "/dev/shm/mangosteen")
         .replace("{DEPLOY_USER}", DEPLOY_USER);
-    match mangosteen_device::remote::ssh_exec(&root, &host_harden_cmd, 20) {
+    match mangosteen_engine::remote::ssh_exec(&root, &host_harden_cmd, 20) {
         Ok(out) => eprintln!("[cloud] ✓ 实例 {} 加固检查：{}", instance.id, out.trim()),
         Err(e) => eprintln!(
             "[cloud] ⚠ 实例 {} 加固检查失败（安全降级，不影响部署）：{}",
@@ -1889,7 +1884,7 @@ pub fn harden_sshd_after_node_config(ssh_host: &str, ssh_port: u16) -> MnResult<
     let skip_swapoff = !engine_caps.supports_model_path; // Strata: true, llama.cpp: false
     if !skip_swapoff {
         let swapoff_cmd = "swapoff -a 2>/dev/null && echo swap-off || echo swap-skip";
-        match mangosteen_device::remote::ssh_exec(&root_target, swapoff_cmd, 15) {
+        match mangosteen_engine::remote::ssh_exec(&root_target, swapoff_cmd, 15) {
             Ok(out) if out.contains("swap-off") => {
                 eprintln!("[cloud] ✓ 实例 {ssh_host} swap 已关闭（防解密模型换出）");
             }
@@ -1908,7 +1903,7 @@ pub fn harden_sshd_after_node_config(ssh_host: &str, ssh_port: u16) -> MnResult<
         sshd -t && \
         (systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || \
          kill -HUP $(pgrep -o -x sshd) 2>/dev/null || true)";
-    mangosteen_device::remote::ssh_exec(&root_target, harden_cmd, 30)?;
+    mangosteen_engine::remote::ssh_exec(&root_target, harden_cmd, 30)?;
     // 加固语义（2026-11-17 用户裁决最终版）：root 的密码与密钥**全部**
     // 禁止（PermitRootLogin no 拒绝一切 root 登录方式），实例上唯一
     // 登录通道 = deploy 密钥认证。4c 装的 root authorized_keys 在加固
@@ -1932,7 +1927,7 @@ fn describe_bootstrap_error(
 }
 
 /// 探测 root 密钥是否已可用（引导后运维通道，幂等判断）。
-fn root_key_target(instance: &Instance) -> Option<mangosteen_device::remote::SshTarget> {
+fn root_key_target(instance: &Instance) -> Option<mangosteen_engine::remote::SshTarget> {
     let host = instance.network.ssh_host.clone()?;
     let port = instance.network.ssh_port.unwrap_or(22);
     root_key_target_on(&host, port)
@@ -1940,16 +1935,16 @@ fn root_key_target(instance: &Instance) -> Option<mangosteen_device::remote::Ssh
 
 /// root 密钥 target（host/port 版，供 DeviceTarget/ProvisionedResources
 /// 等无 Instance 的调用路径使用）。
-fn root_key_target_on(host: &str, port: u16) -> Option<mangosteen_device::remote::SshTarget> {
-    let key = mangosteen_device::remote::default_identity_key()?;
-    let probe = mangosteen_device::remote::SshTarget {
+fn root_key_target_on(host: &str, port: u16) -> Option<mangosteen_engine::remote::SshTarget> {
+    let key = mangosteen_engine::remote::default_identity_key()?;
+    let probe = mangosteen_engine::remote::SshTarget {
         host: host.to_string(),
         port,
         user: "root".to_string(),
         password: None,
         identity_file: Some(key),
     };
-    if mangosteen_device::remote::ssh_key_auth_ok(&probe) {
+    if mangosteen_engine::remote::ssh_key_auth_ok(&probe) {
         Some(probe)
     } else {
         None
@@ -1959,7 +1954,7 @@ fn root_key_target_on(host: &str, port: u16) -> Option<mangosteen_device::remote
 fn vendor_password_target(
     instance: &Instance,
     config: &OrchestratorConfig,
-) -> MnResult<mangosteen_device::remote::SshTarget> {
+) -> MnResult<mangosteen_engine::remote::SshTarget> {
     let host = instance
         .network
         .ssh_host
@@ -1982,7 +1977,7 @@ fn vendor_password_target(
         .clone()
         .filter(|p| !p.trim().is_empty());
 
-    Ok(mangosteen_device::remote::SshTarget {
+    Ok(mangosteen_engine::remote::SshTarget {
         host,
         port,
         user: "root".to_string(),
@@ -1998,20 +1993,20 @@ fn vendor_password_target(
 /// 保留用户节点密码不变，又让节点配置、模型下载、隧道和启动阶段
 /// 统一使用免密 SSH。
 pub fn configure_existing_ssh_access(
-    target: &mangosteen_device::remote::SshTarget,
-) -> MnResult<mangosteen_device::remote::SshTarget> {
+    target: &mangosteen_engine::remote::SshTarget,
+) -> MnResult<mangosteen_engine::remote::SshTarget> {
     if target.password.is_none() {
         // 没给密码但可能已经装过公钥（同机重复部署、用户手动 ssh-copy-id）。
         // 这种情况不该直接拒绝——先试用本机默认密钥。
-        if let Some(key) = mangosteen_device::remote::default_identity_key() {
-            let key_target = mangosteen_device::remote::SshTarget {
+        if let Some(key) = mangosteen_engine::remote::default_identity_key() {
+            let key_target = mangosteen_engine::remote::SshTarget {
                 host: target.host.clone(),
                 port: target.port,
                 user: target.user.clone(),
                 password: None,
                 identity_file: Some(key),
             };
-            if mangosteen_device::remote::ssh_exec(&key_target, "true", 10).is_ok() {
+            if mangosteen_engine::remote::ssh_exec(&key_target, "true", 10).is_ok() {
                 return Ok(key_target);
             }
         }
@@ -2023,9 +2018,9 @@ pub fn configure_existing_ssh_access(
 
     let mut last_error = String::new();
     for attempt in 1..=3 {
-        match mangosteen_device::remote::install_ssh_copy_id(target) {
+        match mangosteen_engine::remote::install_ssh_copy_id(target) {
             Ok(identity_file) => {
-                let key_target = mangosteen_device::remote::SshTarget {
+                let key_target = mangosteen_engine::remote::SshTarget {
                     host: target.host.clone(),
                     port: target.port,
                     user: target.user.clone(),
@@ -2034,7 +2029,7 @@ pub fn configure_existing_ssh_access(
                 };
                 let deadline = Instant::now() + Duration::from_secs(5);
                 loop {
-                    match mangosteen_device::remote::ssh_exec(&key_target, "true", 5) {
+                    match mangosteen_engine::remote::ssh_exec(&key_target, "true", 5) {
                         Ok(_) => return Ok(key_target),
                         Err(_e) if Instant::now() < deadline => {
                             std::thread::sleep(Duration::from_millis(250));
@@ -2381,7 +2376,7 @@ fn verify_ssh_password(
         return false;
     };
     let port = instance.network.ssh_port.unwrap_or(22);
-    let probe = mangosteen_device::remote::SshTarget {
+    let probe = mangosteen_engine::remote::SshTarget {
         host,
         port,
         user: "root".to_string(),
@@ -2390,7 +2385,7 @@ fn verify_ssh_password(
     };
 
     for round in 1..=rounds {
-        match mangosteen_device::remote::ssh_exec(&probe, "true", 5) {
+        match mangosteen_engine::remote::ssh_exec(&probe, "true", 5) {
             Ok(_) => {
                 eprintln!(
                     "[cloud] ✓ 实例 {} 密码登录验证成功（第 {round} 轮）",
@@ -2449,14 +2444,14 @@ fn force_reboot_if_unreachable(
     // 用密码探活必然误判不可达。deploy 密钥不可用（未加固实例/网络层不通）
     // 才回落 root 密码探活。连接层失败（超时/拒绝）时两者都判不可达。
     let reachable = deploy_key_target(instance).is_some() || {
-        let probe = mangosteen_device::remote::SshTarget {
+        let probe = mangosteen_engine::remote::SshTarget {
             host,
             port: instance.network.ssh_port.unwrap_or(22),
             user: "root".to_string(),
             password: Some("1qaz@WSX".to_string()),
             identity_file: None,
         };
-        mangosteen_device::remote::ssh_probe(&probe, 10).unwrap_or(false)
+        mangosteen_engine::remote::ssh_probe(&probe, 10).unwrap_or(false)
     };
     if reachable {
         return Ok(());
@@ -2555,7 +2550,7 @@ fn ensure_key_target(
     instance: &Instance,
     config: &OrchestratorConfig,
     _fixed_password: Option<&str>,
-) -> MnResult<mangosteen_device::remote::SshTarget> {
+) -> MnResult<mangosteen_engine::remote::SshTarget> {
     // deploy 引导（2026-11-17 裁决）：幂等——已加固实例直接返回 deploy
     // 密钥 target；新实例用 root 密码一次性引导（建 deploy + 装公钥 +
     // sshd 加固禁 root/禁密码）后返回 deploy 密钥 target。
@@ -2570,7 +2565,7 @@ fn ensure_key_target_with_engine(
     instance: &Instance,
     config: &OrchestratorConfig,
     engine: Option<mangosteen_core::config::InferenceEngine>,
-) -> MnResult<mangosteen_device::remote::SshTarget> {
+) -> MnResult<mangosteen_engine::remote::SshTarget> {
     match bootstrap_deploy_target(instance, config, engine) {
         Ok(target) => Ok(target),
         Err(e) => {
@@ -2585,7 +2580,7 @@ fn ensure_key_target_with_engine(
 
 /// 由远端连接信息构造隧道参数（云实例与自建设备共用）。
 pub fn tunnel_spec_for(
-    ssh: &mangosteen_device::remote::SshTarget,
+    ssh: &mangosteen_engine::remote::SshTarget,
     remote_port: u16,
     allow_unready_remote: bool,
     local_port: Option<u16>,
@@ -2610,7 +2605,7 @@ pub struct ProvisionedResources {
     /// 厂商实例。用户自建设备时为 `None`。
     pub instance: Option<Instance>,
     /// 远端连接信息
-    pub ssh: mangosteen_device::remote::SshTarget,
+    pub ssh: mangosteen_engine::remote::SshTarget,
     /// 远端工作目录
     pub workdir: String,
     /// 隧道映射到本机的端口
@@ -2822,7 +2817,7 @@ impl CloudOrchestrator {
                 {
                     let host = instance.network.ssh_host.clone();
                     if let Some(h) = host {
-                        let probe = mangosteen_device::remote::SshTarget {
+                        let probe = mangosteen_engine::remote::SshTarget {
                             host: h,
                             port: instance.network.ssh_port.unwrap_or(22),
                             user: "root".to_string(),
@@ -2833,7 +2828,7 @@ impl CloudOrchestrator {
                             std::time::Instant::now() + std::time::Duration::from_secs(20);
                         loop {
                             let ok =
-                                mangosteen_device::remote::ssh_probe(&probe, 5).unwrap_or(false);
+                                mangosteen_engine::remote::ssh_probe(&probe, 5).unwrap_or(false);
                             if ok || std::time::Instant::now() >= deadline {
                                 break;
                             }
@@ -2996,7 +2991,7 @@ impl CloudOrchestrator {
     pub fn configure_ssh_access(
         &self,
         instance: &Instance,
-    ) -> MnResult<mangosteen_device::remote::SshTarget> {
+    ) -> MnResult<mangosteen_engine::remote::SshTarget> {
         vendor_password_target(instance, &self.config)
     }
 
@@ -3006,7 +3001,7 @@ impl CloudOrchestrator {
     /// 超时逻辑各写一套。`engine` 决定插件分发（llama.cpp / Strata / …）。
     pub fn start_engine(
         &self,
-        ssh: &mangosteen_device::remote::SshTarget,
+        ssh: &mangosteen_engine::remote::SshTarget,
         workdir: &str,
         launch: &EngineLaunchConfig,
         engine: mangosteen_core::config::InferenceEngine,
@@ -3017,7 +3012,7 @@ impl CloudOrchestrator {
     /// 为自建节点建隧道（不经过厂商实例）。
     pub fn establish_tunnel_to(
         &self,
-        ssh: &mangosteen_device::remote::SshTarget,
+        ssh: &mangosteen_engine::remote::SshTarget,
         remote_port: u16,
     ) -> MnResult<u16> {
         let spec = tunnel_spec_for(ssh, remote_port, true, Some(remote_port));
@@ -3035,7 +3030,7 @@ impl CloudOrchestrator {
     /// `local_port` 假设。
     pub fn ensure_tunnel_to(
         &self,
-        ssh: &mangosteen_device::remote::SshTarget,
+        ssh: &mangosteen_engine::remote::SshTarget,
         remote_port: u16,
     ) -> MnResult<u16> {
         // 本地端口不能跟随 remote_port（多模型同节点时必然撞车）：
@@ -3131,7 +3126,7 @@ fn finish_provision(
         .engine
         .capabilities()
         .health_path;
-    if let Err(e) = mangosteen_device::remote::wait_http_ready(
+    if let Err(e) = mangosteen_engine::remote::wait_http_ready(
         &format!("{base}{health_path}"),
         config.start_timeout,
         config.poll_interval,
@@ -3169,7 +3164,7 @@ fn finish_provision(
 ///
 /// 重试用尽后仍然失败，就把「连不上」这个事实**明确**报出来——
 /// 不要让调用方把它误读成下载失败或解压失败。
-fn confirm_remote_reachable(target: &mangosteen_device::remote::SshTarget) -> MnResult<()> {
+fn confirm_remote_reachable(target: &mangosteen_engine::remote::SshTarget) -> MnResult<()> {
     // 连接层等待与认证重试分离（用户裁决 2026-11-17，两次裁决的最终形态）：
     //
     // ① **认证失败**（Permission denied / publickey——sshd 已就绪、机器活着，
@@ -3204,7 +3199,7 @@ fn confirm_remote_reachable(target: &mangosteen_device::remote::SshTarget) -> Mn
     let mut conn_fails: u32 = 0;
     let mut last_reason = String::new();
     loop {
-        match mangosteen_device::remote::ssh_exec(target, "true", 15) {
+        match mangosteen_engine::remote::ssh_exec(target, "true", 15) {
             Ok(_) => return Ok(()),
             Err(e) => {
                 last_reason = e.to_string();
@@ -3245,10 +3240,10 @@ fn confirm_remote_reachable(target: &mangosteen_device::remote::SshTarget) -> Mn
 /// 节点配置阶段：创建模型目录并准备推理引擎，不下载模型、不启动服务。
 ///
 /// **引擎无关**（2026-11-21 插件化）：准备动作按 `engine` 分发给
-/// `mangosteen-device` 的引擎插件（llama.cpp / Strata / …）。
+/// `mangosteen-engine` 的引擎插件（llama.cpp / Strata / …）。
 /// 新增引擎无需改本函数。
 pub fn configure_node(
-    target: &mangosteen_device::remote::SshTarget,
+    target: &mangosteen_engine::remote::SshTarget,
     workdir: &str,
     engine: mangosteen_core::config::InferenceEngine,
     engine_url: Option<&str>,
@@ -3271,48 +3266,39 @@ pub fn configure_node(
 
     // SSH 免密登录确认成功后，先完成依赖安装并逐项验证；依赖不完整时
     // 立即失败，不允许继续下载推理引擎。
-    let deps = mangosteen_device::llama_cpp::ensure_node_download_dependencies(target)?;
+    let deps = mangosteen_engine::llama_cpp::ensure_node_download_dependencies(target)?;
     eprintln!("[node-config] 远端下载依赖已就绪：{}", deps.trim());
-    mangosteen_device::remote::ssh_exec(target, &format!("mkdir -p {workdir}/models"), 60)?;
+    mangosteen_engine::remote::ssh_exec(target, &format!("mkdir -p {workdir}/models"), 60)?;
 
     // 引擎准备：统一走 EnginePlugin 多态方法（2026-11-23 用户裁决：
     // 「整个完整部署大模型过程涉及后端推理引擎差异的需要做抽象」）。
-    // ensure_engine 各引擎自行实现：llama.cpp 发行包下载（插件内部走
-    // 代理池 + SHA256 强校验），Strata 官方安装脚本，Ollama 返回 None。
+    // download_engine 各引擎自行实现：llama.cpp 发行包下载（插件内部走
+    // 代理池 + SHA256 强校验 + GPU 感知），Strata 官方安装脚本，Ollama 返回 None。
     // 未配置 URL 的引擎由插件内逻辑要求节点/镜像预装。
-    let plugin = mangosteen_device::builtin_plugin(engine);
+    let plugin = mangosteen_engine::builtin_plugin(engine);
     let engine_path = match plugin {
         Some(p) => {
-            // 引擎感知（2026-11-26 修复）：llama.cpp 需要 github_proxy + SHA256，
-            // 其它引擎走默认 ensure_engine（无代理/校验）。
-            if engine == mangosteen_core::config::InferenceEngine::LlamaCpp {
-                p.ensure_engine_with_proxy(
-                    target,
-                    workdir,
-                    engine_url,
-                    github_proxy,
-                    sha256.unwrap_or(""),
-                    gpu_model,
-                )?
-            } else {
-                p.ensure_engine(target, workdir, engine_url)?
-            }
+            p.download_engine(
+                target,
+                workdir,
+                engine_url,
+                github_proxy,
+                sha256.unwrap_or(""),
+                gpu_model,
+            )?
         }
         None => {
-            // 未插件化的引擎（vLLM/SGLang 等）：回落 llama.cpp 专用路径
-            let url = engine_url.ok_or_else(|| MnError::Network {
+            // 未插件化的引擎（vLLM/SGLang 等）：保守返回错误，
+            // 由调用方决定是否回退
+            return Err(MnError::Network {
                 stage: "准备推理引擎".to_string(),
-                reason: "远端没有 llama-server，且未配置 [cloud] llama_server_url".to_string(),
-            })?;
-            // 2026-11-27 收敛：统一通过 ensure_llama_server_from_archive（llama_cpp.rs 内部）
-            Some(mangosteen_device::llama_cpp::ensure_llama_server_from_archive(
-                target, workdir, url, github_proxy, sha256.unwrap_or(""),
-            )?)
+                reason: format!("引擎 {:?} 未注册插件，无法下载引擎二进制", engine),
+            });
         }
     };
     // 确认引擎可执行（找不到时给出明确结论，由启动阶段再校验版本兼容性）
     if let Some(path) = &engine_path {
-        mangosteen_device::remote::ssh_exec(target, &format!("test -x '{path}'"), 30)?;
+        mangosteen_engine::remote::ssh_exec(target, &format!("test -x '{path}'"), 30)?;
     }
     eprintln!(
         "[node-config] {} 引擎已就绪（{}），进入模型下载",
@@ -3324,7 +3310,7 @@ pub fn configure_node(
 
 /// 模型下载阶段：在节点配置完成后下载模型并返回远端路径。
 pub fn download_model_node(
-    target: &mangosteen_device::remote::SshTarget,
+    target: &mangosteen_engine::remote::SshTarget,
     plan: &CloudPlan,
     hf_token: Option<&str>,
     on_progress: Option<&(dyn Fn(u64, Option<u64>) + Send + Sync)>,
@@ -3336,7 +3322,7 @@ pub fn download_model_node(
 /// 内部实现：`skip_gguf_check` 为 true 时跳过 GGUF 魔数校验（用于辅助文件，
 /// 如 N-gram 查表分片、mmproj 等非 GGUF 文件）。
 pub fn download_model_node_inner(
-    target: &mangosteen_device::remote::SshTarget,
+    target: &mangosteen_engine::remote::SshTarget,
     plan: &CloudPlan,
     hf_token: Option<&str>,
     on_progress: Option<&(dyn Fn(u64, Option<u64>) + Send + Sync)>,
@@ -3359,15 +3345,15 @@ pub fn download_model_node_inner(
     let want = match planned {
         Some(v) => Some(v),
         None => match plan.download_url.as_deref() {
-            Some(url) => mangosteen_device::remote::remote_http_content_length(target, url)?,
+            Some(url) => mangosteen_engine::remote::remote_http_content_length(target, url)?,
             None => None,
         },
     };
-    let remote_size = mangosteen_device::remote::remote_file_size(target, remote_model)?;
+    let remote_size = mangosteen_engine::remote::remote_file_size(target, remote_model)?;
     // `.download.ok` 由下载器在所有分片成功退出后写入，是「传输真的跑完」的
     // 权威证据；大小相等只是无标记时的快速通道（如手工放置的文件）。
     let marked_complete =
-        mangosteen_device::remote::remote_download_completed(target, remote_model)?;
+        mangosteen_engine::remote::remote_download_completed(target, remote_model)?;
     // 2026-11-23 实测收紧：完成判定必须以下载器 0 退出写的 `.download.ok`
     // 为唯一权威信号。`want.is_none()` 的无标记快速通道撞上了
     // 「aria2c 拉起后文件还没落盘」的窗口（qwen2.5-0.5b 30.5s 假完成，
@@ -3375,7 +3361,7 @@ pub fn download_model_node_inner(
     // 要求标记共存——手工放置的文件场景用 touch 补标记即可。
     let size_ready = remote_size > 0 && marked_complete;
     // 模型加密已取消（用户裁决）：明文 GGUF 直接就绪，无 .enc 逻辑。
-    let ready = size_ready && mangosteen_device::remote::remote_file_is_gguf(target, remote_model)?;
+    let ready = size_ready && mangosteen_engine::remote::remote_file_is_gguf(target, remote_model)?;
     if !ready {
         let url = plan
             .download_url
@@ -3384,7 +3370,7 @@ pub fn download_model_node_inner(
                 stage: "下载云端模型".to_string(),
                 reason: format!("没有可用的下载地址，无法获取模型 {}", plan.model_path),
             })?;
-        mangosteen_device::remote::download_model_remote_with_progress(
+        mangosteen_engine::remote::download_model_remote_with_progress(
             target,
             url,
             remote_model,
@@ -3397,7 +3383,7 @@ pub fn download_model_node_inner(
     }
     // 下载函数返回后做最终核验，确认文件真的落到远端再进入下一阶段。
     // 模型加密已取消（用户裁决）：只核验明文 GGUF，无 .enc 分支。
-    let final_size = mangosteen_device::remote::remote_file_size(target, remote_model)?;
+    let final_size = mangosteen_engine::remote::remote_file_size(target, remote_model)?;
     if final_size == 0 {
         return Err(MnError::Network {
             stage: "云端下载模型".to_string(),
@@ -3411,7 +3397,7 @@ pub fn download_model_node_inner(
     // 大小对了也不代表内容对：错误页/错误仓库的文件同样可能有大小。
     // GGUF 魔数是最后一道廉价检查，只在前 4 字节上花一次 SSH。
     // 模型加密已取消（用户裁决）：明文 GGUF 直接就绪，无 .enc 分支。
-    if !skip_gguf_check && !mangosteen_device::remote::remote_file_is_gguf(target, remote_model)? {
+    if !skip_gguf_check && !mangosteen_engine::remote::remote_file_is_gguf(target, remote_model)? {
         return Err(MnError::Network {
             stage: "云端下载模型".to_string(),
             reason: format!(
@@ -3431,7 +3417,7 @@ pub fn download_model_node_inner(
 /// 编排层不直接调 `llama_cpp::ensure_llama_server_from_archive`，
 /// 各引擎插件自行决定下载逻辑（llama.cpp 发行包/Strata 官方脚本等）。
 pub fn prepare_node(
-    target: &mangosteen_device::remote::SshTarget,
+    target: &mangosteen_engine::remote::SshTarget,
     workdir: &str,
     plan: &CloudPlan,
     engine_url: Option<&str>,
@@ -3455,7 +3441,7 @@ pub fn prepare_node(
 ///
 /// 启动失败时清理残留进程并重试 3 次（初次尝试 + 3 次重试）。
 pub fn start_node_engine(
-    target: &mangosteen_device::remote::SshTarget,
+    target: &mangosteen_engine::remote::SshTarget,
     workdir: &str,
     launch: &EngineLaunchConfig,
     engine: mangosteen_core::config::InferenceEngine,
@@ -3465,20 +3451,15 @@ pub fn start_node_engine(
     let mut last_error = None;
     for attempt in 0..=MAX_START_RETRIES {
         // 每次重试都重新取插件（Box<dyn> 非 Copy，循环内构造）
-        let plugin = mangosteen_device::builtin_plugin(engine);
+        let plugin = mangosteen_engine::builtin_plugin(engine);
         let attempt_result = match plugin {
             Some(p) => p.start(target, &workdir, launch),
             None => {
-                // 未插件化的引擎（vLLM/SGLang 等）：保持既有专用路径，
-                // 密钥走 --api-key-file（launch.api_key 已由编排层填充）。
-                let bin = format!("{workdir}/bin/llama-server");
-                mangosteen_device::llama_cpp::start_llama_server_with_key(
-                    target,
-                    &bin,
-                    &launch.args,
-                    &workdir,
-                    launch.api_key.as_deref(),
-                )
+                // 未注册引擎：无法启动，返回错误
+                Err(MnError::Network {
+                    stage: "启动云端推理服务".to_string(),
+                    reason: format!("引擎 {:?} 未注册插件，无法启动远端进程", engine),
+                })
             }
         };
         match attempt_result {
@@ -3512,26 +3493,29 @@ pub fn start_node_engine(
 
 /// 停止远端引擎进程（按引擎插件分发；保留节点）。
 pub fn stop_engine_process(
-    target: &mangosteen_device::remote::SshTarget,
+    target: &mangosteen_engine::remote::SshTarget,
     workdir: &str,
     engine: mangosteen_core::config::InferenceEngine,
 ) -> MnResult<()> {
-    match mangosteen_device::builtin_plugin(engine) {
+    match mangosteen_engine::builtin_plugin(engine) {
         Some(p) => p.stop(target, workdir),
-        None => mangosteen_device::llama_cpp::stop_llama_server(target, workdir),
+        None => mangosteen_engine::llama_cpp::stop_llama_server(target, workdir),
     }
 }
 
 /// 指定端口的引擎是否在运行（按引擎插件分发）。
 pub fn engine_running_on_port(
-    target: &mangosteen_device::remote::SshTarget,
+    target: &mangosteen_engine::remote::SshTarget,
     workdir: &str,
     engine: mangosteen_core::config::InferenceEngine,
     port: u16,
 ) -> MnResult<bool> {
-    match mangosteen_device::builtin_plugin(engine) {
+    match mangosteen_engine::builtin_plugin(engine) {
         Some(p) => p.is_running(target, workdir, port),
-        None => mangosteen_device::llama_cpp::llama_server_running_on_port(target, workdir, port),
+        None => Err(MnError::Network {
+            stage: "检查引擎运行状态".to_string(),
+            reason: format!("引擎 {:?} 未注册插件，无法检查运行状态", engine),
+        }),
     }
 }
 

@@ -16,7 +16,7 @@
 //! 「推理进程已就绪」，而不是一个漫长的黑盒等待。
 
 use super::*;
-use mangosteen_device::remote::SshTarget;
+use mangosteen_engine::remote::SshTarget;
 use std::process::Command;
 
 use crate::deployment::DeviceTarget;
@@ -36,7 +36,7 @@ impl Orchestrator {
     /// 为云端节点按部署时记录的引擎生成启动配置。
     ///
     /// 编排层作为第三层入口负责调用引擎 SPI；CloudOrchestrator 只执行
-    /// 收到的标准配置，不依赖 `mangosteen-device`，也不解释引擎 flags。
+    /// 收到的标准配置，不依赖 `mangosteen-engine`，也不解释引擎 flags。
     ///
     /// ## 安全（safety 分支）
     ///
@@ -651,7 +651,7 @@ impl Orchestrator {
                     }
                 }
             }
-            let size = mangosteen_device::remote::remote_file_size(ssh, &path)?;
+            let size = mangosteen_engine::remote::remote_file_size(ssh, &path)?;
             sink(
                 DeployStage::Downloading,
                 StageOutcome::Running,
@@ -665,7 +665,7 @@ impl Orchestrator {
 
         // 终检：只检查主模型文件。辅助文件（mmproj/MTP）下载失败已
         // 在上方跳过并记警告，不应再阻断部署（纯文本推理不依赖它们）。
-        let size = mangosteen_device::remote::remote_file_size(ssh, &cloud_plan.model_path)?;
+        let size = mangosteen_engine::remote::remote_file_size(ssh, &cloud_plan.model_path)?;
         if size == 0 {
             return Err(MnError::Network {
                 stage: "模型下载".to_string(),
@@ -1057,11 +1057,11 @@ impl Orchestrator {
         //（2026-11-22 用户裁决：预下载 + Strata 复用，不重复下载）。
         // 2026-11-23 用户裁决：通过 EnginePlugin 多态方法 adapt_launch_args
         // 统一处理，引擎自管存储（Strata）覆写；llama.cpp 默认不动。
-        let engine_plugin = mangosteen_device::plugin::plugin_for(
+        let engine_plugin = mangosteen_engine::plugin::plugin_for(
             cloud_plan.engine.engine,
         );
         if !cloud_plan.engine.engine.capabilities().supports_model_path {
-            let model_size = mangosteen_device::remote::remote_file_size(&ssh, &cloud_plan.engine.model_path)
+            let model_size = mangosteen_engine::remote::remote_file_size(&ssh, &cloud_plan.engine.model_path)
                 .unwrap_or(0);
             if model_size > 0 {
                 if let Some(p) = engine_plugin {
@@ -1097,7 +1097,7 @@ impl Orchestrator {
             // 「远端 GPU 显存不足」（2026-11-22 实测：Strata 在 12GB 卡上
             // 通过专家热缓存仍可跑 125B MoE）。
             if cloud_plan.engine.engine.capabilities().supports_model_path {
-                match mangosteen_device::remote::remote_gpu_memory(&ssh) {
+                match mangosteen_engine::remote::remote_gpu_memory(&ssh) {
                     Ok(Some((total_vram, free_vram))) => {
                         let required = cloud_plan.vram_bytes_per_gpu;
                         let safety = 512u64 * 1024 * 1024;
@@ -1130,7 +1130,7 @@ impl Orchestrator {
         // 跳过该检查——否则会误报「远端模型文件不存在」（2026-11-22 实测）。
         if cloud_plan.engine.engine.capabilities().supports_model_path {
             let model_size =
-                mangosteen_device::remote::remote_file_size(&ssh, &cloud_plan.engine.model_path)?;
+                mangosteen_engine::remote::remote_file_size(&ssh, &cloud_plan.engine.model_path)?;
             if model_size == 0 {
                 let e = MnError::Network {
                     stage: "启动云端推理服务".to_string(),
@@ -1156,7 +1156,7 @@ impl Orchestrator {
             // 明文端口 → 永远 unactive（2026-11-25 修复）。
             let strata_engine = cloud_plan.engine.engine
                 == mangosteen_core::config::InferenceEngine::Strata;
-            if let Ok(out) = mangosteen_device::remote::ssh_exec(&ssh, &tls_check, 15) {
+            if let Ok(out) = mangosteen_engine::remote::ssh_exec(&ssh, &tls_check, 15) {
                 if out.trim() == "yes" && !strata_engine {
                     cloud_plan.tls = true;
                     // 立即写回台账：runprobe 探活、网关 relay、恢复路径都从
@@ -1204,7 +1204,7 @@ impl Orchestrator {
                 "curl -fsS --max-time 3 http://127.0.0.1:{engine_port}/v1/models 2>/dev/null | grep -q '{model_name}' && echo already_running || echo not_running"
             );
             let mut already_running = false;
-            if let Ok(out) = mangosteen_device::remote::ssh_exec(&ssh, &dedup_probe, 15) {
+            if let Ok(out) = mangosteen_engine::remote::ssh_exec(&ssh, &dedup_probe, 15) {
                 if out.trim() == "already_running" {
                     eprintln!("[ready-poll] 端口 {engine_port} 已监听，跳过启动（模型可能已部署）");
                     already_running = true;
@@ -1219,7 +1219,7 @@ impl Orchestrator {
             } else {
             loop {
                 attempt_num += 1;
-                if let Ok(out) = mangosteen_device::remote::ssh_exec(&ssh, &ready_probe, 30) {
+                if let Ok(out) = mangosteen_engine::remote::ssh_exec(&ssh, &ready_probe, 30) {
                     eprintln!(
                         "[ready-poll] attempt={} elapsed={}s output={:?}",
                         attempt_num,
@@ -1242,7 +1242,7 @@ impl Orchestrator {
                 }
                 if probe_start.elapsed() >= ready_budget {
                     perf.leave("远端引擎就绪");
-                    let tail = mangosteen_device::remote::ssh_exec(
+                    let tail = mangosteen_engine::remote::ssh_exec(
                         &ssh,
                         &format!("tail -20 {workdir}/strata.log 2>/dev/null || tail -20 {workdir}/llama.log 2>/dev/null"),
                         15,
@@ -1332,7 +1332,7 @@ impl Orchestrator {
         // 2026-11-23 实测：health_url(host=llama-server) 导致健康检查
         // 必然失败。网关转发层有自己的 host 逻辑（inference.rs 独立处理
         // llama-server 映射），此处只拼本地隧道 URL。
-        let engine_plugin = mangosteen_device::plugin::plugin_for(
+        let engine_plugin = mangosteen_engine::plugin::plugin_for(
             cloud_plan.engine.engine,
         );
         let tls_on = engine_plugin
@@ -1353,7 +1353,7 @@ impl Orchestrator {
         // 健康检查：Strata 用 /v1/models（HTTP，无 TLS），llama.cpp 用 /health（可能 HTTPS）
         // 通过 capabilities.api_key_mode 判断是否需要 Bearer Token
         let api_key = cloud_plan.engine.api_key.as_deref();
-        let health_result = mangosteen_device::remote::wait_http_ready_with_key(
+        let health_result = mangosteen_engine::remote::wait_http_ready_with_key(
             &health,
             timeout,
             Duration::from_secs(2),
@@ -1364,7 +1364,7 @@ impl Orchestrator {
             // 诊断信息（P1 修复，2026-11-25）：多态分发到引擎插件的
             // start_diagnostics——llama.cpp 走 pid/日志/端口专属诊断，
             // 其它引擎走默认实现（tail 引擎日志）。
-            let diagnostic = match mangosteen_device::plugin_for(cloud_plan.engine.engine) {
+            let diagnostic = match mangosteen_engine::plugin_for(cloud_plan.engine.engine) {
                 Some(p) => p
                     .start_diagnostics(&ssh, &workdir, cloud_plan.engine_port)
                     .unwrap_or_else(|diag_err| format!("远端诊断获取失败：{diag_err}")),
@@ -1411,7 +1411,7 @@ impl Orchestrator {
             StageOutcome::Running,
             format!("正在建立本地网关到远端模型的隧道：127.0.0.1:{local_port}"),
         );
-        if let Err(e) = mangosteen_device::remote::wait_http_ready(
+        if let Err(e) = mangosteen_engine::remote::wait_http_ready(
             &health,
             Duration::from_secs(10),
             Duration::from_secs(1),
@@ -1470,27 +1470,19 @@ impl Orchestrator {
         let engine = own.as_ref()
             .map(|c| c.engine.engine)
             .unwrap_or(mangosteen_core::config::InferenceEngine::LlamaCpp);
+        let plugin = mangosteen_engine::builtin_plugin(engine);
         match own.as_ref().map(|c| {
             let p = c.model_path.rsplit('/').next().unwrap_or(&c.model_path);
             (c.engine_port, if p.is_empty() { None } else { Some(p.to_string()) })
         }) {
             Some((_port, Some(m))) => {
-                match mangosteen_device::plugin_for(engine) {
-                    Some(p) => { let _ = p.stop_by_model(ssh, workdir, &m); }
-                    None => { let _ = mangosteen_device::llama_cpp::stop_llama_server_by_model(ssh, workdir, &m); }
-                }
+                let _ = plugin.map(|p| p.stop_by_model(ssh, workdir, &m));
             }
             Some((port, None)) => {
-                match mangosteen_device::plugin_for(engine) {
-                    Some(p) => { let _ = p.stop_on_port(ssh, workdir, port); }
-                    None => { let _ = mangosteen_device::llama_cpp::stop_llama_server_on_port(ssh, workdir, Some(port)); }
-                }
+                let _ = plugin.map(|p| p.stop_on_port(ssh, workdir, port));
             }
             None => {
-                match mangosteen_device::plugin_for(engine) {
-                    Some(p) => { let _ = p.stop(ssh, workdir); }
-                    None => { let _ = mangosteen_device::llama_cpp::stop_llama_server(ssh, workdir); }
-                }
+                let _ = plugin.map(|p| p.stop(ssh, workdir));
             }
         }
 

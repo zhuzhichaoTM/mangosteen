@@ -33,7 +33,7 @@ pub struct PreparedCloud {
     /// 完整方案（含云端参数，台账已写入）
     pub plan: mangosteen_core::plan::DeploymentPlan,
     /// 远端连接信息（内存持有，不落盘）
-    pub ssh: mangosteen_device::remote::SshTarget,
+    pub ssh: mangosteen_engine::remote::SshTarget,
     /// 远端工作目录
     pub workdir: String,
 }
@@ -59,7 +59,7 @@ pub struct DeviceTarget {
     /// 配置里的设备条目（不含解析后的密码）
     pub device: mangosteen_core::config::RemoteDevice,
     /// 远端连接信息（含解析后的密码）
-    pub ssh: mangosteen_device::remote::SshTarget,
+    pub ssh: mangosteen_engine::remote::SshTarget,
     /// 远端工作目录
     pub workdir: String,
 }
@@ -82,7 +82,7 @@ impl DeviceTarget {
         };
         Self {
             device: d.clone(),
-            ssh: mangosteen_device::remote::SshTarget {
+            ssh: mangosteen_engine::remote::SshTarget {
                 host: d.host.clone(),
                 port: d.port,
                 user: d.user.clone(),

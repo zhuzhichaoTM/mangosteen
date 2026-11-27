@@ -172,7 +172,7 @@ impl GatewayServer {
         };
         let target =
             mangosteen_orchestration::DeviceTarget::from_config(&device, "/root/mangosteen");
-        match mangosteen_device::remote::ssh_exec(&target.ssh, "true", 30) {
+        match mangosteen_engine::remote::ssh_exec(&target.ssh, "true", 30) {
             Ok(_) => Response::json(
                 200,
                 &serde_json::json!({

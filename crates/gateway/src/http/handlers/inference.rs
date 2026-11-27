@@ -414,7 +414,7 @@ pub(crate) fn rebuild_snapshot(
                     .as_ref()
                     .map(|c| c.tls)
                     .unwrap_or(false)
-                    && !mangosteen_device::plugin::plugin_for(
+                    && !mangosteen_engine::plugin::plugin_for(
                         record.plan.cloud.as_ref().map(|c| c.engine.engine)
                             .unwrap_or_default(),
                     )
@@ -436,7 +436,7 @@ pub(crate) fn rebuild_snapshot(
                     .cloud
                     .as_ref()
                     .map(|c| {
-                        mangosteen_device::plugin::plugin_for(c.engine.engine)
+                        mangosteen_engine::plugin::plugin_for(c.engine.engine)
                             .map(|p| p.tls_enabled(c.tls))
                             .unwrap_or(c.tls)
                     })

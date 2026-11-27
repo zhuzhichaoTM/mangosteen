@@ -2269,7 +2269,7 @@ mod ssh_e2e_tests {
 
     /// 手动运行：
     /// `MN_SSH_E2E_HOST=... MN_SSH_E2E_PORT=23 MN_SSH_E2E_USER=root \
-    ///  MN_SSH_E2E_PASSWORD=... cargo test -p mangosteen-device \
+    ///  MN_SSH_E2E_PASSWORD=... cargo test -p mangosteen-engine \
     ///  ssh_e2e_tests::password_copy_id_then_key_login -- --ignored --nocapture`
     ///
     /// 密码只从环境变量读取，不写入源码；成功安装公钥后验证 BatchMode

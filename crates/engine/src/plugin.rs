@@ -67,6 +67,7 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
     /// 为目标节点生成标准化进程启动配置。
     ///
     /// 实现负责引擎专属 flags；调用方只指定绑定地址/端口，不解释配置内容。
+    /// 大模型启动参数适配由 `download_model` 和 `adapt_launch_args` 分离处理。
     fn launch_config(&self, plan: &LocalPlan, bind_host: &str, port: u16) -> EngineLaunchConfig;
 
     /// 探活一个**已在运行**的实例。
@@ -87,22 +88,11 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
     ///
     /// * `url` —— 引擎发行包/安装脚本地址（配置驱动，可独立于 app
     ///   版本演进）；返回 `Ok(None)` 表示「引擎已由镜像/系统提供」。
+    /// * `github_proxy` —— 下载代理池（分号分隔），用于 GitHub 镜像加速。
+    /// * `sha256` —— 引擎包 SHA256 校验值，下载后强校验。
+    /// * `gpu_model` —— GPU 型号，用于 P40/V100S 等老卡回落旧包。
     /// * 实现必须幂等：已存在且可执行时直接返回。
-    fn ensure_engine(
-        &self,
-        target: &crate::remote::SshTarget,
-        workdir: &str,
-        url: Option<&str>,
-    ) -> MnResult<Option<String>> {
-        let _ = (target, workdir, url);
-        Ok(None)
-    }
-
-    /// 带代理和 SHA256 的引擎准备（2026-11-26 修复）：
-    /// llama.cpp 包下载需要 github_proxy 代理池 + SHA256 校验。
-    /// * `gpu_model` —— GPU 型号，用于 P40/V100S 等老卡回落旧包（编排层不再做 GPU 感知，由引擎插件自行决定）。
-    /// 默认实现转发 ensure_engine（忽略代理/SHA256/gpu_model 参数）。
-    fn ensure_engine_with_proxy(
+    fn download_engine(
         &self,
         target: &crate::remote::SshTarget,
         workdir: &str,
@@ -111,8 +101,23 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
         sha256: &str,
         gpu_model: Option<&str>,
     ) -> MnResult<Option<String>> {
-        let _ = (github_proxy, sha256, gpu_model);
-        self.ensure_engine(target, workdir, url)
+        let _ = (target, workdir, url, github_proxy, sha256, gpu_model);
+        Ok(None)
+    }
+
+    /// 远端下载模型文件：确保模型 GGUF 权重就位。
+    ///
+    /// * `plan` —— 部署计划（包含模型路径/下载 URL/SHA256 等）。
+    /// * 返回 `Ok(Some(path))` 表示模型文件已就位，`Ok(None)` 表示模型已由引擎自管。
+    /// * 实现必须幂等：已存在且完整时直接返回。
+    fn download_model(
+        &self,
+        target: &crate::remote::SshTarget,
+        workdir: &str,
+        plan: &mangosteen_core::plan::CloudPlan,
+    ) -> MnResult<Option<String>> {
+        let _ = (target, workdir, plan);
+        Ok(None)
     }
 
     /// 在远端节点拉起引擎进程。
@@ -303,21 +308,9 @@ impl EnginePlugin for LlamaCppEngine {
 
     /// llama.cpp：下载发行包到 `{workdir}/bin/`（幂等）。
     ///
+    /// GPU 感知：P40/V100S 等老卡回落旧版 llama.cpp 包（CUDA 13.2 包不兼容）。
     /// 无 URL 或代理信息时退回「PATH / 镜像自带」探测（历史行为）。
-    fn ensure_engine(
-        &self,
-        target: &crate::remote::SshTarget,
-        workdir: &str,
-        url: Option<&str>,
-    ) -> MnResult<Option<String>> {
-        self.ensure_engine_with_proxy(target, workdir, url, "", "", None)
-    }
-
-    /// 引擎感知的 ensure_engine（带代理和 SHA256，2026-11-26 修复）：
-    /// llama.cpp 包下载需要 github_proxy 代理池 + SHA256 校验。
-    /// GPU 感知：P40/V100S 等老卡由本插件自行回落旧包 URL/SHA256，
-    /// 编排层不再做 GPU 感知判断。
-    fn ensure_engine_with_proxy(
+    fn download_engine(
         &self,
         target: &crate::remote::SshTarget,
         workdir: &str,

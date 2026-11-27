@@ -164,7 +164,7 @@ fn c1_cli_does_not_depend_on_execution_crates() {
 
     // CLI 只允许依赖：core（领域类型）、platform（路径/终端能力）、
     // base（台账只读）、gateway（唯一后端入口）
-    for forbidden in ["mangosteen-device", "mangosteen-provider"] {
+    for forbidden in ["mangosteen-engine", "mangosteen-provider"] {
         assert!(
             !manifest.contains(forbidden),
             "C1 违反：CLI 不得依赖 `{forbidden}`（网关唯一收口原则）。\
@@ -182,7 +182,7 @@ fn c1_cli_does_not_depend_on_execution_crates() {
 fn c1_cli_sources_do_not_import_execution_crates() {
     for (path, src) in crate_sources("mangosteen-cli") {
         let code = strip_comments_and_strings(&src);
-        for forbidden in ["mangosteen_device::", "mangosteen_provider::"] {
+        for forbidden in ["mangosteen_engine::", "mangosteen_provider::"] {
             assert!(
                 !code.contains(forbidden),
                 "C1 违反：{} 中出现 `{forbidden}`。\
@@ -306,7 +306,7 @@ fn c2_platform_code_is_centralized() {
         "mangosteen-core",
         "mangosteen-base",
         "mangosteen-session",
-        "mangosteen-device",
+        "mangosteen-engine",
         "mangosteen-provider",
         "mangosteen-gateway",
     ] {
@@ -384,7 +384,7 @@ fn c3_engine_differences_are_pluginized() {
 /// 「设置页能选、部署说未适配」这类自相矛盾。
 #[test]
 fn c3_engine_registry_is_single_source() {
-    let local: String = crate_sources("mangosteen-device")
+    let local: String = crate_sources("mangosteen-engine")
         .into_iter()
         .map(|(_, s)| s)
         .collect();
@@ -416,7 +416,7 @@ fn c3_engine_registry_is_single_source() {
             assert!(
                 !c.contains("pub fn with_builtin"),
                 "C3 违反：{} 自定义了引擎插件清单。\
-                 内置清单必须唯一（在 mangosteen-device）。",
+                 内置清单必须唯一（在 mangosteen-engine）。",
                 path.display()
             );
         }
@@ -430,7 +430,7 @@ fn c3_unimplemented_engines_are_absent_from_registry() {
     // 这条是行为契约，实现在 local crate 的单测里（plugin::tests），
     // 这里做源码级确认：内置注册只登记已实现的引擎。
     // 2026-11-23 用户裁决：Ollama 移除，当前仅 llama.cpp + Strata。
-    let src = crate_sources("mangosteen-device")
+    let src = crate_sources("mangosteen-engine")
         .into_iter()
         .find(|(p, _)| p.file_name().map(|f| f == "plugin.rs").unwrap_or(false))
         .map(|(_, s)| s)
@@ -456,7 +456,7 @@ fn c3_unimplemented_engines_are_absent_from_registry() {
 /// C7：云供应商层只负责节点供应，不得持有模型下载/引擎启停逻辑。
 ///
 /// 云端部署同样要下载模型、准备并拉起推理引擎；这些执行语义必须复用
-/// `mangosteen-device`，否则同一套「模型 → 引擎」行为会出现两份实现，
+/// `mangosteen-engine`，否则同一套「模型 → 引擎」行为会出现两份实现，
 /// 改一处漏一处。
 #[test]
 fn c7_provider_does_not_run_models() {
@@ -482,7 +482,7 @@ fn c7_provider_does_not_run_models() {
 /// C7b：`DeviceRuntime` 必须同时覆盖本地与远端目标。
 #[test]
 fn c7_device_runtime_covers_local_and_remote() {
-    let src: String = crate_sources("mangosteen-device")
+    let src: String = crate_sources("mangosteen-engine")
         .into_iter()
         .map(|(_, s)| s)
         .collect();
@@ -561,7 +561,7 @@ fn c5_dependency_direction_is_top_down() {
             &["mangosteen-core", "mangosteen-platform"],
         ),
         (
-            "mangosteen-device",
+            "mangosteen-engine",
             &["mangosteen-core", "mangosteen-platform"],
         ),
         (
@@ -571,7 +571,7 @@ fn c5_dependency_direction_is_top_down() {
             &[
                 "mangosteen-core",
                 "mangosteen-platform",
-                "mangosteen-device",
+                "mangosteen-engine",
             ],
         ),
         (
@@ -583,7 +583,7 @@ fn c5_dependency_direction_is_top_down() {
                 "mangosteen-platform",
                 "mangosteen-base",
                 "mangosteen-session",
-                "mangosteen-device",
+                "mangosteen-engine",
                 "mangosteen-provider",
             ],
         ),
@@ -597,7 +597,7 @@ fn c5_dependency_direction_is_top_down() {
                 "mangosteen-session",
                 // 部署编排与运行生命周期在第三层，网关只做收口
                 "mangosteen-orchestration",
-                "mangosteen-device",
+                "mangosteen-engine",
                 "mangosteen-provider",
             ],
         ),
@@ -619,7 +619,7 @@ fn c5_dependency_direction_is_top_down() {
         "mangosteen-platform",
         "mangosteen-base",
         "mangosteen-session",
-        "mangosteen-device",
+        "mangosteen-engine",
         "mangosteen-provider",
         "mangosteen-orchestration",
         "mangosteen-gateway",
@@ -649,7 +649,7 @@ fn c5_base_does_not_depend_on_execution_or_gateway() {
     let manifest = crate_manifest("mangosteen-base");
     for forbidden in [
         "mangosteen-gateway",
-        "mangosteen-device",
+        "mangosteen-engine",
         "mangosteen-provider",
         "mangosteen-cli",
     ] {
@@ -756,7 +756,7 @@ fn c6_five_layer_architecture_is_complete() {
         "第三层缺少「引擎管理」插件模块"
     );
     assert!(
-        crate_has("mangosteen-device", "pub trait EnginePlugin"),
+        crate_has("mangosteen-engine", "pub trait EnginePlugin"),
         "引擎管理缺少插件抽象（EnginePlugin）"
     );
     // 模块 2：模型评估
@@ -843,11 +843,11 @@ fn c6_five_layer_architecture_is_complete() {
     // 云端/远端节点，编排层消费 EnginePlugin::launch_config 生成远端
     // SSH 拉起参数。守护对象改为「引擎插件化」本体。
     assert!(
-        crate_has("mangosteen-device", "pub struct LlamaCppEngine"),
+        crate_has("mangosteen-engine", "pub struct LlamaCppEngine"),
         "第四层缺少 llama.cpp 引擎插件（LlamaCppEngine）"
     );
     assert!(
-        crate_has("mangosteen-device", "pub struct EngineRegistry"),
+        crate_has("mangosteen-engine", "pub struct EngineRegistry"),
         "第四层缺少引擎插件注册表（EngineRegistry）"
     );
 
@@ -906,7 +906,7 @@ fn workspace_contains_all_layers() {
         "mangosteen-platform",
         "mangosteen-base",
         "mangosteen-session",
-        "mangosteen-device",
+        "mangosteen-engine",
         "mangosteen-provider",
         "mangosteen-gateway",
         "mangosteen-cli",
@@ -940,7 +940,7 @@ fn no_unwrap_in_production_paths() {
         "mangosteen-core",
         "mangosteen-platform",
         "mangosteen-base",
-        "mangosteen-device",
+        "mangosteen-engine",
         "mangosteen-provider",
         "mangosteen-gateway",
     ] {

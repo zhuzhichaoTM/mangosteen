@@ -37,7 +37,7 @@ use mangosteen_base::state::StateStore;
 use mangosteen_base::ModelStore;
 use mangosteen_core::config::{Config, SchedulerConfig};
 use mangosteen_core::MnResult;
-use mangosteen_device::LlamaCppEngine;
+use mangosteen_engine::LlamaCppEngine;
 pub use mangosteen_orchestration::deployment::{
     CloudCandidateBrief, CloudInstanceBrief, CloudPreview, DeploymentPreview, PreparedDeployment,
 };

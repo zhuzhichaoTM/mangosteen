@@ -1,5 +1,5 @@
 [package]
-name = "mangosteen-device"
+name = "mangosteen-engine"
 description = "Mangosteen 第四层·设备执行层：本地引擎插件、进程运行时与模型工作空间"
 version.workspace = true
 edition.workspace = true

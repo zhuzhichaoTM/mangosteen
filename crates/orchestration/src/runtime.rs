@@ -13,7 +13,7 @@ use mangosteen_core::config::{Config, SchedulerConfig};
 use mangosteen_core::plan::ComputeOrigin;
 use mangosteen_core::policy::SelectionConstraints;
 use mangosteen_core::{MnError, MnResult};
-use mangosteen_device::llama_cpp::LlamaCppEngine;
+use mangosteen_engine::llama_cpp::LlamaCppEngine;
 use mangosteen_provider::orchestrator::CloudOrchestrator;
 use mangosteen_provider::TunnelManager;
 
@@ -101,9 +101,9 @@ pub struct Orchestrator {
     ///
     /// 编排核心层·引擎管理的落地形态：编排层只按 `config.local.engine`
     /// 取对应插件，**不写任何引擎专属分支**。新增推理框架只需在
-    /// `mangosteen_device::EngineRegistry::with_builtin` 里登记，
+    /// `mangosteen_engine::EngineRegistry::with_builtin` 里登记，
     /// 本层一行不动（基线「推理引擎插件化原则」）。
-    engines_registry: mangosteen_device::EngineRegistry,
+    engines_registry: mangosteen_engine::EngineRegistry,
     /// 云端编排器。
     ///
     /// 内部锁：与 `device_tunnels` 同理——部署长操作绝不持上层锁，
@@ -189,7 +189,7 @@ impl Orchestrator {
                 .password
                 .resolve(mangosteen_platform::paths::real_env)
                 .ok();
-            let target = mangosteen_device::remote::SshTarget {
+            let target = mangosteen_engine::remote::SshTarget {
                 host: remote.host,
                 port: remote.port,
                 user: remote.user,
@@ -216,9 +216,9 @@ impl Orchestrator {
             // 编排层不关心有哪些引擎、各自怎么启动。本地 llama-server
             // 启动路径已撤销，编排层只保留插件化的 launch_config 能力
             // 供云端远端拉起使用。Ollama 已移除（用户裁决 2026-11-23）。
-            engines_registry: mangosteen_device::EngineRegistry::with_builtin(
+            engines_registry: mangosteen_engine::EngineRegistry::with_builtin(
                 local_engine,
-                mangosteen_device::StrataEngine::new(),
+                mangosteen_engine::StrataEngine::new(),
             ),
             cloud: std::sync::Mutex::new(cloud),
             device_tunnels: std::sync::Mutex::new(device_tunnels),
@@ -291,7 +291,7 @@ impl Orchestrator {
             })?;
 
         let target = crate::deployment::DeviceTarget::from_config(&device, &self.config().cloud.remote_workdir);
-        mangosteen_device::remote::ssh_exec(&target.ssh, "true", 30)?;
+        mangosteen_engine::remote::ssh_exec(&target.ssh, "true", 30)?;
         Ok(())
     }
 

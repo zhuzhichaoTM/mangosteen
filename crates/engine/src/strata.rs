@@ -152,11 +152,14 @@ impl EnginePlugin for StrataEngine {
     /// `url` 为官方 install.sh 地址（国内节点可换成镜像地址）。
     /// `feed` 为发布目录（`STRATA_FEED`，国内节点可换成 GitHub 镜像代理）。
     /// 两者都为空时回落官方 GitHub。
-    fn ensure_engine(
+    fn download_engine(
         &self,
         target: &SshTarget,
         workdir: &str,
         url: Option<&str>,
+        _github_proxy: &str,
+        _sha256: &str,
+        _gpu_model: Option<&str>,
     ) -> MnResult<Option<String>> {
         let wd = workdir.trim_end_matches('/');
         // 以 deploy 用户完全控制的新目录存放 strata 二进制，避开 root 在

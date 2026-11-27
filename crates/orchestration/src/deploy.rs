@@ -280,9 +280,9 @@ impl Orchestrator {
             .filter(|r| r.status.is_active())
             .filter_map(|r| r.plan.cloud.map(|c| c.engine_port))
             .collect();
-        (mangosteen_device::remote::LLAMA_CPP_PORT..=8191u16)
+        (mangosteen_engine::remote::LLAMA_CPP_PORT..=8191u16)
             .find(|port| !used.contains(port))
-            .unwrap_or(mangosteen_device::remote::LLAMA_CPP_PORT)
+            .unwrap_or(mangosteen_engine::remote::LLAMA_CPP_PORT)
     }
 
     /// 生成部署 ID。

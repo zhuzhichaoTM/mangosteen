@@ -27,7 +27,7 @@
 //! 2. **网关唯一收口**：CLI 与 TUI 不持有 `LlamaCppEngine` / `CloudOrchestrator`
 //!    的直接引用，一切经过 [`Gateway`]；
 //! 3. **引擎差异插件化**：本层不按引擎写分支。新增推理框架只加
-//!    `EnginePlugin`（见 `mangosteen_device::EngineRegistry`），
+//!    `EnginePlugin`（见 `mangosteen_engine::EngineRegistry`），
 //!    网关里出现 `InferenceEngine::` 字面量即违规。
 //!
 //! 这三条由 `tests/layering.rs` 与 `scheduler::tests` 里的不变量测试共同守护。

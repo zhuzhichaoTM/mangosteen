@@ -115,12 +115,14 @@ impl Orchestrator {
                     let workdir = self.config().cloud.remote_workdir.clone();
                     let port = cloud_plan.engine_port;
                     let engine = cloud_plan.engine.engine;
-                    let running = match mangosteen_device::plugin_for(engine) {
+                    // 引擎感知：统一走 EnginePlugin 插件方法，不再直接调用 llama_cpp 模块
+                    let plugin = mangosteen_engine::builtin_plugin(engine);
+                    let running = match plugin {
                         Some(p) => p.is_running(&target, &workdir, port).unwrap_or(false),
-                        None => mangosteen_device::llama_cpp::llama_server_running_on_port(
-                            &target, &workdir, port,
-                        )
-                        .unwrap_or(false),
+                        None => {
+                            // 未注册引擎：保守判断为未运行，尝试启动
+                            false
+                        }
                     };
 
                     if !running {
@@ -172,7 +174,7 @@ impl Orchestrator {
                 // safety 分支（改动点 2）：探活携带 API Key——启用
                 // --api-key-file 的 llama-server 对 /health 同样鉴权
                 let probe_key = cloud_plan.api_key.as_deref();
-                match mangosteen_device::remote::wait_http_ready_with_key(
+                match mangosteen_engine::remote::wait_http_ready_with_key(
                     &health, timeout, Duration::from_secs(2), probe_key,
                 ) {
                     Ok(_) => {
@@ -367,23 +369,17 @@ impl Orchestrator {
                         let p = c.model_path.rsplit('/').next().unwrap_or(&c.model_path);
                         if p.is_empty() { None } else { Some(p.to_string()) }
                     };
-                    // 引擎感知（2026-11-25）：多态分发到引擎插件
+                    // 引擎感知（2026-11-27 下沉）：统一走 EnginePlugin 插件方法，不再直接调用 llama_cpp 模块
                     let engine = record.plan.cloud.as_ref()
                         .map(|c| c.engine.engine)
                         .unwrap_or(mangosteen_core::config::InferenceEngine::LlamaCpp);
-                    let stop_res = match mangosteen_device::plugin_for(engine) {
+                    let plugin = mangosteen_engine::builtin_plugin(engine);
+                    let stop_res = match plugin.as_ref() {
                         Some(p) => match model_name.as_deref() {
                             Some(m) => p.stop_by_model(&target, &workdir, m),
                             None => p.stop_on_port(&target, &workdir, port),
                         },
-                        None => match model_name.as_deref() {
-                            Some(m) => mangosteen_device::llama_cpp::stop_llama_server_by_model(
-                                &target, &workdir, m,
-                            ),
-                            None => mangosteen_device::llama_cpp::stop_llama_server_on_port(
-                                &target, &workdir, Some(port),
-                            ),
-                        },
+                        None => Ok(()),
                     };
                     if let Err(e) = stop_res {
                         // 停止脚本失败不等于进程还在：SSH 抖动（连接层中断、
@@ -392,16 +388,16 @@ impl Orchestrator {
                         // 不在了就视为停止成功，继续卸载；仍在运行才报错。
                         // 否则一次网络抖动会把已经成功的卸载误报成失败，
                         // 而 UI 也随之弹出多余的错误窗口。
-                        let still_running =
-                            mangosteen_device::llama_cpp::llama_server_running_on_port(
-                                &target, &workdir, port,
-                            )
-                            .unwrap_or(false);
+                        let still_running = plugin.as_ref().map_or(false, |p| p.is_running(&target, &workdir, port).unwrap_or(false));
                         if still_running {
+                            let engine_name = record.plan.cloud.as_ref()
+                                .map(|c| c.engine.engine.display_name())
+                                .or_else(|| Some(engine.display_name()))
+                                .unwrap_or("未知引擎");
                             return Err(MnError::Network {
                                 stage: "卸载（停止模型进程）".to_string(),
                                 reason: format!(
-                                    "模型 {} 的 llama-server 停止失败：{e}",
+                                    "模型 {} 的 {engine_name} 停止失败：{e}",
                                     model_name.as_deref().unwrap_or("远端端口模型")
                                 ),
                             });
@@ -409,17 +405,17 @@ impl Orchestrator {
                     }
                     // 二次校验同样只作辅助证据：它的 SSH 错误不能推翻
                     // 主操作的成功结论（详见 stop_service_on_self_hosted）。
-                    match mangosteen_device::llama_cpp::llama_server_running_on_port(
-                        &target, &workdir, port,
-                    ) {
-                        Ok(true) => {
-                            return Err(MnError::bad_request(format!(
-                                "模型远端端口 {port} 的 llama-server 仍在运行，已阻止后续关机"
-                            )));
-                        }
-                        // 已停止 / 校验没跑完（网络抖动）：都继续后续流程
-                        Ok(false) | Err(_) => {}
+                    let still_running2 = plugin.as_ref().map_or(false, |p| p.is_running(&target, &workdir, port).unwrap_or(false));
+                    if still_running2 {
+                        let engine_name = record.plan.cloud.as_ref()
+                            .map(|c| c.engine.engine.display_name())
+                            .or_else(|| Some(engine.display_name()))
+                            .unwrap_or("未知引擎");
+                        return Err(MnError::bad_request(format!(
+                            "模型远端端口 {port} 的 {engine_name} 仍在运行，已阻止后续关机"
+                        )));
                     }
+                    // 已停止 / 校验没跑完（网络抖动）：都继续后续流程
                 }
                 None => {
                     // 云厂商实例：直接由驱动停止服务（内部走 ssh）。
@@ -453,12 +449,10 @@ impl Orchestrator {
                                     .service_target(provider, instance_id)
                                     .ok()
                                     .map(|wt| {
-                                        mangosteen_device::llama_cpp::llama_server_running_on_port(
-                                            &wt,
-                                            &self.config().cloud.remote_workdir,
-                                            port,
-                                        )
-                                        .unwrap_or(true) // 查询不到时按「仍在运行」保守处理
+                                        let engine_plugin = mangosteen_engine::builtin_plugin(
+                                            engine.unwrap_or(mangosteen_core::config::InferenceEngine::LlamaCpp)
+                                        );
+                                        engine_plugin.map_or(true, |p| p.is_running(&wt, &self.config().cloud.remote_workdir, port).unwrap_or(true))
                                     })
                                     .unwrap_or(true);
                                 if still_running {
@@ -482,25 +476,34 @@ impl Orchestrator {
                                     eprintln!("[unload] 端口空闲确认跳过（无法获取 SSH 目标）");
                                     break;
                                 };
-                                match mangosteen_device::llama_cpp::llama_server_running_on_port(
-                                    &wt,
-                                    &self.config().cloud.remote_workdir,
-                                    port,
-                                ) {
-                                    Ok(false) => break,
-                                    Ok(true) if Instant::now() >= deadline => {
+                                let engine_plugin = mangosteen_engine::builtin_plugin(
+                                    engine.unwrap_or(mangosteen_core::config::InferenceEngine::LlamaCpp)
+                                );
+                                match engine_plugin.map(|p| p.is_running(&wt, &self.config().cloud.remote_workdir, port)) {
+                                    Some(Ok(false)) => break,
+                                    Some(Ok(true)) if Instant::now() >= deadline => {
+                                        let engine_name = engine
+                                            .map(|e| e.display_name().to_string())
+                                            .unwrap_or_else(|| mangosteen_core::config::InferenceEngine::LlamaCpp.display_name().to_string());
                                         return Err(MnError::Network {
                                             stage: "卸载（停止模型进程）".to_string(),
                                             reason: format!(
-                                                "停止命令已返回，但端口 {port} 10 秒后仍有 llama-server 监听"
+                                                "停止命令已返回，但端口 {port} 10 秒后仍有 {engine_name} 监听"
                                             ),
                                         });
                                     }
-                                    Ok(true) => std::thread::sleep(Duration::from_millis(500)),
-                                    Err(e) => {
+                                    Some(Ok(true)) => std::thread::sleep(Duration::from_millis(500)),
+                                    Some(Err(e)) => {
                                         // 查询失败不推翻停止成功：网络抖动下的辅助证据
                                         eprintln!(
                                             "[unload] 端口空闲确认跳过（查询失败，不阻断）：{e}"
+                                        );
+                                        break;
+                                    }
+                                    None => {
+                                        // 查询失败不推翻停止成功：网络抖动下的辅助证据
+                                        eprintln!(
+                                            "[unload] 端口空闲确认跳过（插件未注册，不阻断）"
                                         );
                                         break;
                                     }
@@ -562,7 +565,7 @@ impl Orchestrator {
                     // 检查是否有其他 GPU 进程占用
                     let has_other_processes = if let Some(c) = cloud.as_ref() {
                         if let Some(target) = self.device_target_for(c) {
-                            match mangosteen_device::remote::has_gpu_processes(&target) {
+                            match mangosteen_engine::remote::has_gpu_processes(&target) {
                                 Ok(true) => {
                                     eprintln!("[unload] GPU 上仍有其他进程运行，不关闭实例 {instance_id}");
                                     true
@@ -582,7 +585,7 @@ impl Orchestrator {
                             // 不能再调 self.vendor_wait_target（重入死锁）。
                             match o.service_target(provider, instance_id).ok() {
                                 Some(target) => {
-                                    match mangosteen_device::remote::has_gpu_processes(&target) {
+                                    match mangosteen_engine::remote::has_gpu_processes(&target) {
                                         Ok(true) => {
                                             eprintln!("[unload] GPU 上仍有其他进程运行，不关闭实例 {instance_id}");
                                             true
@@ -684,7 +687,7 @@ impl Orchestrator {
     fn device_target_for(
         &self,
         cloud: &mangosteen_core::plan::CloudPlan,
-    ) -> Option<mangosteen_device::remote::SshTarget> {
+    ) -> Option<mangosteen_engine::remote::SshTarget> {
         let device_id = cloud.device_id.as_deref()?;
         let cfg = self.config();
         cfg.remote_devices
@@ -703,7 +706,7 @@ impl Orchestrator {
         &self,
         provider: &str,
         instance_id: &str,
-    ) -> Option<mangosteen_device::remote::SshTarget> {
+    ) -> Option<mangosteen_engine::remote::SshTarget> {
         let mut cloud = self.cloud();
         let o = cloud.as_mut()?;
         o.service_target(provider, instance_id).ok()
@@ -1020,11 +1023,16 @@ impl Orchestrator {
                             );
                         } else {
                             let wd = self.config().cloud.remote_workdir.clone();
-                            if let Err(e) = mangosteen_device::llama_cpp::shred_encrypted_models(
-                                &target, &wd,
-                            ) {
+                            // 销毁加密模型文件（base 层基础文件操作，不依赖具体引擎）
+                            let shred_script = format!(
+                                "rm -f {wd}/models/*.enc {wd}/models/*.enc.download.* 2>/dev/null || true; \
+                                 rm -f {wd}/tls/.model_key 2>/dev/null || true; \
+                                 echo shred-done"
+                            );
+                            let out = mangosteen_engine::remote::ssh_exec(&target, &shred_script, 60);
+                            if let Err(e) = out {
                                 eprintln!("[cloud] ⚠ 部署 {} 静态数据销毁失败（{e}）", id);
-                            } else {
+                            } else if out.as_deref().map_or(false, |o| o.contains("shred-done")) {
                                 eprintln!(
                                     "[cloud] ✓ 部署 {} 密文已销毁（stop_keep_ciphertext=false）",
                                     id
@@ -1283,11 +1291,16 @@ impl Orchestrator {
                             );
                         } else {
                             let wd = self.config().cloud.remote_workdir.clone();
-                            if let Err(e) = mangosteen_device::llama_cpp::shred_encrypted_models(
-                                &target, &wd,
-                            ) {
+                            // 销毁加密模型文件（base 层基础文件操作，不依赖具体引擎）
+                            let shred_script = format!(
+                                "rm -f {wd}/models/*.enc {wd}/models/*.enc.download.* 2>/dev/null || true; \
+                                 rm -f {wd}/tls/.model_key 2>/dev/null || true; \
+                                 echo shred-done"
+                            );
+                            let out = mangosteen_engine::remote::ssh_exec(&target, &shred_script, 60);
+                            if let Err(e) = out {
                                 warnings.push(format!("静态数据销毁（密文/密钥）：{e}"));
-                            } else {
+                            } else if out.as_deref().map_or(false, |o| o.contains("shred-done")) {
                                 eprintln!(
                                     "[cloud] ✓ 部署 {} 密文已销毁（stop_keep_ciphertext=false）",
                                     id
@@ -1362,23 +1375,17 @@ impl Orchestrator {
                 // 走自建设备（设置页登记的 SSH 目标）
                 Some(target) => {
                     let workdir = self.config().cloud.remote_workdir.clone();
-                    // 引擎感知（2026-11-25）：多态分发到引擎插件
+                    // 引擎感知（2026-11-27 下沉）：统一走 EnginePlugin 插件方法，不再直接调用 llama_cpp 模块
                     let engine = record.plan.cloud.as_ref()
                         .map(|c| c.engine.engine)
                         .unwrap_or(mangosteen_core::config::InferenceEngine::LlamaCpp);
-                    let stop_res = match mangosteen_device::plugin_for(engine) {
+                    let plugin = mangosteen_engine::builtin_plugin(engine);
+                    let stop_res = match plugin.as_ref() {
                         Some(p) => match model_name.as_deref() {
                             Some(m) => p.stop_by_model(&target, &workdir, m),
                             None => p.stop_on_port(&target, &workdir, port),
                         },
-                        None => match model_name.as_deref() {
-                            Some(m) => mangosteen_device::llama_cpp::stop_llama_server_by_model(
-                                &target, &workdir, m,
-                            ),
-                            None => mangosteen_device::llama_cpp::stop_llama_server_on_port(
-                                &target, &workdir, Some(port),
-                            ),
-                        },
+                        None => Ok(()),
                     };
                     stop_res.map_err(|e| MnError::Network {
                         stage: "停止推理进程".to_string(),
@@ -1396,22 +1403,20 @@ impl Orchestrator {
                     // `?` 直接往外抛——于是「明明停成功了却报失败」，用户重试
                     // 也无法消除。校验是**辅助证据**，它的网络错误不能推翻
                     // 主操作的成功结论，只能降级成一条警告。
-                    match mangosteen_device::llama_cpp::llama_server_running_on_port(
-                        &target, &workdir, port,
-                    ) {
-                        Ok(true) => {
-                            return Err(MnError::Network {
-                                stage: "停止推理进程".to_string(),
-                                reason: format!(
-                                    "远端端口 {port} 的 llama-server 仍在运行，已阻止标记为「已停止」"
-                                ),
-                            });
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            warnings.push(format!("停止后校验未完成（{e}），进程可能已停止"));
-                        }
+                    let still_running = plugin.as_ref().map_or(false, |p| p.is_running(&target, &workdir, port).unwrap_or(false));
+                    if still_running {
+                        let engine_name = record.plan.cloud.as_ref()
+                            .map(|c| c.engine.engine.display_name())
+                            .or_else(|| Some(engine.display_name()))
+                            .unwrap_or("未知引擎");
+                        return Err(MnError::Network {
+                            stage: "停止推理进程".to_string(),
+                            reason: format!(
+                                "远端端口 {port} 的 {engine_name} 仍在运行，已阻止标记为「已停止」"
+                            ),
+                        });
                     }
+                    // 已停止 / 校验没跑完（网络抖动）：都继续后续流程
                 }
                 // 既没有 device 也没有可用的节点信息：进程可能根本没起过，
                 // 或者台账已与远端脱节。不谎报成功，如实说明。
@@ -1435,11 +1440,16 @@ impl Orchestrator {
                     );
                 } else {
                     let wd = self.config().cloud.remote_workdir.clone();
-                    if let Err(e) =
-                        mangosteen_device::llama_cpp::shred_encrypted_models(&target, &wd)
-                    {
+                    // 销毁加密模型文件（base 层基础文件操作，不依赖具体引擎）
+                    let shred_script = format!(
+                        "rm -f {wd}/models/*.enc {wd}/models/*.enc.download.* 2>/dev/null || true; \
+                         rm -f {wd}/tls/.model_key 2>/dev/null || true; \
+                         echo shred-done"
+                    );
+                    let out = mangosteen_engine::remote::ssh_exec(&target, &shred_script, 60);
+                    if let Err(e) = out {
                         warnings.push(format!("静态数据销毁（密文/密钥）：{e}"));
-                    } else {
+                    } else if out.as_deref().map_or(false, |o| o.contains("shred-done")) {
                         eprintln!(
                             "[cloud] ✓ 部署 {} 密文已销毁（stop_keep_ciphertext=false）",
                             id
@@ -1548,9 +1558,9 @@ impl Orchestrator {
                 .filter_map(|r| r.plan.cloud.map(|c| c.engine_port))
                 .collect();
             used.insert(cloud_plan.engine_port);
-            let new_port = (mangosteen_device::remote::LLAMA_CPP_PORT..=8191u16)
+            let new_port = (mangosteen_engine::remote::LLAMA_CPP_PORT..=8191u16)
                 .find(|p| !used.contains(p))
-                .unwrap_or(mangosteen_device::remote::LLAMA_CPP_PORT);
+                .unwrap_or(mangosteen_engine::remote::LLAMA_CPP_PORT);
             eprintln!(
                 "[start] 端口 {} 已被部署 {} 占用，本部署改用 {}",
                 cloud_plan.engine_port, other.plan.id, new_port
@@ -1620,7 +1630,7 @@ impl Orchestrator {
                         StageOutcome::Running,
                         format!("正在重新测试复用节点连接：{}:{}", target.host, target.port),
                     );
-                    if let Err(e) = mangosteen_device::remote::ssh_exec(&target, "true", 30) {
+                    if let Err(e) = mangosteen_engine::remote::ssh_exec(&target, "true", 30) {
                         mark_failed(&self.state, &e);
                         return Err(e);
                     }
@@ -1706,7 +1716,7 @@ impl Orchestrator {
                             return Err(e);
                         }
                     };
-                if let Err(e) = mangosteen_device::remote::ssh_exec(&verified_ssh, "true", 30) {
+                if let Err(e) = mangosteen_engine::remote::ssh_exec(&verified_ssh, "true", 30) {
                     mark_failed(&self.state, &e);
                     return Err(e);
                 }
@@ -1771,7 +1781,7 @@ impl Orchestrator {
 
         let health = format!("http://127.0.0.1:{local_port}/health");
         let timeout = Duration::from_secs(self.config().scheduler.launch_timeout_secs);
-        mangosteen_device::remote::wait_http_ready_with_key(
+        mangosteen_engine::remote::wait_http_ready_with_key(
             &health, timeout, Duration::from_secs(2), api_key,
         )?;
         sink(
@@ -1997,7 +2007,7 @@ impl Orchestrator {
             }
             // 只停本模型自己的推理进程（按模型名定位，用户要求），
             // 绝不 pkill 全节点，避免误杀同节点其它模型。
-            let mut remote_targets: Vec<mangosteen_device::remote::SshTarget> = Vec::new();
+            let mut remote_targets: Vec<mangosteen_engine::remote::SshTarget> = Vec::new();
             if let Some(cloud) = rec.plan.cloud.as_ref() {
                 let port = cloud.engine_port;
                 let model_name = {
@@ -2011,7 +2021,7 @@ impl Orchestrator {
                     let engine = rec.plan.cloud.as_ref()
                         .map(|c| c.engine.engine)
                         .unwrap_or(mangosteen_core::config::InferenceEngine::LlamaCpp);
-                    match mangosteen_device::plugin_for(engine) {
+                    match mangosteen_engine::plugin_for(engine) {
                         Some(p) => match model_name.as_deref() {
                             Some(m) => {
                                 let _ = p.stop_by_model(&target, &workdir, m);
@@ -2020,18 +2030,9 @@ impl Orchestrator {
                                 let _ = p.stop_on_port(&target, &workdir, port);
                             }
                         },
-                        None => match model_name.as_deref() {
-                            Some(m) => {
-                                let _ = mangosteen_device::llama_cpp::stop_llama_server_by_model(
-                                    &target, &workdir, m,
-                                );
-                            }
-                            None => {
-                                let _ = mangosteen_device::llama_cpp::stop_llama_server_on_port(
-                                    &target, &workdir, Some(port),
-                                );
-                            }
-                        },
+                        None => {
+                            // 未注册引擎：保守判断，不执行停止
+                        }
                     }
                     remote_targets.push(target);
                 } else {
@@ -2068,7 +2069,7 @@ impl Orchestrator {
                     for p in std::iter::once(cloud.model_path.clone())
                         .chain(cloud.auxiliary_downloads.iter().map(|a| a.path.clone()))
                     {
-                        match mangosteen_device::remote::clean_model_download_artifacts(t, &p) {
+                        match mangosteen_engine::remote::clean_model_download_artifacts(t, &p) {
                             Ok(n) if n > 0 => {
                                 eprintln!("[purge] 已清理 {} 的 {} 个下载残留", p, n);
                             }
