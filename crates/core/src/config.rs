@@ -782,7 +782,8 @@ impl InferenceEngine {
     pub fn capabilities(self) -> EngineCapabilities {
         match self {
             Self::LlamaCpp => EngineCapabilities {
-                health_path: "/health",
+                // OpenAI 兼容健康检查：/v1/models（2026-11-27 用户裁决统一）
+                health_path: "/v1/models",
                 default_port: 8080,
                 supports_tls: true,
                 api_key_mode: ApiKeyMode::File,

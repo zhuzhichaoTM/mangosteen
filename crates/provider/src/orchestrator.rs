@@ -3135,10 +3135,16 @@ fn finish_provision(
     };
     let base = format!("http://127.0.0.1:{local_port}");
 
-    // Ollama 分支已随 OllamaEngine 移除（2026-11-23 用户裁决）；
-    // remote_model 永远 None（Ollama 专用字段），健康检查走 /health。
+    // 健康检查路径由引擎插件决定（2026-11-27 用户裁决：公共机制调度触发，
+    // 引擎负责执行）。LlamaCpp 用 /v1/models，Strata 用 /v1/models，
+    // Ollama 用 /（根路径）。
+    let health_path = plan
+        .engine
+        .engine
+        .capabilities()
+        .health_path;
     if let Err(e) = mangosteen_device::remote::wait_http_ready(
-        &format!("{base}/health"),
+        &format!("{base}{health_path}"),
         config.start_timeout,
         config.poll_interval,
     ) {

@@ -143,6 +143,9 @@ pub struct DeploymentRequest {
     /// 有值时，API 返回的模型列表和推理请求中使用此别名代替自动生成的模型 ID。
     /// 例如：`--alias qwen2.5-0.5b` → API 返回 `qwen2.5-0.5b` 而不是 `qwen2.5-0.5b-instruct:q4_k_m`。
     pub alias: Option<String>,
+    /// 部署引擎（如 llama.cpp / Strata），`None` = 使用默认引擎。
+    /// 部署时引擎插件负责下载/启动，编排层只负责调度触发。
+    pub engine: Option<mangosteen_core::config::InferenceEngine>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -187,6 +190,7 @@ impl Default for DeploymentRequest {
             config_template_text: None,
             auxiliary_models: Vec::new(),
             alias: None,
+            engine: None,
         }
     }
 }

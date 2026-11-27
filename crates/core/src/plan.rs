@@ -306,6 +306,12 @@ pub struct CloudPlan {
     /// 用户选定的规格 ID（`None` 表示自动选点）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_spec_id: Option<String>,
+    /// 部署引擎名称（如 `llama.cpp` / `Strata`），部署时下载/启动对应引擎。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_name: Option<String>,
+    /// 引擎二进制下载地址（llama-cpp-bin-linux-x86_64.tar.gz 等），部署时用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_download_url: Option<String>,
     /// 节点 SSH 端口（登录信息展示用）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_ssh_port: Option<u16>,
