@@ -100,7 +100,8 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
 
     /// 带代理和 SHA256 的引擎准备（2026-11-26 修复）：
     /// llama.cpp 包下载需要 github_proxy 代理池 + SHA256 校验。
-    /// 默认实现转发 ensure_engine（忽略代理参数）。
+    /// * `gpu_model` —— GPU 型号，用于 P40/V100S 等老卡回落旧包（编排层不再做 GPU 感知，由引擎插件自行决定）。
+    /// 默认实现转发 ensure_engine（忽略代理/SHA256/gpu_model 参数）。
     fn ensure_engine_with_proxy(
         &self,
         target: &crate::remote::SshTarget,
@@ -108,8 +109,9 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
         url: Option<&str>,
         github_proxy: &str,
         sha256: &str,
+        gpu_model: Option<&str>,
     ) -> MnResult<Option<String>> {
-        let _ = (github_proxy, sha256);
+        let _ = (github_proxy, sha256, gpu_model);
         self.ensure_engine(target, workdir, url)
     }
 
@@ -308,11 +310,13 @@ impl EnginePlugin for LlamaCppEngine {
         workdir: &str,
         url: Option<&str>,
     ) -> MnResult<Option<String>> {
-        self.ensure_engine_with_proxy(target, workdir, url, "", "")
+        self.ensure_engine_with_proxy(target, workdir, url, "", "", None)
     }
 
     /// 引擎感知的 ensure_engine（带代理和 SHA256，2026-11-26 修复）：
     /// llama.cpp 包下载需要 github_proxy 代理池 + SHA256 校验。
+    /// GPU 感知：P40/V100S 等老卡由本插件自行回落旧包 URL/SHA256，
+    /// 编排层不再做 GPU 感知判断。
     fn ensure_engine_with_proxy(
         &self,
         target: &crate::remote::SshTarget,
@@ -320,8 +324,23 @@ impl EnginePlugin for LlamaCppEngine {
         url: Option<&str>,
         github_proxy: &str,
         sha256: &str,
+        gpu_model: Option<&str>,
     ) -> MnResult<Option<String>> {
-        let url = url.filter(|u| !u.trim().is_empty());
+        // GPU 感知：P40/V100S 等老卡回落旧版 llama.cpp 包（CUDA 13.2 包不兼容）。
+        // 编排层不再做 is_legacy_gpu 判断，由引擎插件自行决定。
+        let (download_url, download_sha256) = match gpu_model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| mangosteen_core::config::is_legacy_gpu(m))
+            .unwrap_or(false)
+        {
+            true => (
+                Some(mangosteen_core::config::LLAMA_SERVER_URL_LEGACY_GPU),
+                mangosteen_core::config::LLAMA_SERVER_SHA256_LEGACY_GPU,
+            ),
+            false => (url, sha256),
+        };
+        let download_url = download_url.filter(|u| !u.trim().is_empty());
         // 已存在且可执行 → 直接复用（幂等）
         let bin = format!("{}/bin/llama-server", workdir.trim_end_matches('/'));
         let probe = crate::remote::ssh_exec(
@@ -332,10 +351,10 @@ impl EnginePlugin for LlamaCppEngine {
         if probe.trim() == "ok" {
             return Ok(Some(bin));
         }
-        match url {
+        match download_url {
             Some(url) => {
                 crate::llama_cpp::ensure_llama_server_from_archive(
-                    target, workdir, url, github_proxy, sha256,
+                    target, workdir, url, github_proxy, download_sha256,
                 )?;
                 Ok(Some(bin))
             }

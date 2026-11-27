@@ -713,30 +713,22 @@ impl Orchestrator {
             "正在配置目标节点的运行环境".to_string(),
         );
         let cfg = self.config();
-        // GPU 型号感知的引擎包选择（2026-11-25）：P40/V100S 回落旧版包
-        // gpu_model 来源优先级：requested_gpu_model（用户指定）> cloud_plan.gpu_model
-        // （实例型号）。--gpu-model P40 部署时 requested_gpu_model="P40"，
-        // cloud_plan.gpu_model 为空（复用实例时）——必须用 requested_gpu_model
-        // 才能正确选择旧版 llama.cpp 包（P40/V100S）。
+        // GPU 型号感知由引擎插件内部处理（2026-11-27 下沉）：编排层不再做
+        // is_legacy_gpu 判断，只传递 gpu_model 给插件，由插件决定 URL/SHA256。
         let gpu_model = cloud_plan
             .requested_gpu_model
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
             .or_else(|| cloud_plan.gpu_model_for_install());
-        // hash GPU 感知（2026-11-26）：P40/V100S 用旧包 hash，
-        // 其它卡用默认 cuda-13.2 包 hash
-        let sha256 = gpu_model.as_deref()
-            .filter(|m| mangosteen_core::config::is_legacy_gpu(m))
-            .map(|_| mangosteen_core::config::LLAMA_SERVER_SHA256_LEGACY_GPU)
-            .unwrap_or(&cfg.cloud.llama_server_sha256);
         mangosteen_provider::orchestrator::configure_node(
             &ssh,
             &device.workdir,
             cloud_plan.engine.engine,
-            cfg.cloud.engine_install_url_for_gpu(cloud_plan.engine.engine, gpu_model.as_deref()).as_deref(),
+            Some(cfg.cloud.llama_server_url.as_str()),
             &cfg.cloud.github_proxy,
-            Some(sha256),
+            Some(&cfg.cloud.llama_server_sha256),
+            gpu_model.as_deref(),
         )?;
         // sshd 加固不在此处执行（2026-11-18 用户裁决）：调整到「模型部署
         // 成功后」统一加固——下载/启动/健康检查期间 root 通道保持可用
@@ -957,18 +949,16 @@ impl Orchestrator {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
             .or_else(|| cloud_plan.gpu_model_for_install());
-        // hash GPU 感知（2026-11-26）：P40/V100S 用旧包 hash
-        let sha256 = gpu_model.as_deref()
-            .filter(|m| mangosteen_core::config::is_legacy_gpu(m))
-            .map(|_| mangosteen_core::config::LLAMA_SERVER_SHA256_LEGACY_GPU)
-            .unwrap_or(&cfg.cloud.llama_server_sha256);
+        // GPU 型号感知由引擎插件内部处理（2026-11-27 下沉）：编排层不再做
+        // is_legacy_gpu 判断，只传递 gpu_model 给插件，由插件决定 URL/SHA256。
         mangosteen_provider::orchestrator::configure_node(
             &ssh,
             &p.workdir,
             cloud_plan.engine.engine,
-            cfg.cloud.engine_install_url_for_gpu(cloud_plan.engine.engine, gpu_model.as_deref()).as_deref(),
+            Some(cfg.cloud.llama_server_url.as_str()),
             &cfg.cloud.github_proxy,
-            Some(sha256),
+            Some(&cfg.cloud.llama_server_sha256),
+            gpu_model.as_deref(),
         )?;
         // sshd 加固不在此处执行（2026-11-18 用户裁决）：调整到「模型部署
         // 成功后」统一加固——与 deploy_instance 路径一致，下载/启动/健康

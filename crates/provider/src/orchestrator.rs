@@ -1623,26 +1623,20 @@ fn bootstrap_deploy_target(
         if needs_llama_cpp {
             // 引擎感知下载（2026-11-27 收敛）：不再直接调 ensure_llama_server_from_archive，
             // 统一通过 EnginePlugin::ensure_engine_with_proxy 让引擎自己决定下载逻辑。
-            // GPU 感知（P40/V100S 用旧包 URL/hash）由插件内部处理。
+            // GPU 感知（P40/V100S 用旧包 URL/hash）由引擎插件内部处理，编排层不再做 is_legacy_gpu 判断。
             let plugin = mangosteen_device::builtin_plugin(engine.unwrap_or_default());
             // gpu_model 从 instance.spec.gpu.model 获取（Instance.spec 是 InstanceSpec）
             let gpu_model = Some(instance.spec.gpu.model.as_str())
                 .filter(|s| !s.trim().is_empty());
-            let is_legacy = gpu_model
-                .map(|m| mangosteen_core::config::is_legacy_gpu(m))
-                .unwrap_or(false);
-            let download_url = if is_legacy {
-                mangosteen_core::config::LLAMA_SERVER_URL_LEGACY_GPU
-            } else {
-                config.llama_server_url.as_str()
-            };
-            let sha256 = if is_legacy {
-                mangosteen_core::config::LLAMA_SERVER_SHA256_LEGACY_GPU
-            } else {
-                config.llama_server_sha256.as_str()
-            };
             match plugin
-                .map(|p| p.ensure_engine_with_proxy(&root, &workdir, Some(download_url), &config.github_proxy, sha256))
+                .map(|p| p.ensure_engine_with_proxy(
+                    &root,
+                    &workdir,
+                    Some(config.llama_server_url.as_str()),
+                    &config.github_proxy,
+                    &config.llama_server_sha256,
+                    gpu_model,
+                ))
                 .unwrap_or_else(|| Ok(None))
             {
                 Ok(Some(path)) => {
@@ -3093,28 +3087,22 @@ fn finish_provision(
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
             .or_else(|| plan.gpu_model_for_install());
-        // hash + url GPU 感知：P40/V100S 用旧包 url/hash，其它卡用默认 cuda-13.2 包
-        let is_legacy = gpu_model
+        // GPU 型号感知由引擎插件内部处理（2026-11-27 下沉）：编排层不再做
+        // is_legacy_gpu 判断，只传递 gpu_model 给插件，由插件决定 URL/SHA256。
+        let gpu_model = plan
+            .requested_gpu_model
             .as_deref()
-            .map(|m| mangosteen_core::config::is_legacy_gpu(m))
-            .unwrap_or(false);
-        let engine_url = if is_legacy {
-            Some(mangosteen_core::config::LLAMA_SERVER_URL_LEGACY_GPU)
-        } else {
-            config.engine_url(engine)
-        };
-        let sha256 = if is_legacy {
-            mangosteen_core::config::LLAMA_SERVER_SHA256_LEGACY_GPU
-        } else {
-            &config.llama_server_sha256
-        };
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| plan.gpu_model_for_install());
         if let Err(e) = prepare_node(
             &target,
             &workdir,
             plan,
-            engine_url.as_deref(),
+            Some(config.llama_server_url.as_str()),
             &config.github_proxy,
-            Some(sha256),
+            Some(&config.llama_server_sha256),
+            gpu_model.as_deref(),
         )
         .and_then(|_| start_node_engine(&target, &workdir, launch, engine))
         {
@@ -3266,6 +3254,7 @@ pub fn configure_node(
     engine_url: Option<&str>,
     github_proxy: &str,
     sha256: Option<&str>,
+    gpu_model: Option<&str>,
 ) -> MnResult<()> {
     // 动真格之前先确认这条 SSH 通道真的还能执行命令。
     //
@@ -3303,6 +3292,7 @@ pub fn configure_node(
                     engine_url,
                     github_proxy,
                     sha256.unwrap_or(""),
+                    gpu_model,
                 )?
             } else {
                 p.ensure_engine(target, workdir, engine_url)?
@@ -3447,10 +3437,11 @@ pub fn prepare_node(
     engine_url: Option<&str>,
     github_proxy: &str,
     sha256: Option<&str>,
+    gpu_model: Option<&str>,
 ) -> MnResult<()> {
     // 引擎下载已在 configure_node 内完成（EnginePlugin::ensure_engine
     // 各引擎自行实现：llama.cpp 发行包/Strata 官方脚本）。此处不再重复。
-    configure_node(target, workdir, plan.engine.engine, engine_url, github_proxy, sha256)?;
+    configure_node(target, workdir, plan.engine.engine, engine_url, github_proxy, sha256, gpu_model)?;
     let _ = download_model_node(target, plan, None, None, None)?;
     Ok(())
 }
