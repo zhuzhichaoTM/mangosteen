@@ -1621,27 +1621,31 @@ fn bootstrap_deploy_target(
             .map(|e| e.capabilities().supports_model_path)
             .unwrap_or(true);
         if needs_llama_cpp {
-            // hash GPU 感知（2026-11-26）：P40/V100S 用旧包 hash，
-            // 其它卡用默认 cuda-13.2 包 hash
-            let sha256 = engine
-                .map(|e| {
-                    if e.capabilities().supports_model_path {
-                        // 需要进一步判断 GPU 型号，但 bootstrap 阶段没有 gpu_model
-                        // 简化：默认 hash，旧包 hash 由 configure_node 处理
-                        config.llama_server_sha256.clone()
-                    } else {
-                        config.llama_server_sha256.clone()
-                    }
-                })
-                .unwrap_or_else(|| config.llama_server_sha256.clone());
-            match mangosteen_device::llama_cpp::ensure_llama_server_from_archive(
-                &root,
-                &workdir,
-                &config.llama_server_url,
-                &config.github_proxy,
-                &sha256,
-            ) {
-                Ok(path) => {
+            // 引擎感知下载（2026-11-27 收敛）：不再直接调 ensure_llama_server_from_archive，
+            // 统一通过 EnginePlugin::ensure_engine_with_proxy 让引擎自己决定下载逻辑。
+            // GPU 感知（P40/V100S 用旧包 URL/hash）由插件内部处理。
+            let plugin = mangosteen_device::builtin_plugin(engine.unwrap_or_default());
+            // gpu_model 从 instance.spec.gpu.model 获取（Instance.spec 是 InstanceSpec）
+            let gpu_model = Some(instance.spec.gpu.model.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let is_legacy = gpu_model
+                .map(|m| mangosteen_core::config::is_legacy_gpu(m))
+                .unwrap_or(false);
+            let download_url = if is_legacy {
+                mangosteen_core::config::LLAMA_SERVER_URL_LEGACY_GPU
+            } else {
+                config.llama_server_url.as_str()
+            };
+            let sha256 = if is_legacy {
+                mangosteen_core::config::LLAMA_SERVER_SHA256_LEGACY_GPU
+            } else {
+                config.llama_server_sha256.as_str()
+            };
+            match plugin
+                .map(|p| p.ensure_engine_with_proxy(&root, &workdir, Some(download_url), &config.github_proxy, sha256))
+                .unwrap_or_else(|| Ok(None))
+            {
+                Ok(Some(path)) => {
                 // 安装产物归 deploy（node-config/引擎以 deploy 身份执行）
                 let chown_cmd =
                     format!("chown -R {DEPLOY_USER}:{DEPLOY_USER} {workdir} 2>/dev/null || true");
@@ -1649,6 +1653,16 @@ fn bootstrap_deploy_target(
                 eprintln!(
                     "[cloud] ✓ 实例 {} llama-server 已就绪（root 下载安装）：{}",
                     instance.id, path
+                );
+            }
+            Ok(None) => {
+                // 插件返回 None（未安装，镜像预装或 PATH 中已有）
+                let chown_cmd =
+                    format!("chown -R {DEPLOY_USER}:{DEPLOY_USER} {workdir} 2>/dev/null || true");
+                let _ = mangosteen_device::remote::ssh_exec(&root, &chown_cmd, 15);
+                eprintln!(
+                    "[cloud] ⚠ 实例 {} llama-server 未安装（镜像预装或 PATH 中已有），跳过下载",
+                    instance.id
                 );
             }
             Err(e) => {
@@ -3294,8 +3308,9 @@ pub fn configure_node(
                 stage: "准备推理引擎".to_string(),
                 reason: "远端没有 llama-server，且未配置 [cloud] llama_server_url".to_string(),
             })?;
+            // 2026-11-27 收敛：统一通过 ensure_llama_server_from_archive（llama_cpp.rs 内部）
             Some(mangosteen_device::llama_cpp::ensure_llama_server_from_archive(
-                target, workdir, url, github_proxy, "",
+                target, workdir, url, github_proxy, sha256.unwrap_or(""),
             )?)
         }
     };
