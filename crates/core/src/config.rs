@@ -272,7 +272,7 @@ impl CloudConfig {
     /// 引擎安装/下载地址（GPU 型号感知，2026-11-25 用户裁决）。
     ///
     /// llama.cpp 默认 CUDA 13.2 全 NVIDIA 卡包；P40/V100S 老卡回落
-    /// `lllama-cpp-bin-linux-x86_64.tar.gz`（CUDA 13.2 包不兼容）。
+    /// `llama-cpp-bin-linux-x86_64.tar.gz`（CUDA 13.2 包不兼容）。
     /// `gpu_model=None`（旧调用路径）时按默认包处理。
     pub fn engine_install_url_for_gpu(
         &self,
@@ -329,16 +329,16 @@ fn default_remote_workdir() -> String {
 fn default_llama_server_url() -> String {
     // 默认 CUDA 13.2 全 NVIDIA 卡版本（2026-11-25 用户更新）；
     // P40/V100S 老卡由 configure_node 按 GPU 型号切换到
-    // lllama-cpp-bin-linux-x86_64.tar.gz（见 engine_install_url_for_gpu）。
+    // llama-cpp-bin-linux-x86_64.tar.gz（见 engine_install_url_for_gpu）。
     "https://github.com/zhuzhichaoTM/mangosteen/releases/download/v0.1.0/llama-server-cuda-13.2-allnvidia.tar.gz".to_string()
 }
 
 /// P40/V100S 老 GPU 专用 llama.cpp 包（CUDA 13.2 包不支持这些卡，
 /// 2026-11-25 用户裁决）。
 pub const LLAMA_SERVER_URL_LEGACY_GPU: &str =
-    "https://github.com/zhuzhichaoTM/mangosteen/releases/download/v0.1.0/lllama-cpp-bin-linux-x86_64.tar.gz";
+    "https://github.com/zhuzhichaoTM/mangosteen/releases/download/v0.1.0/llama-cpp-bin-linux-x86_64.tar.gz";
 
-/// 旧版 llama.cpp 包（lllama-cpp-bin-linux-x86_64.tar.gz）SHA256，
+/// 旧版 llama.cpp 包（llama-cpp-bin-linux-x86_64.tar.gz）SHA256，
 /// 供 P40/V100S 老卡使用（2026-11-26 用户提供）。
 pub const LLAMA_SERVER_SHA256_LEGACY_GPU: &str =
     "d1a8e2ca57f818f5e9523badb73242e8c4444e27860931d0a391fcbb83e9f195";

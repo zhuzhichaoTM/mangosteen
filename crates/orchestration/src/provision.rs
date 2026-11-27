@@ -714,7 +714,16 @@ impl Orchestrator {
         );
         let cfg = self.config();
         // GPU 型号感知的引擎包选择（2026-11-25）：P40/V100S 回落旧版包
-        let gpu_model = cloud_plan.gpu_model_for_install();
+        // gpu_model 来源优先级：requested_gpu_model（用户指定）> cloud_plan.gpu_model
+        // （实例型号）。--gpu-model P40 部署时 requested_gpu_model="P40"，
+        // cloud_plan.gpu_model 为空（复用实例时）——必须用 requested_gpu_model
+        // 才能正确选择旧版 llama.cpp 包（P40/V100S）。
+        let gpu_model = cloud_plan
+            .requested_gpu_model
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| cloud_plan.gpu_model_for_install());
         // hash GPU 感知（2026-11-26）：P40/V100S 用旧包 hash，
         // 其它卡用默认 cuda-13.2 包 hash
         let sha256 = gpu_model.as_deref()
@@ -941,7 +950,13 @@ impl Orchestrator {
         let cfg = self.config();
         let engine_name = cloud_plan.engine.engine.display_name();
         // GPU 型号感知的引擎包选择（2026-11-25）：P40/V100S 回落旧版包
-        let gpu_model = cloud_plan.gpu_model_for_install();
+        // gpu_model 来源优先级：requested_gpu_model（用户指定）> cloud_plan.gpu_model
+        let gpu_model = cloud_plan
+            .requested_gpu_model
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| cloud_plan.gpu_model_for_install());
         // hash GPU 感知（2026-11-26）：P40/V100S 用旧包 hash
         let sha256 = gpu_model.as_deref()
             .filter(|m| mangosteen_core::config::is_legacy_gpu(m))

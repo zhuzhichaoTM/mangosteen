@@ -3072,12 +3072,35 @@ fn finish_provision(
     if plan.remote_model.is_none() {
         // 权重准备 + 起引擎，全部走 ssh（不依赖隧道）；引擎由 plan 声明
         let engine = plan.engine.engine;
+        // gpu_model 来源优先级：requested_gpu_model > cloud_plan.gpu_model
+        let gpu_model = plan
+            .requested_gpu_model
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| plan.gpu_model_for_install());
+        // hash + url GPU 感知：P40/V100S 用旧包 url/hash，其它卡用默认 cuda-13.2 包
+        let is_legacy = gpu_model
+            .as_deref()
+            .map(|m| mangosteen_core::config::is_legacy_gpu(m))
+            .unwrap_or(false);
+        let engine_url = if is_legacy {
+            Some(mangosteen_core::config::LLAMA_SERVER_URL_LEGACY_GPU)
+        } else {
+            config.engine_url(engine)
+        };
+        let sha256 = if is_legacy {
+            mangosteen_core::config::LLAMA_SERVER_SHA256_LEGACY_GPU
+        } else {
+            &config.llama_server_sha256
+        };
         if let Err(e) = prepare_node(
             &target,
             &workdir,
             plan,
-            config.engine_url(engine),
+            engine_url.as_deref(),
             &config.github_proxy,
+            Some(sha256),
         )
         .and_then(|_| start_node_engine(&target, &workdir, launch, engine))
         {
@@ -3402,10 +3425,11 @@ pub fn prepare_node(
     plan: &CloudPlan,
     engine_url: Option<&str>,
     github_proxy: &str,
+    sha256: Option<&str>,
 ) -> MnResult<()> {
     // 引擎下载已在 configure_node 内完成（EnginePlugin::ensure_engine
     // 各引擎自行实现：llama.cpp 发行包/Strata 官方脚本）。此处不再重复。
-    configure_node(target, workdir, plan.engine.engine, engine_url, github_proxy, None)?;
+    configure_node(target, workdir, plan.engine.engine, engine_url, github_proxy, sha256)?;
     let _ = download_model_node(target, plan, None, None, None)?;
     Ok(())
 }
