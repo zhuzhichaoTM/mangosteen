@@ -247,8 +247,11 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
     /// 以 llama.cpp 部署链路为参考：预下载 GGUF 平铺在 `{workdir}/models/`。
     /// 引擎自管存储（Strata）覆写为 `models/<family>/<quant>/` 子目录，
     /// 与 Strata 内部布局一致，启动时直接复用已下载文件。
-    fn model_download_dir(&self, workdir: &str, plan: &LocalPlan) -> String {
-        let _ = plan;
+    ///
+    /// `extra_args` 是模板透传的引擎专属参数（如 `--family`/`--model`），
+    /// 引擎插件可从中解析出所需信息。
+    fn model_download_dir(&self, workdir: &str, extra_args: &[String]) -> String {
+        let _ = (workdir, extra_args);
         format!("{}/models", workdir.trim_end_matches('/'))
     }
 

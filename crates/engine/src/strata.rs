@@ -394,20 +394,18 @@ impl EnginePlugin for StrataEngine {
     ///
     /// 2026-11-22 实测：平铺 models/ 时 Strata 启动找不到文件会重复下载
     /// 23.8GB 撑爆磁盘。子目录布局让 Strata 直接复用已下载文件。
-    fn model_download_dir(&self, workdir: &str, plan: &LocalPlan) -> String {
+    fn model_download_dir(&self, workdir: &str, extra_args: &[String]) -> String {
         let wd = workdir.trim_end_matches('/');
-        let family = plan
-            .extra_args
+        let family = extra_args
             .iter()
             .position(|a| a == "--family")
-            .and_then(|i| plan.extra_args.get(i + 1))
+            .and_then(|i| extra_args.get(i + 1))
             .map(|s| s.to_lowercase())
             .unwrap_or_else(|| "qwen".to_string());
-        let quant = plan
-            .extra_args
+        let quant = extra_args
             .iter()
             .position(|a| a == "--model")
-            .and_then(|i| plan.extra_args.get(i + 1))
+            .and_then(|i| extra_args.get(i + 1))
             .map(|s| s.to_lowercase())
             .unwrap_or_else(|| "default".to_string());
         format!("{wd}/models/{family}/{quant}")

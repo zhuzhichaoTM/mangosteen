@@ -440,39 +440,14 @@ impl Scheduler {
         // 远端模型根目录：跟随 [cloud] remote_workdir（构造时注入），
         // 不再写死 /home/deploy/mangosteen。
         //
-        // Strata 引擎自管模型存储（supports_model_path=false）：
-        // 预下载文件放在 models/<family>/<quant>/ 子目录（与 Strata 内部布局一致），
-        // 而非直接放在 models/ 下（避免 Strata 启动时找不到已下载文件而重复下载）。
-        // llama.cpp 引擎（supports_model_path=true）仍用 models/ 平铺。
-        let models_dir = if plan_engine
-            .capabilities()
-            .supports_model_path
-        {
-            format!("{}/models", self.remote_workdir().trim_end_matches('/'))
-        } else {
-            // Strata: models/<family>/<quant>/
-            // 从 deploy_spec.extra_args 提取 family 和 model_quant
-            let family = deploy_spec
-                .extra_args
-                .iter()
-                .position(|a| a == "--family")
-                .and_then(|i| deploy_spec.extra_args.get(i + 1))
-                .map(|s| s.to_lowercase())
-                .unwrap_or_else(|| "qwen".to_string());
-            let quant = deploy_spec
-                .extra_args
-                .iter()
-                .position(|a| a == "--model")
-                .and_then(|i| deploy_spec.extra_args.get(i + 1))
-                .map(|s| s.to_lowercase())
-                .unwrap_or_else(|| "default".to_string());
-            format!(
-                "{}/models/{}/{}",
-                self.remote_workdir().trim_end_matches('/'),
-                family,
-                quant
-            )
-        };
+        // 模型下载目录由引擎插件决定：llama.cpp 用 models/ 平铺，
+        // Strata 用 models/<family>/<quant>/ 子目录（与 Strata 内部布局一致，
+        // 避免 Strata 启动时找不到已下载文件而重复下载）。
+        let plugin = mangosteen_engine::builtin_plugin(plan_engine);
+        let models_dir = plugin.map_or_else(
+            || format!("{}/models", self.remote_workdir().trim_end_matches('/')),
+            |p| p.model_download_dir(self.remote_workdir().trim_end_matches('/'), &deploy_spec.extra_args),
+        );
         let remote_file = deploy_spec.model_file.clone();
         let mmproj_file = deploy_spec
             .mmproj
