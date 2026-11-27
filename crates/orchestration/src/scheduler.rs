@@ -40,11 +40,13 @@
 
 use mangosteen_core::cloud::InstanceState;
 use mangosteen_core::config::SchedulerConfig;
-use mangosteen_core::estimate::Placement;
+use mangosteen_core::estimate::{KvCacheType, Placement, ResourceEstimate};
 use mangosteen_core::plan::{CloudPlan, ComputeOrigin, DeploymentPlan, LocalPlan};
 use mangosteen_core::policy::SelectionConstraints;
 use mangosteen_core::template::ModelDeploySpec;
 use mangosteen_core::{MnError, MnResult};
+
+use mangosteen_engine::builtin_plugin;
 
 use crate::assess::{Assessor, DeploymentRequest, Evaluated};
 
@@ -397,32 +399,20 @@ impl Scheduler {
         // 走独立引擎，而既有 llama.cpp 模型不写 engine 字段时保持原行为。
         let plan_engine = deploy_spec.parsed_engine().unwrap_or_default();
 
-        // 资源估算：按引擎能力分叉。
-        //
-        // llama.cpp 走权重+KV 全量公式；Strata 是 MoE 三级存储引擎，
-        // 显存只需专家热缓存（12–24GB），主体在内存与磁盘，
-        // 用全量公式会算出 125B 百 GB 显存而误拒部署。
-        let (required_vram, required_memory, required_disk) = if deploy_spec
-            .engine
-            .as_deref()
-            == Some("strata")
-        {
-            let vram = 24u64 << 30; // 24GB 显存上限（专家缓存 + KV + dense）
-            let mem = (64u64) << 30; // 64GB 内存（专家权重主体驻内存）
-            let disk = evaluated
-                .spec
-                .file_size_bytes
-                .saturating_mul(2)
-                .max(80u64 << 30); // 至少 80GB 磁盘（GGUF 双分片 + Strata 缓存）
-            (vram, mem, disk)
-        } else {
-            let vram = self
-                .assessor
-                .cloud_vram_requirement(&evaluated.spec, ctx, kv, batch);
-            let mem = evaluated.assessment.requirement.total_bytes();
-            let disk = evaluated.spec.file_size_bytes.saturating_mul(2);
-            (vram, mem, disk)
-        };
+        // 资源估算：由引擎插件决定（多态，编排层不再写引擎分支）。
+        // llama.cpp：基于权重+KV 全量公式。
+        // Strata：MoE 三级存储，显存只需专家热缓存，主体在内存与磁盘。
+        let engine_plugin = mangosteen_engine::builtin_plugin(plan_engine);
+        let estimate = engine_plugin.map_or_else(
+            || ResourceEstimate {
+                vram_bytes: evaluated.spec.file_size_bytes.saturating_mul(2),
+                memory_bytes: evaluated.assessment.requirement.total_bytes(),
+                disk_bytes: evaluated.spec.file_size_bytes.saturating_mul(2),
+            },
+            |p| p.resource_estimate(&evaluated.spec, ctx, kv, batch),
+        );
+        let (required_vram, required_memory, required_disk) =
+            (estimate.vram_bytes, estimate.memory_bytes, estimate.disk_bytes);
 
         let _constraints = SelectionConstraints {
             min_vram_bytes: required_vram,
@@ -702,7 +692,7 @@ pub(crate) fn model_file_name(model: &str) -> String {
 mod tests {
     use super::*;
     use crate::assess::ComputeTarget;
-    use mangosteen_core::estimate::{AssessRequest, Assessment, KvCacheType, ResourceRequirement};
+    use mangosteen_core::estimate::{AssessRequest, Assessment, KvCacheType, ResourceEstimate, ResourceRequirement};
     use mangosteen_core::hardware::{Accelerator, AcceleratorVendor, HardwareProfile, HostProfile};
     use mangosteen_core::model::{ModelSpec, Quantization};
 

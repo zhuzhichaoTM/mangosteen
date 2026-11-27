@@ -329,6 +329,20 @@ fn runtime_overhead(vendor: AcceleratorVendor) -> u64 {
     }
 }
 
+/// 引擎资源估算结果（多态）。
+///
+/// 各引擎插件通过 `resource_estimate()` 返回本结构，
+/// 编排层据此进行节点选择与资源约束判定。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceEstimate {
+    /// 显存需求（字节）
+    pub vram_bytes: u64,
+    /// 内存需求（字节）
+    pub memory_bytes: u64,
+    /// 磁盘需求（字节）
+    pub disk_bytes: u64,
+}
+
 /// 估算计算缓冲。
 ///
 /// 近似为 `batch_size × context_chunk × hidden_dim × 2 字节 × 系数`，并给下限。

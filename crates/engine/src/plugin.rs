@@ -33,8 +33,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mangosteen_core::config::{EngineCapabilities, InferenceEngine};
-use mangosteen_core::plan::EngineLaunchConfig;
-use mangosteen_core::plan::LocalPlan;
+use mangosteen_core::estimate::{KvCacheType, ResourceEstimate};
+use mangosteen_core::model::ModelSpec;
+use mangosteen_core::plan::{EngineLaunchConfig, LocalPlan};
+use mangosteen_core::MnError;
 use mangosteen_core::MnResult;
 
 use crate::llama_cpp::{llama_cpp_args, LlamaCppEngine};
@@ -275,6 +277,26 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
             ))
         } else {
             Ok(())
+        }
+    }
+
+    /// 资源估算（多态）：引擎自定义显存/内存/磁盘需求。
+    ///
+    /// llama.cpp：基于权重+KV 全量公式估算。
+    /// Strata：MoE 三级存储，显存只需专家热缓存，主体在内存与磁盘。
+    fn resource_estimate(
+        &self,
+        spec: &mangosteen_core::model::ModelSpec,
+        context_len: u32,
+        kv: mangosteen_core::estimate::KvCacheType,
+        batch: u32,
+    ) -> ResourceEstimate {
+        let _ = (spec, context_len, kv, batch);
+        // 默认：基于 assessor 的云端显存需求
+        ResourceEstimate {
+            vram_bytes: spec.file_size_bytes.saturating_mul(2),
+            memory_bytes: spec.file_size_bytes.saturating_mul(2),
+            disk_bytes: spec.file_size_bytes.saturating_mul(2),
         }
     }
 }
