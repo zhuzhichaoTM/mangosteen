@@ -1,0 +1,119 @@
+# Mangosteen 本次变更说明
+
+提交：`a73da47`（`feat: 隧道按节点隔离、端口台账权威、引擎插件多态化与网关主动注册`）
+
+文件：34 个，新增 2350 行，删除 877 行。
+
+## 一、变更目标
+
+1. 消除不同云节点复用远端端口 8080 时，隧道 spec 互相覆盖导致模型 `unactive` 的根因。
+2. 部署期间本地端口不跳变，以台账为唯一权威，全流程只分配一次。
+3. 部署成功后主动注册到模型网关，不必等待 UI/网关重启或下一轮探测。
+4. 统一健康探活口径，修复 TLS/Strata 等引擎健康检查分歧导致的 `active/unactive` 误判。
+5. 将引擎专属能力下沉到 `EnginePlugin`，便于 Strata 与 llama.cpp 独立演进。
+
+## 二、模块变更详情
+
+### crates/provider/src/net.rs —— 隧道按节点隔离
+
+- `TunnelManager.specs` 从 `HashMap<u16, TunnelSpec>` 改为 `HashMap<String, TunnelSpec>`，key 由 `remote_port` 改为 `host:port:user:remote_port`。
+- `heal`、`close_by_spec`、`local_port_for_spec` 签名统一接收 `&TunnelSpec`，替代仅按 `remote_port` 定位的旧 API。
+- 新增 `is_stale_tunnel_port`：端口分配器把残留的 mangosteen SSH 隧道端口判为可用，避免跳过 11435 而分配到 11438。
+- 新增回归用例：不同节点同用 8080 时各自 `heal` 不互相影响；`heal` 按台账端口重建；端口不符的旧隧道被替换。
+
+### crates/provider/src/orchestrator.rs —— 隧道建立下沉
+
+- `ensure_tunnel_to` 新增 `local_port` 参数；非 0 时必须在台账端口上建立隧道，不再让隧道管理器自选空闲端口。
+- `provision_resources` 三个分支（复用实例、GPU 匹配、新建实例）不再建立隧道，直接回传调用方分配的 `local_port`；隧道统一由 `commit_cloud` 的 `ensure_tunnel_to` 在引擎启动后建立。
+
+### crates/orchestration/src/provision.rs —— 端口一次分配，台账权威
+
+- `prepare_vendor_node` / `prepare_device_node`：若 `cloud_plan.local_port != 0`，直接复用历史或 deploy 层设置的端口；否则先预留活跃部署端口，再 `allocate_local_port()`。
+- Prepare 阶段不再建立 SSH 隧道，只把端口回写到台账。
+- `commit_cloud_inner` 去掉兜底重新分配：台账缺少 `local_port` 时直接报错，而不是偷偷分配新端口。
+- 云端 `engine_port` 在实例确定后按节点维度分配；本地端口由 `cloud_plan.local_port` 传入 `ensure_tunnel_to`。
+- 远端就绪探测改为引擎插件 `ReadyProbe`，预算按模型规模差异化；Strata 走 HTTP，llama.cpp 走 HTTPS。
+
+### crates/orchestration/src/deploy.rs —— 部署流程与历史端口复用
+
+- 部署前不再调用 `prune_inactive`，台账记录永久保留，供审查与历史端口复用。
+- `purge_model_deployments` 前保留同模型历史 `local_port`，部署后写回 `cloud_plan.local_port`，避免 `11435 -> 11436 -> 11435` 的端口跳变。
+- 新增 `allocate_remote_engine_port_for_node(node_key)`：不同节点可共享 8080，同节点必须递增。
+- 删除 `deploy_inner` 中远端端口的预分配，避免在节点身份确定前就占用端口。
+
+### crates/orchestration/src/lifecycle.rs —— 精确关闭与恢复
+
+- 新增 `tunnel_target_for(record)`：自定义节点用 `device_target_for`，云端实例从 `record.plan.origin` 取 provider/instance_id 调用 `service_target`。
+- 新增 `close_tunnel_for(record)`：同时清理本工具 `tunnels()` 和编排器 `cloud().tunnels_mut()` 两张隧道表，按完整 spec 关闭，不退化为按 `remote_port` 盲关。
+- `unload` 与 `stop` 保留实例分支均改用 `close_tunnel_for`。
+- `restore_deployment_tunnel` 建隧道后回写 `local_port`；探活改用 `plugin.probe_local`，与 runprobe 口径一致。
+
+### crates/orchestration/src/scheduler.rs —— 调度器端口策略
+
+- `build_cloud_plan` 中 `local_port` 初始化为 `0`，由 `prepare_vendor_node` / `prepare_device_node` 统一分配，避免重复分配导致端口跳变。
+- `allocate_local_port` 可复用残留隧道端口，避免将可用端口误判为被占用。
+- 移除已废弃的 Strata 特定价格上限相关测试。
+
+### crates/gateway/src/http/handlers/deployment.rs —— 网关主动注册
+
+- `/api/deploy` 成功后立即调用 `restore_deployment_tunnel`，随后 `rebuild_backend_snapshot()`，新模型当轮即可通过 `127.0.0.1:11516/v1` 访问。
+- `restore_tunnel` 接口在隧道就绪后立即重建 backend_snapshot，不再等待 runprobe 下一轮探测。
+
+### crates/gateway/src/runprobe.rs —— 探活统一与迟滞
+
+- 健康检查下沉到 `EnginePlugin.probe_local`，经本地 SSH 隧道探测，带 API Key，scheme 按引擎能力决定（llama.cpp HTTPS，Strata HTTP）。
+- 删除旧手写 `probe_https_ok`，消除与插件探测的口径分歧。
+- 新增 `run_status` 迟滞：连续 `RESTORE_AFTER_MISSES` 轮失败才翻转为 `unactive`，任何一轮成功立即恢复，消除探测抖动导致的路由瞬断。
+
+### crates/engine/src/plugin.rs —— 引擎插件多态化
+
+- 新增 `ReadyProbe` 结构体：`command_template`、`url`、`ready_budget_secs`、`needs_api_key`。
+- `EnginePlugin` 新增 `probe_ready`、`probe_local`、`tls_ready`，替代旧的 `probe(&self, plan) -> bool`。
+- `probe_ready` 用于远端就绪探测命令模板；`probe_local` 用于网关 runprobe 的本地隧道探活；`tls_ready` 下沉 TLS 证书就绪检查，编排层不再独立检查证书文件。
+
+### crates/engine/src/llama_cpp.rs 与 crates/engine/src/strata.rs
+
+- `LlamaCppEngine` 与 `StrataEngine` 各自实现 `EnginePlugin`，启动参数、远端进程管理、健康检查、TLS 证书探测下沉到插件。
+- llama.cpp 新增 `--alias` 模型别名，以及 `--spec-type`、`--spec-draft-type-k`、`--spec-draft-type-v` 投机解码参数；TLS 恒启用，探测使用 `--resolve llama-server:port:127.0.0.1`。
+- Strata 密钥改为 `--api-key-env STRATA_API_KEY`，密钥不进 argv 和日志；启动后新增 `choices.json` 参数一致性校验，若模板声明 `--kv` 但 `args_written` 未包含 `--kv`，会打印醒目警告。
+
+### crates/core/src/template/mod.rs / plan.rs / model.rs —— 模板与参数
+
+- `ModelDeploySpec` / `LocalPlan` 新增 `draft_cache_k`、`draft_cache_v`、`spec_type`、`resource_vram_bytes`、`resource_memory_bytes`、`resource_disk_bytes`、`model_alias`、`resolved_args`。
+- `cache_k` / `cache_v` 缺省改为 `f16`，避免 `q4_0` KV 兜底静默降低多轮对话质量；显存不足时由估算器沿 `DOWNGRADE_CHAIN` 自动降档。
+- 解析模板 `speculative.draft_cache_k / draft_cache_v / type`；`SimpleGgufSchema` 的 `extra_args` 透传 `ubatch`、`cache_reuse`、`jinja`、`metrics`。
+- `ModelSpec::find_by_name` 补全 `qwen2.5-0.5b` 与 `qwen3.8-27b` 规格兜底。
+
+### crates/cli/src/cli.rs / crates/cli/src/commands/deploy.rs —— CLI 复用实例
+
+- `--reuse-instance` 值可选：裸写时必须配合 `--gpu-model`，否则明确报错；带实例 ID 时精确复用指定实例。
+- 部署时协助历史 `local_port` 复用，避免端口重新分配。
+
+### 其他模块
+
+- `crates/orchestration/src/backend.rs`：TLS 时 `base_url` host 使用证书 CN `llama-server`，配合 `--resolve` 映射生效。
+- `crates/gateway/src/protocol.rs`：Anthropic 转 OpenAI 新增 `reasoning_effort`。
+- `crates/gateway/src/http/handlers/inference.rs`：`max_tokens` clamp 上限从 4096 提到 65536。
+- `crates/engine/src/remote.rs`：新增 `ssh_exec_with_sudo`（`sudo -n` 降级到 `sudo -S` 密码提权）；修复 `sha256sum -c` 引号解析问题；aria2c 下载增加多级降级（8 分片 -> 2 分片 -> wget）。
+- `crates/platform/src/ssh.rs`：密码嵌入脚本，不再单独落 `.secret` 明文文件。
+- `crates/provider/src/compshare/driver.rs`：测试改为 `FakeVendor` 按 Action 路由；新增多可用区覆盖与 `region`/`zone` 标签测试。
+- `scripts/build-cuda-llama.sh`：CUDA llama-server 构建脚本同步更新。
+- `docs/DESIGN.md`：同步设计文档。
+
+## 三、端口行为对比
+
+| 字段 | 修复前 | 修复后 |
+|---|---|---|
+| 本地端口分配 | prepare / commit 各自可能分配，端口可从 11438 跳变到 11435 | deploy 层或历史台账确定后只分配一次，prepare / commit 复用 |
+| 同模型重新部署 | 可能分配新端口 | 先复用同模型历史 `local_port` |
+| 远端端口 | 全局唯一或固定 8080，不同节点容易冲突 | 按节点维度分配，不同节点可共享 8080，同节点递增 |
+| 隧道关闭 | `close_by_remote_port` 可能误删其它节点隧道 | `close_by_spec` 按节点 + 端口精确关闭 |
+| 网关注册 | 需等 UI 重启或 runprobe 下一轮 | `/api/deploy` 成功后立即恢复隧道并重建路由快照 |
+| 探活口径 | 裸 HTTP 与 runprobe 分歧 | 统一 `plugin.probe_local`，TLS / API Key 一致 |
+
+## 四、验证建议
+
+- 重新部署同一模型，本地端口应保持历史值，例如 `11435`，不应跳变。
+- 在两个不同节点部署同一模型，远端 `engine_port` 可同为 `8080`，本地端口应分别监听不同端口。
+- 网关重启后，已部署模型应自动恢复 `active`，无需手动执行 restore。
+- 部署完成后应立即能通过 `127.0.0.1:11516/v1/chat/completions` 访问新模型。
