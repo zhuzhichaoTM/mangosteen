@@ -344,8 +344,8 @@ pub const LLAMA_SERVER_SHA256_LEGACY_GPU: &str =
     "d1a8e2ca57f818f5e9523badb73242e8c4444e27860931d0a391fcbb83e9f195";
 
 fn default_llama_server_sha256() -> String {
-    // llama-server-cuda-13.2-allnvidia.tar.gz SHA256（2026-11-26 用户提供）
-    "01f568debed94033fce608ec1875b722993069ecf569801225d228639cdedb86".to_string()
+    // llama-server-cuda-13.2-allnvidia.tar.gz SHA256（2026-11-28 用户提供）
+    "ad18b3f8ffc4c2c8060c35502883571d10e58148cd6d08a1342d69f4f74897b8".to_string()
 }
 
 /// 需要回退旧版 llama.cpp 包的老 GPU 型号（CUDA 13.2 包不兼容）。

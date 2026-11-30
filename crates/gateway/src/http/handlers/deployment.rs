@@ -459,6 +459,25 @@ impl GatewayServer {
         let gw = self.gateway.as_ref();
         match gw.deploy(&dreq) {
             Ok(plan) => {
+                // 部署完成后立即让网关持有隧道并刷新业务路由。
+                //
+                // 2026-11-30 回归修复：之前只在 CLI 路径（`mangosteen deploy`）
+                // 调用 `ensure_gateway_running`，HTTP `/api/deploy` 成功后
+                // 网关进程内 `TunnelManager.specs` 里没有该部署的 spec，
+                // runprobe 探测失败只能反复「探测失败，已重建 SSH 隧道」，
+                // 直到冷却期结束也无法自愈。
+                //
+                // 这里在 deploy 同步返回 Ready 后立即调 `restore_deployment_tunnel`，
+                // 与 CLI 通知走同一条路径：建隧道 → 写 specs → 探活写 run_status →
+                // 重建 backend_snapshot。不等 runprobe 下一轮 5s 探测，UI 立即 active。
+                let id = plan.id.clone();
+                let restore_result = gw.restore_deployment_tunnel(&id);
+                if let Err(e) = &restore_result {
+                    eprintln!("[deploy] 部署 {id} 隧道恢复失败（不阻断部署）：{e}");
+                }
+                // 无论隧道是否建成功，都要刷新业务转发快照：
+                // 部署成功的记录必须出现在 /v1/models 与对话路由里。
+                self.rebuild_backend_snapshot();
                 let cloud = plan.cloud.as_ref();
                 let payload = serde_json::json!({
                     "id": plan.id,
@@ -566,14 +585,20 @@ impl GatewayServer {
     pub(crate) fn restore_tunnel(&self, id: &str) -> Response {
         let gw = self.gateway.as_ref();
         match gw.restore_deployment_tunnel(id) {
-            Ok(()) => Response::json(
+            Ok(()) => {
+                // 隧道就绪 + run_status 已写入台账：立即重建对话路由快照，
+                // 让新部署的模型当轮即可通过网关访问，不等下一个探测周期。
+                // 这是 CLI 部署完成后「主动注册到网关」的最后一步。
+                self.rebuild_backend_snapshot();
+                Response::json(
                 200,
                 &serde_json::json!({
                     "ok": true,
                     "deployment_id": id,
                     "message": "隧道已就绪",
                 }),
-            ),
+            )
+            }
             Err(msg) => Response::json(
                 502,
                 &ErrorResponse::bad_request(format!("恢复隧道失败：{msg}"), None),

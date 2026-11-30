@@ -200,12 +200,22 @@ impl Scheduler {
         // 优先从区间起点扫描，找最小可用端口（端口回收：已释放的端口优先复用）。
         // 这样已释放端口（如 stop/失败后的 11435）不会被长期浪费，新部署
         // 会优先复用较小的端口，避免端口号无端递增（11435→11441 等问题）。
+        //
+        // 「已释放」以台账为准：台账里已没有记录占用的端口，若仍被一条
+        // mangosteen 自己的 ssh 隧道监听（旧部署清理后网关进程里残留的
+        // 隧道），该端口照样算可用——后续 establish 会在该端口上清掉残留
+        // 隧道再绑定。否则会跳过 11435/11437 分到 11438，与用户预期
+        // （「最初就应该分到 11435」）不符。
+        let available = |port: u16| {
+            mangosteen_platform::process::is_port_bindable(port)
+                || mangosteen_provider::TunnelManager::is_stale_tunnel_port(port)
+        };
         for i in 0..span {
             let port = base + (i % span) as u16;
             if reserved.contains(&port) {
                 continue;
             }
-            if !mangosteen_platform::process::is_port_bindable(port) {
+            if !available(port) {
                 continue;
             }
             if let Ok(mut v) = self.reserved.lock() {
@@ -223,7 +233,7 @@ impl Scheduler {
             if reserved.contains(&port) {
                 continue;
             }
-            if !mangosteen_platform::process::is_port_bindable(port) {
+            if !available(port) {
                 continue;
             }
             if let Ok(mut v) = self.reserved.lock() {
@@ -477,6 +487,18 @@ impl Scheduler {
         engine.kv_cache_type_v = crate::template_plan::parse_kv_cache(&deploy_spec.cache_v);
         engine.flash_attention = deploy_spec.flash_attn;
         engine.extra_args = deploy_spec.extra_args.clone();
+        // 投机解码 KV 精度与类型（2026-11-30 补全死字段）
+        engine.draft_cache_type_k = deploy_spec
+            .draft_cache_k
+            .as_deref()
+            .map(crate::template_plan::parse_kv_cache);
+        engine.draft_cache_type_v = deploy_spec
+            .draft_cache_v
+            .as_deref()
+            .map(crate::template_plan::parse_kv_cache);
+        engine.spec_type = deploy_spec.spec_type.clone();
+        // 模型别名（需求1：--alias 进 argv）
+        engine.model_alias = deploy_spec.alias.clone();
         // 任务级 API Key 同步写入 engine，供探活（Strata /v1/models）携带 Bearer
         let api_key = crate::orchestrator::generate_api_key_pub();
         engine.api_key = Some(api_key.clone());
@@ -516,7 +538,7 @@ impl Scheduler {
                     required: a.required,
                 })
                 .collect(),
-            local_port: self.allocate_local_port(),
+            local_port: 0, // 部署时由 prepare_vendor_node / prepare_device_node 统一分配，避免重复分配导致端口跳变
             engine,
             max_price_per_hour: req
                 .max_price_per_hour
@@ -531,34 +553,9 @@ impl Scheduler {
             // 未带哈希时按文件名内置校验（代理下载场景防投毒的唯一防线）。
             // 安全加固（2026-11-21）：自定义模板未配置 sha256 时告警，
             // 提示用户该下载无供应链校验（内置模板已全量覆盖）。
-            download_sha256: {
-                let sha = deploy_spec
-                    .sha256
-                    .clone()
-                    .or_else(|| {
-                        req.model_download
-                            .as_ref()
-                            .and_then(|d| d.expected_sha256.clone())
-                    })
-                    .or_else(|| {
-                        let fname = req
-                            .model_download
-                            .as_ref()
-                            .map(|d| d.url.rsplit('/').next().unwrap_or("").to_lowercase())
-                            .unwrap_or_default();
-                        mangosteen_core::template::builtin_file_sha256(
-                            req.model_id.as_deref().unwrap_or(""),
-                            &fname,
-                        )
-                    });
-                if sha.is_none() {
-                    eprintln!(
-                        "[cloud] ⚠ 模型下载无 SHA256 校验（模板未配置 sha256 且非内置白名单），\
-                         供应链防投毒缺失。建议在模板中添加 sha256 字段"
-                    );
-                }
-                sha
-            },
+            // SHA256 校验已取消（用户裁决）：模型文件完整性由 GGUF 魔数 +
+            // .download.ok 标记保证，不再强制 sha256sum 校验。
+            download_sha256: None,
             remote_model: None,
             node_ip: None,
             // 用户在确认弹窗里选定的 GPU 型号；用于下次部署时匹配
@@ -1127,7 +1124,9 @@ mod tests {
             max_price_per_hour: None,
             download_sha256: None,
             tls_cert_path: None,
-        };
+        
+            engine_name: None,
+            engine_download_url: None,};
         Scheduler::apply_selection(&mut plan, "autodl", "s1", "RTX 4090", 24 << 30);
         assert_eq!(plan.provider, "autodl");
         assert_eq!(plan.gpu_model, "RTX 4090");
@@ -1295,65 +1294,8 @@ mod tests {
 
     /* ---- 任务 1：SHA256 供应链校验 ---- */
 
-    /// template_price_cap 对 Strata 引擎返回 2.0（≤2 元/时 GPU 验证）。
-    #[test]
-    fn template_price_cap_strata_returns_2() {
-        use mangosteen_core::template::ModelDeploySpec;
-        let spec = ModelDeploySpec {
-            template_name: "default".into(),
-            engine: Some("strata".into()),
-            sha256: None,
-            alias: None,
-            model_file: "m.gguf".into(),
-            download_url: "https://h/m.gguf".into(),
-            aux_files: vec![],
-            context: 65536,
-            gpu_layers: 99,
-            batch: 2048,
-            ubatch: 512,
-            cache_k: "q8_0".into(),
-            cache_v: "q8_0".into(),
-            flash_attn: true,
-            mmproj: None,
-            draft_model: None,
-            draft_gpu_layers: None,
-            draft_n_max: None,
-            extra_args: vec![],
-        };
-        assert_eq!(
-            template_price_cap(&spec),
-            Some(2.0),
-            "Strata 部署价格上限必须是 2.0 元/小时"
-        );
-    }
-
-    /// template_price_cap 对非 Strata 引擎返回 None（沿用全局默认）。
-    #[test]
-    fn template_price_cap_non_strata_returns_none() {
-        use mangosteen_core::template::ModelDeploySpec;
-        let spec = ModelDeploySpec {
-            template_name: "default".into(),
-            engine: None, // llama.cpp 默认
-            sha256: None,
-            alias: None,
-            model_file: "m.gguf".into(),
-            download_url: "https://h/m.gguf".into(),
-            aux_files: vec![],
-            context: 8192,
-            gpu_layers: 99,
-            batch: 512,
-            ubatch: 128,
-            cache_k: "q4_0".into(),
-            cache_v: "q4_0".into(),
-            flash_attn: true,
-            mmproj: None,
-            draft_model: None,
-            draft_gpu_layers: None,
-            draft_n_max: None,
-            extra_args: vec![],
-        };
-        assert_eq!(template_price_cap(&spec), None, "非 Strata 引擎不限制价格");
-    }
+    // 注：template_price_cap 测试已随 Phase 4（commit 9672340）移除——
+    // Strata 特定价格上限被取消，价格完全由云厂商决定。
 
     /// download_sha256 优先取 deploy_spec.sha256（模板声明），
     /// 其次取 req.model_download.expected_sha256，最后取 builtin_file_sha256 内置表。

@@ -702,6 +702,16 @@ impl Orchestrator {
             .clone()
             .ok_or_else(|| MnError::bad_request("部署方案缺少云端参数".to_string()))?;
 
+        // 自定义节点远端端口按节点维度分配：device_id 已确定，
+        // 不同节点可共享 8080，同节点必须递增。
+        let node_key = format!("device:{}", device.device.id);
+        cloud_plan.engine_port = self.allocate_remote_engine_port_for_node(&node_key);
+        cloud_plan.engine.port = cloud_plan.engine_port;
+        if let Some(c) = plan.cloud.as_mut() {
+            c.engine_port = cloud_plan.engine_port;
+            c.engine.port = cloud_plan.engine_port;
+        }
+
         sink(
             crate::progress::DeployStage::Selecting,
             crate::progress::StageOutcome::Done,
@@ -751,38 +761,29 @@ impl Orchestrator {
         // 保证下载进度可见、断点续传可控（2026-11-22 用户裁决）。
         self.download_all_node_models(&ssh, &mut cloud_plan, progress, sink)?;
 
-        // 本地端口必须从调度器的 11435-11999 区间分配（全局唯一），绝不能用远端
-        // engine_port（固定 8080）：两个不同节点上的模型 engine_port 可能同为 8080，
-        // 本地隧道端口若跟着远端走必然撞车（实测业务隧道混乱）。
-        // 本地唯一 ↔ 远端唯一的映射关系由台账 (local_port, engine_port) 记录。
-        //
-        // 关键：必须先用 scheduler.allocate_local_port() 分配端口，再传给隧道规格，
-        // 避免隧道管理器内部自动分配时从错误起始值（如 8080）开始。
-        let local_port = self.scheduler().allocate_local_port();
-        let spec =
-            mangosteen_provider::orchestrator::tunnel_spec_for(&ssh, cloud_plan.engine_port, true, Some(local_port));
-        sink(
-            crate::progress::DeployStage::Selecting,
-            crate::progress::StageOutcome::Running,
-            format!(
-                "正在建立 SSH 隧道：{}@{}:{} → 本地端口映射（本地端口 {local_port}，最长等待 15 秒）",
-                ssh.user, ssh.host, ssh.port
-            ),
-        );
-        let local_port = self
-            .tunnels()
-            .establish(&spec, Duration::from_secs(15))?
-            .local_port;
-        sink(
-            crate::progress::DeployStage::Selecting,
-            crate::progress::StageOutcome::Done,
-            format!("SSH 隧道已建立：127.0.0.1:{local_port} → {}:{} · 实例 {}", local_port, cloud_plan.engine_port, id),
-        );
-
+        // 本地端口严格以台账为准：若 cloud_plan.local_port 已被 deploy 层设置（历史复用），
+        // 直接复用，绝不再调用 allocate_local_port() 导致端口跳变；
+        // 否则才首次分配，并预留其它活跃记录端口避免撞车。
+        let local_port = if cloud_plan.local_port != 0 {
+            cloud_plan.local_port
+        } else {
+            // 先从台账读取其它活跃部署的本地端口，避免新部署撞端口
+            if let Ok(records) = self.state.list() {
+                for rec in &records {
+                    if rec.status.is_active() {
+                        if let Some(port) = rec.plan.local_access_port() {
+                            if port != 0 {
+                                self.scheduler().reserve_port(port);
+                            }
+                        }
+                    }
+                }
+            }
+            self.scheduler().allocate_local_port()
+        };
+        // 只回写端口到台账，不建隧道。隧道由 commit_cloud 在引擎启动后统一建立。
         if let Some(c) = plan.cloud.as_mut() {
             c.local_port = local_port;
-            // .enc 路径回写（2026-11-19）：加密后主模型路径 = .enc，
-            // 与 deploy_vendor 路径一致（否则启动检查指向已删明文）。
             c.model_path = cloud_plan.model_path.clone();
         }
         self.state.update_plan(&id, plan.clone())?;
@@ -846,8 +847,26 @@ impl Orchestrator {
         ));
         let mut cloud = self.cloud();
         let orchestrator = cloud.as_mut().expect("checked above");
-        // 预分配本地端口，避免网关重启后从错误起始值（如 8080）开始分配
-        let local_port = self.scheduler().allocate_local_port();
+        // 本地端口严格以台账为准：若 cloud_plan.local_port 已被 deploy 层设置（历史复用），
+        // 直接复用，绝不再调用 allocate_local_port() 导致端口跳变；
+        // 否则才首次分配，并预留其它活跃记录端口避免撞车。
+        let local_port = if cloud_plan.local_port != 0 {
+            cloud_plan.local_port
+        } else {
+            // 先从台账读取其它活跃部署的本地端口，避免新部署撞端口
+            if let Ok(records) = self.state.list() {
+                for rec in &records {
+                    if rec.status.is_active() {
+                        if let Some(port) = rec.plan.local_access_port() {
+                            if port != 0 {
+                                self.scheduler().reserve_port(port);
+                            }
+                        }
+                    }
+                }
+            }
+            self.scheduler().allocate_local_port()
+        };
         let p = orchestrator.provision_resources(&constraints, &cloud_plan, Some(progress), local_port)?;
         let instance = p
             .instance
@@ -902,6 +921,13 @@ impl Orchestrator {
             c.node_ip = instance.network.ssh_host.clone();
             c.node_ssh_port = instance.network.ssh_port;
             c.node_ssh_user = Some("root".to_string());
+            // 远端端口按节点维度分配：实例已确定 node_ip/instance_id，
+            // 此时才能准确判定「同节点已占用端口」。不同节点可共享 8080。
+            let node_key = format!("cloud:{}:{}", instance.provider, instance.id);
+            cloud_plan.engine_port = self.allocate_remote_engine_port_for_node(&node_key);
+            cloud_plan.engine.port = cloud_plan.engine_port;
+            c.engine_port = cloud_plan.engine_port;
+            c.engine.port = cloud_plan.engine_port;
         }
         plan.origin = ComputeOrigin::Cloud {
             provider: instance.provider.clone(),
@@ -1147,26 +1173,19 @@ impl Orchestrator {
         // TLS 探测（P1）：引导链已生成证书则启动参数含 --ssl-*（start_node_
         // engine 内部自动追加），这里探测证书存在性写台账——后续探活/relay
         // 按此走 https。探测失败按 false（明文）处理，不阻断部署。
+        let tls_ready = engine_plugin
+            .map(|p| p.tls_ready(&ssh, &workdir))
+            .unwrap_or(false);
         {
-            let tls_check = format!(
-                "test -f {workdir}/tls/server.crt && test -f {workdir}/tls/server.key && echo yes || echo no"
-            );
-            // Strata 引擎不支持 TLS（start 不追加 --ssl-*，监听明文 HTTP），
-            // 即使节点存在证书也不能标 tls=true，否则 runprobe 走 HTTPS 探测
-            // 明文端口 → 永远 unactive（2026-11-25 修复）。
-            let strata_engine = cloud_plan.engine.engine
-                == mangosteen_core::config::InferenceEngine::Strata;
-            if let Ok(out) = mangosteen_engine::remote::ssh_exec(&ssh, &tls_check, 15) {
-                if out.trim() == "yes" && !strata_engine {
-                    cloud_plan.tls = true;
-                    // 立即写回台账：runprobe 探活、网关 relay、恢复路径都从
-                    // 台账读 tls 标记决定 http/https——不写回则下游全按明文
-                    // 探活，https 引擎被判定未运行（run_status=Unactive）。
-                    let mut updated = plan.clone();
-                    updated.cloud = Some(cloud_plan.clone());
-                    if let Err(e) = self.state.update_plan(&id, updated) {
-                        eprintln!("[cloud] ⚠ 实例 {id} tls 标记写回台账失败（{e}），下游按明文探活");
-                    }
+            if tls_ready {
+                cloud_plan.tls = true;
+                // 立即写回台账：runprobe 探活、网关 relay、恢复路径都从
+                // 台账读 tls 标记决定 http/https——不写回则下游全按明文
+                // 探活，https 引擎被判定未运行（run_status=Unactive）。
+                let mut updated = plan.clone();
+                updated.cloud = Some(cloud_plan.clone());
+                if let Err(e) = self.state.update_plan(&id, updated) {
+                    eprintln!("[cloud] ⚠ 实例 {id} tls 标记写回台账失败（{e}），下游按明文探活");
                 }
             }
         }
@@ -1188,13 +1207,38 @@ impl Orchestrator {
         {
             let caps = cloud_plan.engine.engine.capabilities();
             let health_path = caps.health_path;
-            // 2026-11-25 修复：端口监听检测（ss）改为 curl 探测。
-            // ss 输出格式因 OS 版本不同，grep 模式可能不匹配。
-            // 健康检查路径由引擎插件决定（llama.cpp /health，Strata /v1/models）。
             let engine_port = cloud_plan.engine_port;
-            let ready_probe = format!(
-                "curl -fsS --max-time 3 http://127.0.0.1:{engine_port}{health_path} >/dev/null 2>&1 && echo ready || echo not_ready"
-            );
+            // 实际是否启用 HTTPS：云端计划标记 tls 且引擎插件判定证书就绪。
+            // 与 llama_cpp_args 的 --ssl-* 追加走同一判定（tls_ready），消除分歧。
+            let tls_on = engine_plugin
+                .as_ref()
+                .map(|p| {
+                    let ready = p.tls_ready(&ssh, &workdir);
+                    p.tls_enabled(cloud_plan.tls && ready)
+                })
+                .unwrap_or(false);
+            // 远端就绪预算由引擎插件按模型规模差异化（小 1min / 中 3min / 大 5min）。
+            // 远端文件大小若获取失败（SSH 通道受限等），按大模型（24 GiB，300s）保守估计，
+            // 避免预算过短导致模型还在加载时被误判超时。
+            let model_size = mangosteen_engine::remote::remote_file_size(&ssh, &cloud_plan.model_path)
+                .unwrap_or(24 * 1024 * 1024 * 1024);
+            // 就绪探测方案由引擎插件统一决定（命令模板 / 预算 / 是否需要 API Key），
+            // provision 层只负责循环执行命令模板，直到 ready 或超时。
+            // llama.cpp：HTTPS + API Key（自签证书 --insecure + --resolve）；
+            // Strata：HTTP + API Key（不支持 TLS）。
+            let api_key = cloud_plan.engine.api_key.as_deref();
+            let probe = engine_plugin
+                .as_ref()
+                .map(|p| p.probe_ready("127.0.0.1", engine_port, tls_on, model_size, api_key))
+                .unwrap_or_else(|| mangosteen_engine::plugin::ReadyProbe {
+                    command_template: format!(
+                        "curl -fsS --max-time 3 http://127.0.0.1:{engine_port}{health_path} >/dev/null 2>&1 && echo ready || echo not_ready"
+                    ),
+                    url: format!("http://127.0.0.1:{engine_port}{health_path}"),
+                    ready_budget_secs: 300,
+                    needs_api_key: false,
+                });
+            let ready_cmd = probe.command_template.clone();
             // 部署去重（2026-11-25 用户要求）：启动前检查端口是否已监听，
             // 已监听则跳过启动（模型可能已部署）。
             let model_name = cloud_plan.model_path
@@ -1211,73 +1255,58 @@ impl Orchestrator {
                     already_running = true;
                 }
             }
-            // 远端就绪预算：统一 3min 上限（2026-11-23 用户裁决，不做分档）。
-            let ready_budget = Duration::from_secs(300);
+            // 远端就绪预算由引擎插件按模型规模给出（替代固定 300s）。
+            let ready_budget = Duration::from_secs(probe.ready_budget_secs);
             let probe_start = std::time::Instant::now();
             let mut attempt_num = 0u32;
             if already_running {
                 perf.leave("远端引擎就绪（已运行）");
-            } else {
-            loop {
-                attempt_num += 1;
-                if let Ok(out) = mangosteen_engine::remote::ssh_exec(&ssh, &ready_probe, 30) {
-                    eprintln!(
-                        "[ready-poll] attempt={} elapsed={}s output={:?}",
-                        attempt_num,
-                        probe_start.elapsed().as_secs(),
-                        out
-                    );
-                    if out.trim() == "ready" {
-                        perf.leave(&format!(
-                            "远端引擎就绪（{}s）",
+            }
+            if !already_running {
+                loop {
+                    attempt_num += 1;
+                    // 调试：打印实际执行的远端探测命令
+                    if attempt_num == 1 {
+                        eprintln!("[ready-poll] DEBUG: executing remote probe: {}", ready_cmd);
+                    }
+                    if let Ok(out) = mangosteen_engine::remote::ssh_exec(&ssh, &ready_cmd, 30) {
+                        eprintln!(
+                            "[ready-poll] attempt={} elapsed={}s output={:?}",
+                            attempt_num,
+                            probe_start.elapsed().as_secs(),
+                            out
+                        );
+                        if out.trim() == "ready" {
+                            perf.leave(&format!(
+                                "远端引擎就绪（{}s）",
+                                probe_start.elapsed().as_secs()
+                            ));
+                            break;
+                        }
+                    } else {
+                        eprintln!(
+                            "[ready-poll] attempt={} elapsed={}s ssh_exec FAILED",
+                            attempt_num,
                             probe_start.elapsed().as_secs()
-                        ));
+                        );
+                    }
+                    if probe_start.elapsed() >= ready_budget {
+                        // ready-poll 超时不作为硬失败：远端直接 curl 可能因模型仍在加载、
+                        // 隧道尚未建立或网络瞬时抖动而失败。真正的就绪判断交由下方
+                        // 健康检查阶段（通过 SSH 隧道，完整预算）。此处只记录并继续。
+                        // 提示：大模型（如 22GB）加载可能需要 195s+，ready-poll 超时
+                        // 不代表失败，只是远端直连探测预算不足，隧道健康检查会兜底。
+                        eprintln!(
+                            "[ready-poll] 预算 {}s 已耗尽，远端尚未直接就绪。\
+                             可能原因：大模型仍在加载（22GB 需 ~195s）、隧道尚未建立、\
+                             或网络瞬时抖动。继续进入本地隧道健康检查（完整预算）。",
+                            ready_budget.as_secs()
+                        );
                         break;
                     }
-                } else {
-                    eprintln!(
-                        "[ready-poll] attempt={} elapsed={}s ssh_exec FAILED",
-                        attempt_num,
-                        probe_start.elapsed().as_secs()
-                    );
+                    std::thread::sleep(Duration::from_secs(5));
                 }
-                if probe_start.elapsed() >= ready_budget {
-                    perf.leave("远端引擎就绪");
-                    let tail = mangosteen_engine::remote::ssh_exec(
-                        &ssh,
-                        &format!("tail -20 {workdir}/strata.log 2>/dev/null || tail -20 {workdir}/llama.log 2>/dev/null"),
-                        15,
-                    )
-                    .unwrap_or_default();
-                    self.rollback_failed_cloud(
-                        &id,
-                        &ssh,
-                        &workdir,
-                        &plan.origin,
-                        &MnError::Network {
-                            stage: "等待远端引擎就绪".to_string(),
-                            reason: format!(
-                                "远端引擎 {}s 内未监听 {}:{}。日志尾部：{}",
-                                ready_budget.as_secs(),
-                                cloud_plan.engine_port,
-                                caps.health_path,
-                                tail
-                            ),
-                        },
-                    );
-                    return Err(MnError::Network {
-                        stage: "等待远端引擎就绪".to_string(),
-                        reason: format!(
-                            "远端引擎 {}s 内未监听 {}:{}，请查看远端日志",
-                            ready_budget.as_secs(),
-                            cloud_plan.engine_port,
-                            caps.health_path
-                        ),
-                    });
-                }
-                std::thread::sleep(Duration::from_secs(5));
             }
-            } // end else (already_running)
         }
 
         // 经隧道确认端到端可用。少了这一步，台账会标 Ready 而对话直接 502。
@@ -1286,12 +1315,23 @@ impl Orchestrator {
         // 启动模型后必须关闭并严格重建一次，否则 SSH 进程可能看似存在，
         // 但本地端口实际已经断开，最终只得到 curl (7) connection refused。
         perf.enter("重建隧道");
+        // 本地端口严格以台账为准（prepare 阶段已分配并落账）：不允许在这里
+        // 重新分配，否则部署期间端口会漂移（历史上 provisioning 显示 11438，
+        // ready 后变成 11435）。若台账里没有 local_port，说明 prepare 阶段
+        // 异常，直接报错而非偷偷分配新端口。
+        let ledger_local_port = if cloud_plan.local_port != 0 {
+            cloud_plan.local_port
+        } else {
+            return Err(MnError::bad_request(format!(
+                "部署 {id} 台账缺少 local_port（prepare 阶段未分配），无法重建隧道"
+            )));
+        };
         let local_port = if cloud_plan.device_id.is_some() {
             let spec = mangosteen_provider::orchestrator::tunnel_spec_for(
                 &ssh,
                 cloud_plan.engine_port,
                 false,
-                Some(cloud_plan.engine_port),
+                Some(ledger_local_port),
             );
             let _ = self.tunnels().close(&spec);
             self.tunnels()
@@ -1302,7 +1342,7 @@ impl Orchestrator {
             let o = cloud.as_mut().ok_or_else(|| {
                 MnError::bad_request("未配置云端能力，无法重建模型隧道".to_string())
             })?;
-            o.ensure_tunnel_to(&ssh, cloud_plan.engine_port)?
+            o.ensure_tunnel_to(&ssh, cloud_plan.engine_port, ledger_local_port)?
         };
         perf.leave("隧道重建完成");
         if let Some(c) = self
@@ -1337,23 +1377,42 @@ impl Orchestrator {
             cloud_plan.engine.engine,
         );
         let tls_on = engine_plugin
-            .map(|p| p.tls_enabled(cloud_plan.tls))
-            .unwrap_or(cloud_plan.tls);
+            .map(|p| {
+                let ready = p.tls_ready(&ssh, &workdir);
+                p.tls_enabled(cloud_plan.tls && ready)
+            })
+            .unwrap_or(false);
         let tls_cert_path = if tls_on { cloud_plan.tls_cert_path.clone() } else { None };
         cloud_plan.tls = tls_on;
         cloud_plan.tls_cert_path = tls_cert_path;
-        // 健康检查 URL：固定 127.0.0.1（隧道回环），scheme 按 TLS 协商结果。
-        // 路径按引擎能力表（llama.cpp /health，Strata /v1/models）。
+        // 健康检查 URL：由引擎插件统一给出（scheme / 按 TLS 协商结果），
+        // 固定 127.0.0.1（隧道回环），路径按引擎能力表。
+        // Strata 不支持 TLS → http；llama.cpp 支持 TLS 且证书就绪 → https。
         let health_path = cloud_plan.engine.engine.capabilities().health_path;
-        let scheme = if tls_on { "https" } else { "http" };
-        let _ = engine_plugin; // 插件已用于 TLS 协商；URL 拼装走本地回环
-        let health = format!("{scheme}://127.0.0.1:{local_port}{health_path}");
-        // 健康检查超时：统一 3min 上限（2026-11-23 用户裁决，不做分档）。
-        let timeout = Duration::from_secs(180);
-        perf.enter("健康检查就绪");
+        // health check 阶段：模型大小获取失败时按 24GiB 保守估计（300s）。
+        let model_size = mangosteen_engine::remote::remote_file_size(&ssh, &cloud_plan.model_path)
+            .unwrap_or(24 * 1024 * 1024 * 1024);
         // 健康检查：Strata 用 /v1/models（HTTP，无 TLS），llama.cpp 用 /health（可能 HTTPS）
         // 通过 capabilities.api_key_mode 判断是否需要 Bearer Token
         let api_key = cloud_plan.engine.api_key.as_deref();
+        // 健康检查方案由引擎插件统一给出（ready_probe 的本地隧道 URL +
+        // 预算），与远端就绪轮询共用同一多态入口，避免 TLS/路径判定分歧。
+        // 注意：url 的 host 固定 127.0.0.1（隧道回环），不能用证书 CN
+        // `llama-server`——本地无该主机名解析（2026-11-23 实测 curl (6)）。
+        let probe = engine_plugin
+            .as_ref()
+            .map(|p| p.probe_ready("127.0.0.1", local_port, tls_on, model_size, api_key))
+            .unwrap_or_else(|| mangosteen_engine::plugin::ReadyProbe {
+                command_template: String::new(),
+                url: format!("http://127.0.0.1:{local_port}{health_path}"),
+                ready_budget_secs: 300,
+                needs_api_key: false,
+            });
+        let health = probe.url;
+        let _ = engine_plugin; // 插件已用于 TLS 协商与健康检查方案
+        // 健康检查超时由引擎插件按模型规模给出（替代固定 180s）。
+        let timeout = Duration::from_secs(probe.ready_budget_secs);
+        perf.enter("健康检查就绪");
         let health_result = mangosteen_engine::remote::wait_http_ready_with_key(
             &health,
             timeout,
@@ -1413,10 +1472,13 @@ impl Orchestrator {
             StageOutcome::Running,
             format!("正在建立本地网关到远端模型的隧道：127.0.0.1:{local_port}"),
         );
-        if let Err(e) = mangosteen_engine::remote::wait_http_ready(
+        // 隧道健康检查：llama.cpp /health 也需要 Bearer（与启动检查一致），
+        // 否则 401 误判为未就绪。
+        if let Err(e) = mangosteen_engine::remote::wait_http_ready_with_key(
             &health,
             Duration::from_secs(10),
             Duration::from_secs(1),
+            cloud_plan.engine.api_key.as_deref(),
         ) {
             self.rollback_failed_cloud(&id, &ssh, &workdir, &plan.origin, &e);
             return Err(e);
@@ -1471,7 +1533,7 @@ impl Orchestrator {
         //    引擎感知（P0 修复，2026-11-25）：多态分发到引擎插件。
         let engine = own.as_ref()
             .map(|c| c.engine.engine)
-            .unwrap_or(mangosteen_core::config::InferenceEngine::LlamaCpp);
+            .unwrap_or_default();
         let plugin = mangosteen_engine::builtin_plugin(engine);
         match own.as_ref().map(|c| {
             let p = c.model_path.rsplit('/').next().unwrap_or(&c.model_path);

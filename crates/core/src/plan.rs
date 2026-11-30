@@ -109,6 +109,25 @@ pub struct LocalPlan {
     /// MTP draft GGUF 文件路径。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_model_path: Option<String>,
+    /// 投机解码草稿模型 KV K 精度（`--spec-draft-type-k`）。
+    /// None 时回落到 `kv_cache_type_k`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_cache_type_k: Option<KvCacheType>,
+    /// 投机解码草稿模型 KV V 精度（`--spec-draft-type-v`）。
+    /// None 时回落到 `kv_cache_type_v`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_cache_type_v: Option<KvCacheType>,
+    /// 投机解码类型（`--spec-type`，如 `draft-mtp`）。
+    /// None 时由引擎适配器按 `draft_model_path` 是否存在决定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_type: Option<String>,
+    /// 模型别名（`--alias`），用于 `/v1/models` 展示名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_alias: Option<String>,
+    /// 引擎最终生成的启动参数快照（`launch_config` 后回填）。
+    /// 用于 `status`/`describe` 查询，避免每次重新推导。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_args: Vec<String>,
     /// LocalPlan 辅助 GGUF 下载清单。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auxiliary_downloads: Vec<AuxiliaryDownload>,
@@ -168,6 +187,11 @@ impl LocalPlan {
             engine: crate::config::InferenceEngine::default(),
             mmproj_path: None,
             draft_model_path: None,
+            draft_cache_type_k: None,
+            draft_cache_type_v: None,
+            spec_type: None,
+            model_alias: None,
+            resolved_args: Vec::new(),
             auxiliary_downloads: Vec::new(),
             extra_args: Vec::new(),
             api_key: None,
@@ -507,7 +531,9 @@ mod tests {
             download_sha256: None,
             tls: false,
             tls_cert_path: None,
-        };
+        
+            engine_name: None,
+            engine_download_url: None,};
         assert_eq!(cp.engine_port, 8080);
         assert_eq!(cp.engine.engine, crate::config::InferenceEngine::default());
     }
@@ -562,7 +588,9 @@ mod tests {
             download_sha256: None,
             tls: false,
             tls_cert_path: None,
-        };
+        
+            engine_name: None,
+            engine_download_url: None,};
         let cloud_plan = DeploymentPlan {
             id: "d2".into(),
             model: s,
@@ -629,7 +657,9 @@ mod tests {
                 download_sha256: None,
                 tls: false,
                 tls_cert_path: None,
-            }),
+            
+                engine_name: None,
+                engine_download_url: None,}),
             assessment: a,
             created_at: 1_700_000_000,
             fallback_trail: vec![],

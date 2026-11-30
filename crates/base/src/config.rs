@@ -416,15 +416,11 @@ mod tests {
 
         let s = store_in(&d);
         let loaded = s.load().expect("损坏配置不应阻止启动");
-        // 回落到内置样例（Config::sample）：模板等取内置默认值，
-        // 而不是损坏文件里的内容（损坏文件本身没有这些段）
-        assert!(
-            loaded
-                .config
-                .model_whitelist
-                .contains_key("qwen2.5-0.5b"),
-            "应回落到内置样例的模型模板"
-        );
+        // 回落到内置样例（Config::sample）：服务商等取内置默认值，
+        // 而不是损坏文件里的内容（损坏文件本身没有这些段）。
+        // 注：2026-11-26 用户裁决后 model_whitelist 不再内置在 sample()
+        // （内置模板改由 GatewayBuilder::seed_builtin_templates 运行时补齐），
+        // 所以这里不再断言 model_whitelist 非空。
         assert!(
             loaded.config.providers.contains_key("compshare"),
             "应回落到内置样例的 compshare 服务商"

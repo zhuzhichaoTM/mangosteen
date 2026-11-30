@@ -91,7 +91,7 @@
                        │
 ┌──────────────────────▼────────────────────────────────────┐
 │ 第四层  设备执行与节点供应                                    │
-│  mangosteen-device（本地/云端共用）：引擎插件、本地/远端拉起、  │
+│  mangosteen-engine（本地/云端共用）：引擎插件、本地/远端拉起、  │
 │    探活、停止、远端模型下载（aria2c/curl）                     │
 │  mangosteen-provider（仅节点供应）：GPU 实例 CRUD、厂商驱动、   │
 │    SSH 隧道、远端执行（不运行模型）                             │
@@ -116,7 +116,7 @@
 | 一 | `mangosteen-webui` | 单文件 | 内嵌 Web 控制台（index.html ~2,600 行，无 CDN） |
 | 二 | `mangosteen-gateway` | ~8,100 行 | HTTP 服务、路由、协议、唯一收口 |
 | 三 | `mangosteen-orchestration` | ~8,500 行 | 评估、决策、部署编排、生命周期 |
-| 四 | `mangosteen-device` | ~3,700 行 | 引擎插件、进程运行时、远端执行 |
+| 四 | `mangosteen-engine` | ~3,700 行 | 引擎插件、进程运行时、远端执行 |
 | 四 | `mangosteen-provider` | ~17,500 行 | 云驱动（compshare 专用 + REST 通用）、隧道 |
 | 四 | `mangosteen-base` | ~5,400 行 | 配置、台账、下载、量化、提取、联网抓取 |
 | 五 | `mangosteen-core` | ~10,800 行 | 领域契约与纯算法 |
@@ -130,16 +130,16 @@
 
 ```
 core ←── platform ←── base ←── session
-  ↑         ↑         ↑    ←── device
-  ↑         ↑         └────── provider（同层组合，复用 device 远端运行时）
+  ↑         ↑         ↑    ←── engine
+  ↑         ↑         └────── provider（同层组合，复用 engine 远端运行时）
   ↑         └──────────────── orchestration（评估/调度/部署编排/生命周期）
   └─────────────────────────── gateway（唯一 HTTP 收口）
                               cli（core/platform/base/gateway）
 ```
 
-**为什么 device / provider 不依赖 base**：它们只负责「把方案变成运行中的服务」与「把节点准备好」，不需要台账/配置能力。台账由编排/网关调用 `base` 完成，执行层可脱离存储独立测试。
+**为什么 engine / provider 不依赖 base**：它们只负责「把方案变成运行中的服务」与「把节点准备好」，不需要台账/配置能力。台账由编排/网关调用 `base` 完成，执行层可脱离存储独立测试。
 
-**为什么 provider 可以依赖 device**：云端部署同样需要下载模型、安装并启动推理引擎；执行语义由 device 统一持有，provider 只负责创建 GPU 节点与建立连接。
+**为什么 provider 可以依赖 engine**：云端部署同样需要下载模型、安装并启动推理引擎；执行语义由 engine 统一持有，provider 只负责创建 GPU 节点与建立连接。
 
 **为什么 session 只依赖 core + platform**：会话层不感知算力来源——不判断能不能部署、不启动引擎、不访问云厂商。由 `c6_session_layer_does_not_know_about_compute` 守护。
 
@@ -154,9 +154,9 @@ core ←── platform ←── base ←── session
 | 三·选点 | `scheduler` | 云端候选打分与排序 | 调厂商 API |
 | 三·编排 | `deploy` / `provision` | 部署编排、生命周期、阶段推进 | 解析 HTTP、做协议转换 |
 | 三·配置 | `core::plan` | 生成云端规格与 `EngineLaunchConfig` | 执行部署 |
-| 三·引擎 | `device::plugin` | 引擎插件注册与分发 | 决定是否该用本地 |
+| 三·引擎 | `engine::plugin` | 引擎插件注册与分发 | 决定是否该用本地 |
 | 四·节点 | `provider` | 实例 CRUD、隧道、端口映射、厂商签名 | 下载模型、启停推理服务、决定选哪家 |
-| 四·执行 | `device::remote` | 远端拉起进程、探活、终止、模型下载 | 暴露 HTTP 给上层 |
+| 四·执行 | `engine::remote` | 远端拉起进程、探活、终止、模型下载 | 暴露 HTTP 给上层 |
 | 五 | `core` / `platform` | 类型、纯算法、平台能力 | 含业务调度逻辑 |
 
 ---
@@ -811,7 +811,7 @@ TOML 语法损坏 → 重命名为 `config.toml.corrupt-<时间戳>` 并警告�
 | `core` | 185 | 纯算法（无 IO） |
 | `platform` | 36 | 含真实 syscall |
 | `base` | 47 | 临时目录 |
-| `device` | 33 + 1 ignored | 假引擎脚本 |
+| `engine` | 33 + 1 ignored | 假引擎脚本 |
 | `provider` | 293 | MockTransport / FakeDriver |
 | `orchestration` | 63 | 不变量 I1–I4 |
 | `gateway` | 单测 + e2e 43 | 真 GGUF + 假 llama-server + 真 TCP |
@@ -837,12 +837,12 @@ DESIGN.md 必须覆盖 8 个 crate 名与 7 个主题词（资源评估引擎/�
 
 | 编号 | 约束 | 校验方式 |
 |------|------|---------|
-| C1 | 网关唯一收口 | CLI 的 Cargo.toml 不得依赖 device/provider；源码不得 `use mangosteen_device::/mangosteen_provider::`；不得出现厂商 API 地址；不得自建 TCP 连接 |
+| C1 | 网关唯一收口 | CLI 的 Cargo.toml 不得依赖 engine/provider；源码不得 `use mangosteen_engine::/mangosteen_provider::`；不得出现厂商 API 地址；不得自建 TCP 连接 |
 | C2 | 平台无关 | core/gateway/base 源码不得出现 `cfg(target_os)`；core 不得依赖 platform/libc/windows-sys；平台分支只允许在 platform 与 cli |
 | C3 | 推理引擎插件化 | orchestration/gateway 源码不得出现 `InferenceEngine::`（settings handler 例外）；必须出现 `engines_registry.get(`；注册表恰好 2 个内置插件（llama.cpp + Ollama），未实现引擎刻意缺席 |
 | C4 | 本地优先配置 | `decide()` 中本地拒绝判定必须早于云端方案构造；默认配置必须含 `local_first: true` |
 | C5 | 依赖方向自上而下 | 逐 crate 比对 Cargo.toml 依赖白名单 |
-| C6 | 五层架构完整性 | session/cli/webui、gateway http/*、device/plugin + orchestration 7 个执行文件 + provider/registry、base 下载/量化、core/platform 全部在位；session 不感知算力 |
+| C6 | 五层架构完整性 | session/cli/webui、gateway http/*、engine/plugin + orchestration 7 个执行文件 + provider/registry、base 下载/量化、core/platform 全部在位；session 不感知算力 |
 | — | 其他 | 生产代码 unwrap 密度 < 3/kloc；多格式「识别不过滤」；模型登记仍要求 GGUF 元数据 |
 
 接入点：`.github/workflows/release.yml` 在 `cargo test --workspace` 后单独再跑 layering；`scripts/refactor-check.sh` 五级校验（fmt → clippy → test → layering → e2e）。

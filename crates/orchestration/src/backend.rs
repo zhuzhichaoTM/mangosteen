@@ -31,10 +31,15 @@ pub struct BackendTarget {
 }
 
 impl BackendTarget {
-    /// base URL（不含 `/v1`）。TLS 启用时 https（自签证书）。
+    /// base URL（不含 `/v1`）。
+    ///
+    /// TLS 启用时，host 使用 `llama-server`（证书 CN），而非 `127.0.0.1`，
+    /// 让 curl 的 `--resolve llama-server:port:127.0.0.1` 映射生效，
+    /// 避免证书域名不匹配导致 TLS 握手失败。
     pub fn base_url(&self) -> String {
         let scheme = if self.tls { "https" } else { "http" };
-        format!("{scheme}://{}:{}", self.host, self.port)
+        let host = if self.tls { "llama-server" } else { &self.host };
+        format!("{scheme}://{host}:{}", self.port)
     }
 
     /// OpenAI 兼容 base URL。

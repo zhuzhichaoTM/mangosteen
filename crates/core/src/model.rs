@@ -316,6 +316,44 @@ impl ModelSpec {
         self.kv_bytes_per_token().saturating_mul(context_len as u64)
     }
 
+    /// 按模型名称查找已知模型规格（用于 CLI 部署时的估算兜底）。
+    ///
+    /// 当前只支持常用模型。未来可从配置文件或模板中动态加载。
+    pub fn find_by_name(name: &str) -> Option<ModelSpec> {
+        let name = name.to_lowercase();
+        if name.contains("qwen2.5") && name.contains("0.5b") {
+            return Some(ModelSpec {
+                name: "qwen2.5-0.5b".to_string(),
+                alias: None,
+                params_b: 0.5,
+                quant: Quantization::Q4KM,
+                n_layers: 24,
+                n_heads: 14,
+                n_kv_heads: 2,
+                embedding_dim: 896,
+                vocab_size: 151936,
+                native_context: 32768,
+                file_size_bytes: 386_000_000, // qwen2.5-0.5b-instruct-q4_k_m.gguf ≈ 386MB
+            });
+        }
+        if name.contains("qwen3.8") && name.contains("27b") {
+            return Some(ModelSpec {
+                name: "qwen3.8-27b".to_string(),
+                alias: None,
+                params_b: 27.0,
+                quant: Quantization::Q4KM,
+                n_layers: 62,
+                n_heads: 40,
+                n_kv_heads: 8,
+                embedding_dim: 5120,
+                vocab_size: 152064,
+                native_context: 32768,
+                file_size_bytes: 16_464_440_224,
+            });
+        }
+        None
+    }
+
     /// 校验字段自洽性。返回第一条不合法原因。
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty() {

@@ -33,13 +33,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mangosteen_core::config::{EngineCapabilities, InferenceEngine};
-use mangosteen_core::estimate::{KvCacheType, ResourceEstimate};
-use mangosteen_core::model::ModelSpec;
+use mangosteen_core::estimate::ResourceEstimate;
 use mangosteen_core::plan::{EngineLaunchConfig, LocalPlan};
-use mangosteen_core::MnError;
 use mangosteen_core::MnResult;
 
-use crate::llama_cpp::{llama_cpp_args, LlamaCppEngine};
+use crate::llama_cpp::LlamaCppEngine;
+use crate::remote::{self, SshTarget};
 use crate::strata::StrataEngine;
 
 /// 一个推理引擎插件。
@@ -57,6 +56,26 @@ use crate::strata::StrataEngine;
 /// 节点上如何存在」收敛进插件。provider 与编排层只调用这些方法，
 /// 不再直接拼 `llama-server` 二进制路径或 pid 文件名——
 /// 这是 Strata 等 Second Engine 能不改主链路接入的前提。
+/// 就绪探测方案（多态）：由推理引擎根据自身能力与模型规模给出。
+/// 上层编排层只负责循环调度，不再拼 curl 参数。
+///
+/// - LlamaCpp：HTTPS + API Key（自签证书钉扎或 --insecure）；
+/// - Strata：HTTP + API Key（不支持 TLS）。
+#[derive(Debug, Clone)]
+pub struct ReadyProbe {
+    /// 完整的远端探测命令模板（含 curl 参数、Bearer Token 占位符 `{api_key}`）。
+    /// `provision.rs` 只负责循环执行此命令，直到输出 `ready` 或超时。
+    pub command_template: String,
+    /// 本地隧道健康检查 URL（回环 127.0.0.1，scheme 按 TLS 协商结果，
+    /// 路径按引擎能力表）。`provision.rs`/`lifecycle.rs` 的本地健康检查
+    /// 阶段用它调 `wait_http_ready_with_key`。
+    pub url: String,
+    /// 就绪预算（秒）：由 `ready_budget_secs` 按模型规模差异化给出。
+    pub ready_budget_secs: u64,
+    /// 是否需要 Bearer Token（API Key 鉴权）。
+    pub needs_api_key: bool,
+}
+
 pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
     /// 对应的引擎标识。
     fn engine(&self) -> InferenceEngine;
@@ -72,11 +91,43 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
     /// 大模型启动参数适配由 `download_model` 和 `adapt_launch_args` 分离处理。
     fn launch_config(&self, plan: &LocalPlan, bind_host: &str, port: u16) -> EngineLaunchConfig;
 
-    /// 探活一个**已在运行**的实例。
+    /// **经 SSH 隧道在本地**探测引擎是否就绪（网关后台探活用）。
     ///
-    /// 用于状态刷新：返回 `false` 时台账会被修正为失败态。
-    /// 必须是**一次性**探测（几百毫秒），不能循环等待。
-    fn probe(&self, plan: &LocalPlan) -> bool;
+    /// 网关 runprobe 没有 SSH 凭据（实例多为密码认证，凭据不落台账），
+    /// 也拿不到引擎的远端端口——它只有本地隧道端口。而隧道的意义正是
+    /// 「本地 127.0.0.1:port == 远端引擎」，所以探活应当**本地**发起：
+    /// 不需要凭据、顺带验证了隧道本身还通。
+    ///
+    /// ## 多态在哪里
+    ///
+    /// scheme 由 [`Self::tls_enabled`]（底层是 `capabilities().supports_tls`）
+    /// 决定：llama.cpp → https（证书钉扎 / --insecure），Strata → http。
+    /// API Key 两种 scheme 都带。引擎无需覆写，除非探测路径或方式特殊。
+    fn probe_local(
+        &self,
+        host: &str,
+        local_port: u16,
+        api_key: Option<&str>,
+        tls: bool,
+        tls_cert_path: Option<&std::path::Path>,
+    ) -> bool {
+        const PATH: &str = "/v1/models";
+        const TIMEOUT: Duration = Duration::from_secs(3);
+        if self.tls_enabled(tls) {
+            probe_https_local(host, local_port, PATH, api_key, tls_cert_path, TIMEOUT)
+        } else {
+            match api_key.filter(|k| !k.trim().is_empty()) {
+                Some(key) => mangosteen_platform::process::probe_http_ok_with_auth(
+                    host,
+                    local_port,
+                    PATH,
+                    key,
+                    TIMEOUT,
+                ),
+                None => mangosteen_platform::process::probe_http_ok(host, local_port, PATH, TIMEOUT),
+            }
+        }
+    }
 
     /// 启动前自检（可选）。
     ///
@@ -225,12 +276,89 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
         requested && self.capabilities().supports_tls
     }
 
+    /// TLS 证书就绪检查（多态，2026-11-27 用户裁决统一 TLS 判定逻辑）。
+    ///
+    /// 由引擎插件负责检查远端 TLS 证书文件是否存在且有效，
+    /// 编排层不再独立检查证书文件，确保 `cloud_plan.tls` 与
+    /// 引擎实际启动行为一致。
+    ///
+    /// 默认实现：检查 `{workdir}/tls/server.{key,crt}` 是否存在。
+    /// 引擎可覆写做定制（如 Strata 不支持 TLS，始终返回 false）。
+    fn tls_ready(&self, target: &SshTarget, workdir: &str) -> bool {
+        if !self.capabilities().supports_tls {
+            return false;
+        }
+        let key = format!("{workdir}/tls/server.key");
+        let crt = format!("{workdir}/tls/server.crt");
+        let check = format!("test -f {crt} && test -f {key} && echo yes || echo no");
+        remote::ssh_exec(target, &check, 15)
+            .map(|o| o.trim() == "yes")
+            .unwrap_or(false)
+    }
+
+    /// 健康探测方案（多态）：由推理引擎根据自身能力与模型规模给出。
+    /// 上层编排层只负责调度，不再拼 scheme/insecure/预算。
+    ///
+    /// - LlamaCpp：TLS 时 `https` + `--insecure`（自签证书 CN=llama-server，回环 URL 域名不匹配）；
+    ///   非 TLS 时 `http`。
+    /// - Strata：不支持 TLS，始终返回 `http`，`insecure=false`。
+    fn ready_budget_secs(&self, model_size_bytes: u64) -> u64 {
+        let gb = model_size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        if gb < 10.0 {
+            60
+        } else if gb < 30.0 {
+            // 22GB 模型实测加载 195s（Strata 0.1.70），180s 不足。
+            // 提升到 300s 覆盖大模型加载场景。
+            300
+        } else {
+            300
+        }
+    }
+
+    /// 就绪探测方案（多态）：由推理引擎根据自身能力与模型规模给出。
+    /// 上层编排层只负责循环调度，不再拼 curl 参数。
+    ///
+    /// 默认实现按 `caps.supports_tls && tls_on` 决定 scheme 与 `insecure`，
+    /// 按 `ready_budget_secs(model_size_bytes)` 决定预算。引擎可覆写做定制
+    ///（如 Strata 不支持 TLS，始终返回 `http`）。
+    fn probe_ready(
+        &self,
+        bind_host: &str,
+        port: u16,
+        tls_on: bool,
+        model_size_bytes: u64,
+        api_key: Option<&str>,
+    ) -> ReadyProbe {
+        let caps = self.capabilities();
+        // 不支持 TLS 的引擎（Strata 等），始终走明文 HTTP，忽略 tls_on。
+        let effective_tls = tls_on && caps.supports_tls;
+        let scheme = if effective_tls { "https" } else { "http" };
+        let url = format!("{}://{}:{}{}", scheme, bind_host, port, caps.health_path);
+        // 构造完整的 curl 探测命令模板
+        let insecure_flag = if effective_tls { " --insecure" } else { "" };
+        let bearer_flag = api_key
+            .map(|k| format!(" -H 'Authorization: Bearer {}'", k))
+            .unwrap_or_default();
+        let command_template = format!(
+            "curl -fsS --max-time 3{}{} {} >/dev/null 2>&1 && echo ready || echo not_ready",
+            insecure_flag, bearer_flag, url
+        );
+        // 本地隧道健康检查 URL：固定回环 127.0.0.1（隧道入口），
+        // scheme 按 TLS 协商结果（与远端命令同一判定）。
+        let local_url = format!("{}://127.0.0.1:{}{}", scheme, port, caps.health_path);
+        ReadyProbe {
+            command_template,
+            url: local_url,
+            ready_budget_secs: self.ready_budget_secs(model_size_bytes),
+            needs_api_key: api_key.is_some(),
+        }
+    }
+
     /// 健康检查 URL 拼装（多态）：按引擎能力生成 scheme/host/port/path 组合。
     ///
     /// 默认实现基于能力表（TLS 走 host=llama-server，否则 127.0.0.1）；
     /// 引擎可覆写做定制。
-    fn health_url(&self, bind_host: &str, port: u16, tls: bool) -> String {
-        let caps = self.capabilities();
+    fn health_url(&self, bind_host: &str, port: u16, tls: bool) -> String {        let caps = self.capabilities();
         let scheme = if self.tls_enabled(tls) {
             "https"
         } else {
@@ -301,143 +429,6 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
     }
 }
 
-// ============================================================ llama.cpp
-
-impl EnginePlugin for LlamaCppEngine {
-    fn engine(&self) -> InferenceEngine {
-        InferenceEngine::LlamaCpp
-    }
-
-    fn launch_config(&self, plan: &LocalPlan, bind_host: &str, port: u16) -> EngineLaunchConfig {
-        EngineLaunchConfig {
-            args: llama_cpp_args(plan, bind_host, port),
-            // API Key 由编排层按任务生成后填充（safety 分支，改动点 2）；
-            // 引擎插件不感知密钥内容，只透传启动参数。
-            api_key: None,
-        }
-    }
-
-    fn probe(&self, plan: &LocalPlan) -> bool {
-        mangosteen_platform::process::probe_http_ok(
-            &plan.host,
-            plan.port,
-            "/health",
-            Duration::from_millis(400),
-        )
-    }
-
-    fn precheck(&self) -> MnResult<()> {
-        // 只做定位，不跑 `--version`（本机实测 20~30 秒，不能进请求路径）
-        self.locate().map(|_| ())
-    }
-
-    /// llama.cpp：下载发行包到 `{workdir}/bin/`（幂等）。
-    ///
-    /// GPU 感知：P40/V100S 等老卡回落旧版 llama.cpp 包（CUDA 13.2 包不兼容）。
-    /// 无 URL 或代理信息时退回「PATH / 镜像自带」探测（历史行为）。
-    fn download_engine(
-        &self,
-        target: &crate::remote::SshTarget,
-        workdir: &str,
-        url: Option<&str>,
-        github_proxy: &str,
-        sha256: &str,
-        gpu_model: Option<&str>,
-    ) -> MnResult<Option<String>> {
-        // GPU 感知：P40/V100S 等老卡回落旧版 llama.cpp 包（CUDA 13.2 包不兼容）。
-        // 编排层不再做 is_legacy_gpu 判断，由引擎插件自行决定。
-        let (download_url, download_sha256) = match gpu_model
-            .as_deref()
-            .filter(|m| !m.trim().is_empty())
-            .map(|m| mangosteen_core::config::is_legacy_gpu(m))
-            .unwrap_or(false)
-        {
-            true => (
-                Some(mangosteen_core::config::LLAMA_SERVER_URL_LEGACY_GPU),
-                mangosteen_core::config::LLAMA_SERVER_SHA256_LEGACY_GPU,
-            ),
-            false => (url, sha256),
-        };
-        let download_url = download_url.filter(|u| !u.trim().is_empty());
-        // 已存在且可执行 → 直接复用（幂等）
-        let bin = format!("{}/bin/llama-server", workdir.trim_end_matches('/'));
-        let probe = crate::remote::ssh_exec(
-            target,
-            &format!("if [ -x {bin} ]; then echo ok; else echo missing; fi"),
-            60,
-        )?;
-        if probe.trim() == "ok" {
-            return Ok(Some(bin));
-        }
-        match download_url {
-            Some(url) => {
-                crate::llama_cpp::ensure_llama_server_from_archive(
-                    target, workdir, url, github_proxy, download_sha256,
-                )?;
-                Ok(Some(bin))
-            }
-            // 无 URL：沿用镜像/系统 PATH 里的 llama-server（历史行为）
-            None => Ok(None),
-        }
-    }
-
-    fn start(
-        &self,
-        target: &crate::remote::SshTarget,
-        workdir: &str,
-        launch: &EngineLaunchConfig,
-    ) -> MnResult<()> {
-        let bin = format!("{}/bin/llama-server", workdir.trim_end_matches('/'));
-        crate::llama_cpp::start_llama_server_with_key(
-            target,
-            &bin,
-            &launch.args,
-            workdir,
-            launch.api_key.as_deref(),
-        )
-    }
-
-    fn stop(&self, target: &crate::remote::SshTarget, workdir: &str) -> MnResult<()> {
-        crate::llama_cpp::stop_llama_server(target, workdir)
-    }
-
-    fn stop_by_model(
-        &self,
-        target: &crate::remote::SshTarget,
-        workdir: &str,
-        model_name: &str,
-    ) -> MnResult<()> {
-        crate::llama_cpp::stop_llama_server_by_model(target, workdir, model_name)
-    }
-
-    fn stop_on_port(
-        &self,
-        target: &crate::remote::SshTarget,
-        workdir: &str,
-        port: u16,
-    ) -> MnResult<()> {
-        crate::llama_cpp::stop_llama_server_on_port(target, workdir, Some(port))
-    }
-
-    fn start_diagnostics(
-        &self,
-        target: &crate::remote::SshTarget,
-        workdir: &str,
-        port: u16,
-    ) -> MnResult<String> {
-        crate::llama_cpp::llama_server_start_diagnostics(target, workdir, port)
-    }
-
-    fn is_running(
-        &self,
-        target: &crate::remote::SshTarget,
-        workdir: &str,
-        port: u16,
-    ) -> MnResult<bool> {
-        crate::llama_cpp::llama_server_running_on_port(target, workdir, port)
-    }
-}
-
 // ============================================================ Ollama
 
 /// 从本地模型文件路径推导 Ollama 里应使用的模型名。
@@ -504,6 +495,72 @@ impl EngineRegistry {
     }
 }
 
+/// 本地 HTTPS 探活：curl 请求 `https://{host}:{port}{path}`，判 200。
+///
+/// 手写 TCP 的 `probe_http_ok` 完不成 TLS 握手，对 https 引擎永远 false，
+/// 所以 https 一律走 curl。
+///
+/// ## 证书钉扎与 hostname 校验
+///
+/// 引导链自签证书的 CN 是 `llama-server`。有钉扎证书（`cacert`）时用
+/// `--cacert` 强校验，但 curl 会同时校验 hostname——URL 写 `127.0.0.1`
+/// 会报「certificate subject name 'llama-server' does not match target
+/// host name '127.0.0.1'」（curl 60，2026-11-20 实测）。因此：
+/// URL host 用证书 CN `llama-server`，再用 `--resolve llama-server:{port}:127.0.0.1`
+/// 把它映射回本机——证书链钉扎与 hostname 校验同时成立。
+/// 无钉扎证书（旧台账）降级 `--insecure`。
+///
+/// `api_key` 非空时带 `Authorization: Bearer`（llama-server 以
+/// `--api-key-file` 启动后，不带 key 的 /v1/models 返回 401）。
+pub fn probe_https_local(
+    host: &str,
+    port: u16,
+    path: &str,
+    api_key: Option<&str>,
+    cacert: Option<&std::path::Path>,
+    timeout: Duration,
+) -> bool {
+    let (url, resolve) = match cacert {
+        Some(_) => (
+            format!("https://llama-server:{port}{path}"),
+            Some(format!("llama-server:{port}:127.0.0.1")),
+        ),
+        None => (format!("https://{host}:{port}{path}"), None),
+    };
+    let mut cmd = std::process::Command::new("curl");
+    cmd.arg("--silent")
+        .arg("--show-error")
+        .arg("--noproxy")
+        .arg("*");
+    match cacert {
+        Some(cert) => {
+            cmd.arg("--cacert").arg(cert);
+            if let Some(r) = resolve {
+                cmd.arg("--resolve").arg(r);
+            }
+        }
+        None => {
+            cmd.arg("--insecure");
+        }
+    }
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        cmd.arg("-H").arg(format!("Authorization: Bearer {key}"));
+    }
+    cmd.arg("--max-time")
+        .arg(timeout.as_secs().to_string())
+        .arg("--output")
+        .arg("/dev/null")
+        .arg("--write-out")
+        .arg("%{http_code}")
+        .arg(&url)
+        .output()
+        .map(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout).trim().starts_with("200")
+        })
+        .unwrap_or(false)
+}
+
 /// 全局内置插件查找（多态入口，2026-11-23 用户裁决）。
 ///
 /// 网关/编排层只需要一个引擎标识就能拿到插件，调用 `tls_enabled` /
@@ -543,6 +600,40 @@ mod tests {
         // Ollama 已移除（2026-11-23 用户裁决）
         assert!(!r.has(InferenceEngine::Ollama));
         assert_eq!(r.registered().len(), 2);
+    }
+
+    /// `probe_local` 经本地隧道探活：引擎监听 → true；没人监听 → false。
+    ///
+    /// 两个引擎都用 http 分派（Strata 不支持 TLS；llama.cpp 传 tls=false），
+    /// 走 `probe_http_ok`。https 分支需要 TLS 服务端，由部署链路端到端覆盖。
+    #[test]
+    fn probe_local_reports_listening_and_closed_ports() {
+        use std::io::{Read, Write};
+        // 起一个最小 HTTP 服务：任何请求都回 200
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let _ = s.read(&mut [0u8; 1024]);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let llama = LlamaCppEngine::default();
+        let strata = StrataEngine::new();
+        assert!(llama.probe_local("127.0.0.1", port, None, false, None));
+        assert!(strata.probe_local("127.0.0.1", port, None, false, None));
+        // 带key 也应能通（服务端不校验鉴权）
+        assert!(strata.probe_local("127.0.0.1", port, Some("k"), false, None));
+        // 不可达端口：两者都必须 false，不能 panic / 阻塞
+        let dead = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        drop(std::net::TcpListener::bind(("127.0.0.1", dead)).unwrap());
+        assert!(!llama.probe_local("127.0.0.1", dead, None, false, None));
+        assert!(!strata.probe_local("127.0.0.1", dead, None, false, None));
     }
 
     /// 未适配的引擎必须查不到——网关据此明确拒绝，而不是假装能跑。

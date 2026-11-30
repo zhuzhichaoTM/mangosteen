@@ -120,21 +120,43 @@ impl EnginePlugin for StrataEngine {
         }
         EngineLaunchConfig {
             args,
-            // 密钥走 API_KEY 环境变量（见 `start`），不进 argv
-            api_key: None,
+            // 密钥走 API_KEY 环境变量（见 `start`），不进 argv、不进日志。
+            api_key: plan.api_key.clone(),
         }
     }
 
-    fn probe(&self, plan: &LocalPlan) -> bool {
-        // OpenAI 兼容端点：/v1/models 带 Bearer Token 时 200
-        let token = plan.api_key.as_deref().unwrap_or("");
-        mangosteen_platform::process::probe_http_ok_with_auth(
-            &plan.host,
-            plan.port,
-            "/v1/models",
-            token,
-            Duration::from_millis(400),
-        )
+    /// Strata 就绪探测：HTTP + API Key（不支持 TLS）。
+    /// Strata 以 `--access local` 启动，不支持 TLS，必须走 http。
+    /// API Key 通过 `--api-key-env` 注入环境变量，探测时通过
+    /// `Authorization: Bearer <key>` 头携带。
+    fn probe_ready(
+        &self,
+        bind_host: &str,
+        port: u16,
+        tls_on: bool,
+        model_size_bytes: u64,
+        api_key: Option<&str>,
+    ) -> crate::plugin::ReadyProbe {
+        let _ = tls_on; // Strata 不支持 TLS，忽略 tls_on 参数
+        let caps = self.capabilities();
+        let scheme = "http";
+        let url = format!("{}://{}:{}{}", scheme, bind_host, port, caps.health_path);
+        // 构造完整的 curl 探测命令模板
+        let bearer_flag = api_key
+            .map(|k| format!(" -H 'Authorization: Bearer {}'", k))
+            .unwrap_or_default();
+        let command_template = format!(
+            "curl -fsS --max-time 3{} {} >/dev/null 2>&1 && echo ready || echo not_ready",
+            bearer_flag, url
+        );
+        // 本地隧道健康检查 URL：固定回环 127.0.0.1，http（Strata 不支持 TLS）。
+        let local_url = format!("http://127.0.0.1:{}{}", port, caps.health_path);
+        crate::plugin::ReadyProbe {
+            command_template,
+            url: local_url,
+            ready_budget_secs: self.ready_budget_secs(model_size_bytes),
+            needs_api_key: api_key.is_some(),
+        }
     }
 
     fn precheck(&self) -> MnResult<()> {
@@ -197,6 +219,7 @@ impl EnginePlugin for StrataEngine {
             &format!(
                 "set -e; mkdir -p {wd}/strata-bin {wd}/tmp; \
                  curl -fsSL --retry 3 -o {wd}/tmp/strata-install.sh '{install_url}' && \
+                 export PATH=/usr/local/bin:/usr/bin:/bin:$PATH; \
                  STRATA_BIN_DIR={wd}/strata-bin STRATA_DATA_DIR={wd}/strata-data \
                    sh {wd}/tmp/strata-install.sh && \
                  test -x {bin}",
@@ -237,11 +260,15 @@ impl EnginePlugin for StrataEngine {
         // Strata CLI 会把引号当参数的一部分，导致解析错误。
         // Strata 参数都是标准 flag + 值，不需要 shell 转义，直接 join 即可。
         let quoted: Vec<String> = args.to_vec();
+        // Strata 鉴权走 --api-key 参数（不是 API_KEY 环境变量）。
+        // --api-key-env NAME 从环境变量读密钥，不进 argv。
+        // 这里用 --api-key-env 传 STRATA_API_KEY，进程环境变量里有值，
+        // argv 里只有变量名，不进日志。
         let env_prefix = launch
             .api_key
             .as_deref()
             .filter(|k| !k.trim().is_empty())
-            .map(|k| format!("API_KEY={}", shell_quote(k)))
+            .map(|k| format!("STRATA_API_KEY={}", shell_quote(k)))
             .unwrap_or_default();
         let log = format!("{wd}/strata.log");
         let pid = format!("{wd}/strata.pid");
@@ -284,6 +311,11 @@ impl EnginePlugin for StrataEngine {
                 launch_args.push(feed.clone());
             }
         }
+        // --api-key-env STRATA_API_KEY：密钥从环境变量读，不进 argv
+        if launch.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+            launch_args.push("--api-key-env".into());
+            launch_args.push("STRATA_API_KEY".into());
+        }
         let args_str = launch_args.join(" ");
         // 生成独立 sh 脚本（2026-11-24 用户裁决）：避免 SSH 内联脚本的
         // 转义/语法问题（多余的 fi; 导致 bash 语法错误，脚本静默失败）。
@@ -315,6 +347,22 @@ impl EnginePlugin for StrataEngine {
              setsid nohup env TMPDIR=/dev/shm {env_prefix} \"$BIN\" {args_str} >> \"$LOG\" 2>&1 < /dev/null &\n\
              echo $! > \"$PID\"\n\
              sleep 5\n\
+             # 参数一致性校验（2026-11-30 用户裁决：确保模板参数与引擎启动一致）\n\
+             # strata launch 会把 --kv 等参数记录到 choices.json，但生成\n\
+             # strata --serve 命令时可能不传递。这里读取 choices.json 确认\n\
+             # 关键参数已生效，若不一致则打印醒目警告（不阻断启动）。\n\
+             CHOICES=$(ls /home/deploy/.local/state/strata/launch/*.choices.json 2>/dev/null | head -1)\n\
+             if [ -n \"$CHOICES\" ]; then\n\
+               KV_VAL=$(python3 -c \"import json,sys; d=json.load(open('$CHOICES')); print(d.get('kv',''))\" 2>/dev/null)\n\
+               ARGS_FILE=$(dirname $CHOICES)/$(basename $CHOICES .choices.json).json\n\
+               if [ -f \"$ARGS_FILE\" ]; then\n\
+                 HAS_KV=$(python3 -c \"import json,sys; d=json.load(open('$ARGS_FILE')); args=d.get('args_written',d.get('args',[])); print('yes' if any(a=='--kv' for a in args) else 'no')\" 2>/dev/null)\n\
+                 if [ \"$KV_VAL\" != \"\" ] && [ \"$HAS_KV\" = \"no\" ]; then\n\
+                   echo \"[strata-warn] choices.json 声明 kv=$KV_VAL 但 args_written 未包含 --kv，引擎可能未按模板参数启动\"\n\
+                   echo \"[strata-warn] 请检查 strata launch 版本是否支持 --kv 传递，或手动修改 serve 配置\"\n\
+                 fi\n\
+               fi\n\
+             fi\n\
              echo started\n"
         );
         let script_path = format!("{wd}/start-strata.sh");
@@ -388,6 +436,10 @@ impl EnginePlugin for StrataEngine {
         let wd = workdir.trim_end_matches('/');
         remote::engine_process_running_on_port(target, wd, "strata", port)
             .or_else(|_| remote::engine_process_running_on_port(target, wd, "strata", 8080))
+    }
+
+    fn tls_ready(&self, _target: &SshTarget, _workdir: &str) -> bool {
+        false
     }
 
     /// Strata 预下载目录：`models/<family>/<quant>/`（与 Strata 内部布局一致）。

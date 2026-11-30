@@ -51,9 +51,8 @@ impl Orchestrator {
         req: &DeploymentRequest,
         sink: crate::progress::ProgressSink<'_>,
     ) -> MnResult<PreparedDeployment> {
-        // 部署前清理非活跃记录，避免复用不可达的旧实例
-        let _ = self.state.prune_inactive();
-
+        // 部署记录永久保留，不可删除（用户裁决：台账记录用于审查）。
+        // 不再调用 prune_inactive()。
         let result = self.prepare_inner(evaluated, req, sink);
         if let Err(e) = &result {
             sink(
@@ -98,9 +97,8 @@ impl Orchestrator {
     ) -> MnResult<DeploymentPlan> {
         use crate::progress::{DeployStage, StageOutcome};
 
-        // 部署前清理非活跃记录，避免复用不可达的旧实例
-        let _ = self.state.prune_inactive();
-
+        // 部署记录永久保留，不可删除（用户裁决：台账记录用于审查）。
+        // 不再调用 prune_inactive()。
         let evaluated = self.evaluate(req)?;
         sink(
             DeployStage::Assessing,
@@ -174,6 +172,19 @@ impl Orchestrator {
         // 实际新部署根本没有开始。
         // 只停止该模型自己的进程、释放端口并移除台账；远端模型文件和实例
         // 保留，后续下载阶段会校验并复用资源。
+        //
+        // 在 purge 前先保留同模型历史 local_port，部署时直接复用，
+        // 避免端口重新分配导致跳变（历史用 11435，新部署却分到 11436）。
+        let reuse_local_port = self.state.list()?.iter()
+            .find(|rec| {
+                let id = mangosteen_core::model::ModelEntry::derive_id(
+                    &rec.plan.model.name,
+                    rec.plan.model.quant,
+                    rec.plan.model.alias.as_deref(),
+                );
+                id == wanted_id
+            })
+            .and_then(|rec| rec.plan.local_access_port());
         self.purge_model_deployments(&wanted_id)?;
 
         for rec in self.state.list()? {
@@ -249,11 +260,16 @@ impl Orchestrator {
                 return Err(e);
             }
         };
+        // 复用同模型历史 local_port（若有），部署时端口不跳变
+        if let Some(port) = reuse_local_port {
+            cloud_plan.local_port = port;
+        }
         let device = self.resolve_device(req);
-        // 同一远端节点可承载多个模型；为每个部署分配不冲突的远端
-        // llama-server 端口，不能所有模型都固定使用 8080。
-        cloud_plan.engine_port = self.allocate_remote_engine_port();
-        cloud_plan.engine.port = cloud_plan.engine_port;
+        // 远端端口不在此处预分配：节点标识（instance_id/node_ip）要等
+        // provision_resources 返回实例后才确定。此处 engine_port 保留
+        // build_cloud_plan 的默认值（引擎 capabilities.default_port），
+        // 由 prepare_vendor_node / prepare_device_node 在节点确定后
+        // 按节点维度重新分配（不同节点可共享 8080，同节点必须递增）。
         let why = self.scheduler().explain_local_failure(&evaluated);
         // 远端模型下载和节点配置由 prepare_cloud 按严格顺序执行：
         // 先等待实例创建并完成节点配置，再在节点侧下载模型。这里不能提前
@@ -283,6 +299,50 @@ impl Orchestrator {
         (mangosteen_engine::remote::LLAMA_CPP_PORT..=8191u16)
             .find(|port| !used.contains(port))
             .unwrap_or(mangosteen_engine::remote::LLAMA_CPP_PORT)
+    }
+
+    /// 按节点维度分配远端端口：不同节点可重复使用 8080，同节点必须递增。
+    ///
+    /// `node_key` 是调用方确定的节点标识（如 `cloud:compshare:uhost-xxx`
+    /// 或 `device:dev-xxx`），在实例创建/设备确认后调用。
+    pub(crate) fn allocate_remote_engine_port_for_node(&self, node_key: &str) -> u16 {
+        // 收集同节点活跃部署已占用的端口
+        let used: std::collections::BTreeSet<u16> = self
+            .state
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.status.is_active())
+            .filter_map(|r| {
+                let c = r.plan.cloud?;
+                let other_key = Self::node_key_of(&c);
+                if other_key == node_key {
+                    Some(c.engine_port)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        (mangosteen_engine::remote::LLAMA_CPP_PORT..=8191u16)
+            .find(|port| !used.contains(port))
+            .unwrap_or(mangosteen_engine::remote::LLAMA_CPP_PORT)
+    }
+
+    /// 从 CloudPlan 提取节点标识（用于端口分配与冲突检查）。
+    ///
+    /// 优先级：reuse_instance_id+reuse_provider > node_ip > device_id。
+    /// 复用实例开机后 node_ip 才回填，故必须用复用标识做预分配。
+    fn node_key_of(c: &mangosteen_core::plan::CloudPlan) -> String {
+        if let (Some(inst), Some(prov)) = (&c.reuse_instance_id, &c.reuse_provider) {
+            format!("reuse:{prov}:{inst}")
+        } else if let Some(ip) = &c.node_ip {
+            format!("node:{ip}")
+        } else if let Some(dev) = &c.device_id {
+            format!("device:{dev}")
+        } else {
+            String::new()
+        }
     }
 
     /// 生成部署 ID。

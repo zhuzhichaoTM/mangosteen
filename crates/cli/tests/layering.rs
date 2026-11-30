@@ -752,7 +752,7 @@ fn c6_five_layer_architecture_is_complete() {
     // ---------- 第三层：编排调度核心层 ----------
     // 模块 1：引擎管理（插件式多推理框架）
     assert!(
-        file_exists("crates/device/src/plugin.rs"),
+        file_exists("crates/engine/src/plugin.rs"),
         "第三层缺少「引擎管理」插件模块"
     );
     assert!(

@@ -214,6 +214,10 @@ pub struct SamplingParams {
     /// 随机种子
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
+    /// 思考模式强度：`low` / `medium` / `high`，控制推理模型的思考深度。
+    /// 为 `None` 时使用后端默认值。客户端可通过此字段开启/关闭或调整思考模式。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     /// 频率惩罚
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frequency_penalty: Option<f32>,

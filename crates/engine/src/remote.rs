@@ -1070,6 +1070,62 @@ pub fn ssh_exec_with_stdin(
     }
 }
 
+/// 普通用户提权执行指令（sudo 提权）。
+///
+/// ## 使用场景
+/// 远端 SSH 以普通用户（如 deploy）登录，安装系统依赖（curl/wget/aria2c/tar 等）
+/// 需要 root 权限。此函数封装「sudo 提权」逻辑，供各调用方复用。
+///
+/// ## 提权策略
+/// 1. **sudo -n**（免密 sudo）：尝试直接执行，适用于已配置 NOPASSWD 的场景
+/// 2. **sudo -S**（密码 sudo）：`target.password` 存在时，通过 stdin 传密码
+/// 3. 失败：返回错误，调用方记录告警并继续（不阻塞部署）
+///
+/// ## 密码安全
+/// `sudo -S` 的密码通过 stdin 传递（`ssh_exec_with_stdin` 机制），
+/// **密码不出现在 argv、不出现在远端进程列表、不写任何日志**。
+pub fn ssh_exec_with_sudo(
+    target: &SshTarget,
+    cmd: &str,
+    timeout_secs: u64,
+) -> MnResult<String> {
+    // 第一步：尝试 sudo -n（免密 sudo，最快路径）
+    let sudo_n_cmd = format!("sudo -n bash -c {}", shell_quote(cmd));
+    match ssh_exec(target, &sudo_n_cmd, timeout_secs) {
+        Ok(out) => return Ok(out),
+        Err(e) => {
+            // 区分「无 sudo 权限」与「sudo 存在但需密码」
+            let msg = e.to_string();
+            if !msg.contains("sudo") || !msg.contains("password") {
+                // 不是 sudo 权限问题，直接返回错误
+                return Err(e);
+            }
+            // 继续尝试 sudo -S
+        }
+    }
+
+    // 第二步：尝试 sudo -S（密码 sudo）
+    let sudo_s_cmd = format!("sudo -S bash -c {}", shell_quote(cmd));
+    if let Some(password) = target.password.as_deref() {
+        // 密码通过 stdin 传递，不出现在 argv
+        match ssh_exec_with_stdin(target, &sudo_s_cmd, password.as_bytes().to_vec(), timeout_secs) {
+            Ok(()) => {
+                // stdin 已写入密码，sudo -S 会从 stdin 读取
+                // 但 ssh_exec_with_stdin 不返回 stdout，需要重新执行获取输出
+                // 这里改为：直接用 ssh_exec 执行（密码已在 askpass 中）
+                return ssh_exec(target, &sudo_s_cmd, timeout_secs);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    // 第三步：无密码可用，返回错误
+    Err(MnError::Network {
+        stage: "远端执行命令（sudo 提权）".to_string(),
+        reason: "sudo 提权失败：无免密 sudo 权限，且 SshTarget.password 为空，无法提供 root 密码".to_string(),
+    })
+}
+
 /// 执行一次（无重试）。
 fn ssh_exec_once(target: &SshTarget, cmd: &str) -> Result<String, SshFailure> {
     ssh_exec_once_opts(target, cmd, &[])
@@ -1510,9 +1566,11 @@ fn download_single_url(
     // 保留失败文件的优势：用户/运维可以人工检查内容（错误页？截断？投毒？），
     // 断点续传也能从已有字节接着下（校验的输入更快收敛）。部署失败与否
     // 由退出码决定（status=3），与文件存留无关。
+    // 修复：q_dest 带单引号，sha256sum -c 会把引号当文件名一部分。
+    // 改用直接对比：sha256sum 输出取第一列与期望值比较，避免 -c 的引号解析问题。
     let sha_check = match expected_sha256 {
         Some(sha) if !sha.is_empty() => format!(
-            "; if [ \"$status\" -eq 0 ]; then if echo \"{sha}  {q_dest}\" | sha256sum -c - >/dev/null 2>&1; then echo \"sha256-ok\"; else echo \"SHA256 校验失败（供应链防投毒）：{dest}（文件已保留供人工排查，未删除）\" >&2; status=3; fi; fi"
+            "; if [ \"$status\" -eq 0 ]; then if [ \"$(sha256sum {q_dest} 2>/dev/null | awk '{{print $1}}')\" = \"{sha}\" ]; then echo \"sha256-ok\"; else echo \"SHA256 校验失败（供应链防投毒）：{dest}（文件已保留供人工排查，未删除）\" >&2; status=3; fi; fi"
         ),
         _ => String::new(),
     };
@@ -1523,13 +1581,10 @@ fn download_single_url(
              rm -f {q_dest}.aria2; \
            fi; \
          fi; \
-         {proxy_env}aria2c -x16 -s16 --min-split-size=4M --file-allocation=none \
-           --allow-overwrite=true --continue=true --check-integrity=true \
-           {auth} -d {workdir} -o {q_file_name} {q_url} 2>/dev/null; status=$?; \
-         if [ \"$status\" -ne 0 ]; then \
-           curl -fL -C - --retry 5 --retry-delay 3 --connect-timeout 20 \
-             --speed-time 60 -o {q_dest} {q_url}; status=$?; \
-         fi{sha_check}; \
+        {proxy_env}aria2c -x16 -s16 --min-split-size=4M --file-allocation=none \
+          --allow-overwrite=true --continue=true --check-integrity=true \
+          {auth} -d {workdir} -o {q_file_name} {q_url} 2>/dev/null; status=$?; \
+        {sha_check} \
          if [ \"$status\" -eq 0 ]; then echo \"$(stat -c %s {q_dest})\" > {q_ok}; fi; \
          exit \"$status\"",
         proxy_env = proxy_env,

@@ -202,11 +202,14 @@ mod tests {
             // 脚本输出 = 密码 + 换行
             assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), pw);
         }
-        let secret = a.secret.clone().unwrap();
-        assert!(secret.exists());
+        // 2026-11-21 安全加固：密码嵌入脚本，不再单独落 .secret 文件
+        // （明文落盘文件数 2→1）。断言保持这一设计不被改回去。
+        assert!(
+            a.secret.is_none(),
+            "密码不得再单独写 .secret 文件（应嵌入脚本）"
+        );
         a.cleanup();
         assert!(!a.script.exists(), "脚本应被删除");
-        assert!(!secret.exists(), "密码文件应被删除");
     }
 
     #[test]

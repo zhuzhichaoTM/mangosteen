@@ -104,6 +104,17 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "watch",
 ];
 
+/// 值可可选的选项：`--x <值>` 取值，裸写 `--x` 视为开关。
+///
+/// 与 `BOOLEAN_FLAGS` 的区别：布尔开关**永远**不带值；这里的选项两种形态
+/// 都合法。解析规则是「下一个 token 不以 `--` 开头才当作它的值」。
+///
+/// 不单独建这一类的话只有两种坏选择：放进 `BOOLEAN_FLAGS` 会让
+/// `--reuse-instance <ID>` 被拆成开关 + 位置参数；不放进任何名单又会让
+/// 裸写 `--reuse-instance --watch` 把 `--watch` 吃成实例 ID（2026-11-30 实测：
+/// 后端报「未找到要复用的云实例 --watch」）。
+const OPTIONAL_VALUE_FLAGS: &[&str] = &["reuse-instance"];
+
 /// 解析参数列表（不含程序名）。
 pub fn parse_args(argv: &[String]) -> MnResult<Args> {
     let mut out = Args::default();
@@ -122,6 +133,17 @@ pub fn parse_args(argv: &[String]) -> MnResult<Args> {
             }
             // 短别名归一
             let key = normalize_flag(rest);
+            // 值可选的选项：下一个 token 不以 `--` 开头才当作它的值
+            if OPTIONAL_VALUE_FLAGS.contains(&key.as_str()) {
+                if let Some(next) = argv.get(i + 1).filter(|n| !n.starts_with("--")) {
+                    out.options.insert(key, next.clone());
+                    i += 2;
+                } else {
+                    out.flags.push(key);
+                    i += 1;
+                }
+                continue;
+            }
             if BOOLEAN_FLAGS.contains(&key.as_str()) {
                 out.flags.push(key);
                 i += 1;
@@ -437,6 +459,28 @@ mod tests {
     fn missing_option_value_errors() {
         let e = parse_args(&["deploy".to_string(), "--context".to_string()]).unwrap_err();
         assert!(e.to_string().contains("缺少值"), "got {e}");
+    }
+
+    /// `--reuse-instance` 三种合法形态（2026-11-30 回归：裸写曾把 `--watch`
+    /// 吃成实例 ID，后端报「未找到要复用的云实例 --watch」）。
+    #[test]
+    fn reuse_instance_value_is_optional() {
+        // 1. 裸写：开关，且绝不能吞掉后面的 `--watch`
+        let args = a(&["deploy", "m", "--reuse-instance", "--watch"]);
+        assert!(args.has("reuse-instance"));
+        assert!(args.has("watch"), "--watch 被当成 reuse-instance 的值吞掉了");
+        assert_eq!(args.get("reuse-instance"), None);
+        // 2. 空格分隔带值
+        let args = a(&["deploy", "m", "--reuse-instance", "uhost-abc", "--watch"]);
+        assert_eq!(args.get("reuse-instance"), Some("uhost-abc"));
+        assert!(!args.has("reuse-instance"));
+        assert!(args.has("watch"));
+        // 3. 等号带值
+        let args = a(&["deploy", "m", "--reuse-instance=uhost-abc"]);
+        assert_eq!(args.get("reuse-instance"), Some("uhost-abc"));
+        // 4. 裸写且是最后一个参数：不报「缺少值」
+        let args = a(&["deploy", "m", "--reuse-instance"]);
+        assert!(args.has("reuse-instance"));
     }
 
     #[test]

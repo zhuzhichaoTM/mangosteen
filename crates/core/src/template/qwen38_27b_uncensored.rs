@@ -2,7 +2,7 @@
 
 /// 模板正文（唯一真源）。
 pub const TEMPLATE: &str = r#"template: Uncensored
-model_id: qwen3.8-27b
+model_id: qwen3.8-27b-uncensored
 source: https://hf-mirror.com/
 repository: JonathanColetti/Qwen3.8-27B-Uncensored-GGUF
 model: Qwen3.8-27B-Uncensored-Q4_K_M.gguf
@@ -26,7 +26,7 @@ speculative:
   draft_n_max: 2
 multimodal:
   mmproj: mmproj-Qwen3.8-27B-Uncensored-F16.gguf
-alias: qwen3.8-27b
+alias: qwen3.8-27b-uncensored
 # 注：本模板**不使用外置草稿模型**。
 # 主权重 GGUF 自带 Qwen3.8 原生内嵌 MTP 头，只传 --spec-type draft-mtp
 # 即可获得投机解码加速，无需任何额外文件。
@@ -34,7 +34,7 @@ alias: qwen3.8-27b
 
 
 /// 模型标识（与部署页下拉框一致）。
-pub const MODEL_ID: &str = "qwen3.8-27b";
+pub const MODEL_ID: &str = "qwen3.8-27b-uncensored";
 /// 模板槽位。
 pub const SLOT: &str = "uncensored";
 /// 展示名。

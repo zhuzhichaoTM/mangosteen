@@ -472,7 +472,9 @@ mod tests {
                 device_id: None,
                 reuse_instance_id: None,
                 reuse_provider: None,
-            }),
+            
+                engine_name: None,
+                engine_download_url: None,}),
             assessment,
             created_at: 1_700_000_000,
             fallback_trail: vec![],

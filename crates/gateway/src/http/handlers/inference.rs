@@ -22,11 +22,11 @@ impl GatewayServer {
             }
         };
         // P1-4 max_tokens 上限（2026-11-19）：客户端可请求极大值耗尽 GPU
-        // 时长/成本（成本型 DoS）。clamp 到 1..=4096，未指定则不注入
+        // 时长/成本（成本型 DoS）。clamp 到 1..=65536，未指定则不注入
         //（保持 OpenAI 原义，llama-server 使用自身默认）。
         if let Some(m) = parsed.sampling.max_tokens {
-            if m == 0 || m > 4096 {
-                parsed.sampling.max_tokens = Some(m.clamp(1, 4096));
+            if m == 0 || m > 65536 {
+                parsed.sampling.max_tokens = Some(m.clamp(1, 65536));
             }
         }
         // P2 速率限制（2026-11-21）：按模型分桶 token bucket，防成本型 DoS。

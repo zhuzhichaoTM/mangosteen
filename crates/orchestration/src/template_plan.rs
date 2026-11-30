@@ -86,10 +86,17 @@ pub(crate) fn legacy_spec(
             cache_k: "f16".to_string(),
             cache_v: "f16".to_string(),
             flash_attn: false,
+            // 自定义 GGUF 无模板资源预编码，回落到估算器
+            resource_vram_bytes: None,
+            resource_memory_bytes: None,
+            resource_disk_bytes: None,
             mmproj: None,
             draft_model: None,
             draft_gpu_layers: None,
             draft_n_max: None,
+            draft_cache_k: None,
+            draft_cache_v: None,
+            spec_type: None,
             extra_args: Vec::new(),
         });
     }
@@ -129,10 +136,17 @@ pub(crate) fn legacy_spec(
         cache_k: "f16".to_string(),
         cache_v: "f16".to_string(),
         flash_attn: false,
+        // 自定义 GGUF 无模板资源预编码，回落到估算器
+        resource_vram_bytes: None,
+        resource_memory_bytes: None,
+        resource_disk_bytes: None,
         mmproj: None,
         draft_model: None,
         draft_gpu_layers: None,
         draft_n_max: None,
+        draft_cache_k: None,
+        draft_cache_v: None,
+        spec_type: None,
         extra_args: Vec::new(),
     })
 }

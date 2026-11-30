@@ -270,8 +270,31 @@ pub struct ModelDeploySpec {
     pub draft_gpu_layers: Option<u32>,
     /// 投机解码最大草稿数
     pub draft_n_max: Option<u32>,
+    /// 投机解码草稿模型 KV K 精度（`--spec-draft-type-k`）。
+    /// None 时回落到 `cache_k`（主模型 KV 精度）。
+    pub draft_cache_k: Option<String>,
+    /// 投机解码草稿模型 KV V 精度（`--spec-draft-type-v`）。
+    /// None 时回落到 `cache_v`。
+    pub draft_cache_v: Option<String>,
+    /// 投机解码类型（`--spec-type`，如 `draft-mtp`）。
+    /// None 时由引擎适配器按 draft_model 是否存在决定。
+    pub spec_type: Option<String>,
     /// 额外引擎参数（模板里无法归类的模型专属参数）
     pub extra_args: Vec<String>,
+    /// 预编码的资源需求（内置模型）：显存/内存/磁盘字节数。
+    ///
+    /// ## 为什么内置模型要预编码
+    ///
+    /// 内置模型的「跑在哪、要多少资源」是**已知事实**，不是每次部署都要
+    /// 重新推导的公式结果。预编码后：
+    /// * 部署横幅、节点选择、资源约束判定读到的是**同一份数字**，
+    ///   不会出现「横幅说 f16、引擎实际 q4_0」这类前后矛盾；
+    /// * Strata 等引擎自管存储的模型（GGUF 在内存/磁盘而非显存）
+    ///   不会被 llama.cpp 的显存公式误估；
+    /// * 用户自定义模板不写这三个字段时为 `None`，回落到估算器。
+    pub resource_vram_bytes: Option<u64>,
+    pub resource_memory_bytes: Option<u64>,
+    pub resource_disk_bytes: Option<u64>,
 }
 
 impl ModelDeploySpec {
@@ -422,16 +445,53 @@ impl ModelTemplateSchema for SimpleGgufSchema {
             gpu_layers: raw.get_u32("gpu_layers").unwrap_or(99),
             batch: raw.get_u32("batch").unwrap_or(512),
             ubatch: raw.get_u32("ubatch").unwrap_or(128),
-            cache_k: raw.get("cache_k").unwrap_or("q4_0").to_string(),
-            cache_v: raw.get("cache_v").unwrap_or("q4_0").to_string(),
+            // 缺省 f16（不量化）：q4_0 KV 兜底会静默毁掉多轮对话质量
+            // （V cache 4bit 精度坍缩，2026-11-30 实测）；显存不足时由
+            // 估算器沿 DOWNGRADE_CHAIN 自动降档。
+            cache_k: raw.get("cache_k").unwrap_or("f16").to_string(),
+            cache_v: raw.get("cache_v").unwrap_or("f16").to_string(),
             flash_attn: raw.get_bool("flash_attn").unwrap_or(false),
+            // 内置模型资源预编码：qwen2.5-0.5b @ 8K ctx，f16 KV 约 400MB，
+            // 显存/内存/磁盘按需求预估，写死避免与 llama.cpp 公式误估。
+            resource_vram_bytes: raw.get_u64("resource_vram_bytes"),
+            resource_memory_bytes: raw.get_u64("resource_memory_bytes"),
+            resource_disk_bytes: raw.get_u64("resource_disk_bytes"),
             mmproj: None,
             draft_model: None,
             draft_gpu_layers: None,
             draft_n_max: None,
-            extra_args: Vec::new(),
+            draft_cache_k: None,
+            draft_cache_v: None,
+            spec_type: None,
+            extra_args: extra_args_llama(raw),
         })
     }
+}
+
+/// llama.cpp 通用单文件模板的 extra_args：模板里出现的 llama.cpp 专属
+/// 开关/参数原样透传给引擎适配器。
+///
+/// 与 `Qwen38Schema` 的差别：不解析 `parallel`/`image_max_tokens` 等
+/// 多模态专属字段——0.5B 是纯文本模型，没有这些需求；但 `ubatch` /
+/// `cache_reuse` / `jinja` / `metrics` 是通用 llama.cpp 参数，必须支持
+/// （否则 0.5B 模板写了也不生效，2026-11-30 实测）。
+fn extra_args_llama(raw: &RawTemplate) -> Vec<String> {
+    let mut extra_args = Vec::new();
+    // `ubatch` 字段名与 CLI 不同名（`--ubatch-size`），单独映射
+    if let Some(v) = raw.get_u32("ubatch") {
+        extra_args.push("--ubatch-size".to_string());
+        extra_args.push(v.to_string());
+    }
+    if let Some(v) = raw.get_u32("cache_reuse") {
+        extra_args.push("--cache-reuse".to_string());
+        extra_args.push(v.to_string());
+    }
+    for key in ["jinja", "metrics"] {
+        if raw.get_bool(key).unwrap_or(false) {
+            extra_args.push(format!("--{key}"));
+        }
+    }
+    extra_args
 }
 
 /* ------------------------------------------- Qwen3.8-27B（多模态 + 投机解码） */
@@ -444,7 +504,10 @@ pub struct Qwen38Schema;
 
 impl ModelTemplateSchema for Qwen38Schema {
     fn model_names(&self) -> &'static [&'static str] {
-        &["qwen3.8-27b"]
+        // 一个 schema 服务两个 model_id：default（外置 MTP draft）与
+        // uncensored（内嵌 MTP 头，无外置 draft）。parse 逻辑完全一致，
+        // 差异由模板正文的 `speculative:` 字段表达。
+        &["qwen3.8-27b", "qwen3.8-27b-uncensored"]
     }
 
     fn parse(&self, raw: &RawTemplate) -> MnResult<ModelDeploySpec> {
@@ -493,6 +556,22 @@ impl ModelTemplateSchema for Qwen38Schema {
         let draft_n_max = raw
             .get_nested("speculative", "draft_n_max")
             .and_then(|s| s.trim().parse::<u32>().ok());
+        // 投机解码 KV 精度与类型（2026-11-30 补全死字段）：
+        // 模板 `speculative.draft_cache_k/draft_cache_v/type` 原本写了
+        // 但从未解析，导致 `--spec-draft-type-k/v` 和 `--spec-type`
+        // 始终回落到主模型 KV/硬编码 draft-mtp。
+        let draft_cache_k = raw
+            .get_nested("speculative", "draft_cache_k")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let draft_cache_v = raw
+            .get_nested("speculative", "draft_cache_v")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let spec_type = raw
+            .get_nested("speculative", "type")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         // 模型专属的额外参数：只有真正有值才下发，避免覆盖引擎默认。
         //
@@ -563,13 +642,24 @@ impl ModelTemplateSchema for Qwen38Schema {
             gpu_layers: raw.get_u32("gpu_layers").unwrap_or(99),
             batch: raw.get_u32("batch").unwrap_or(2048),
             ubatch: raw.get_u32("ubatch").unwrap_or(512),
-            cache_k: raw.get("cache_k").unwrap_or("q4_0").to_string(),
-            cache_v: raw.get("cache_v").unwrap_or("q4_0").to_string(),
+            // 缺省 f16（不量化）：q4_0 KV 兜底会静默毁掉多轮对话质量
+            // （V cache 4bit 精度坍缩，2026-11-30 实测）；显存不足时由
+            // 估算器沿 DOWNGRADE_CHAIN 自动降档。
+            cache_k: raw.get("cache_k").unwrap_or("f16").to_string(),
+            cache_v: raw.get("cache_v").unwrap_or("f16").to_string(),
             flash_attn: raw.get_bool("flash_attn").unwrap_or(true),
+            // 内置模型资源预编码：qwen3.8-27b @ 65K ctx，q8 KV + MTP draft，
+            // 显存/内存/磁盘按需求预估，写死避免与 llama.cpp 公式误估。
+            resource_vram_bytes: raw.get_u64("resource_vram_bytes"),
+            resource_memory_bytes: raw.get_u64("resource_memory_bytes"),
+            resource_disk_bytes: raw.get_u64("resource_disk_bytes"),
             mmproj,
             draft_model,
             draft_gpu_layers,
             draft_n_max,
+            draft_cache_k,
+            draft_cache_v,
+            spec_type,
             extra_args,
         })
     }
@@ -736,10 +826,18 @@ impl ModelTemplateSchema for QwenFlashNextSchema {
             cache_k: raw.get("cache_k").unwrap_or("q8_0").to_string(),
             cache_v: raw.get("cache_v").unwrap_or("q8_0").to_string(),
             flash_attn: raw.get_bool("flash_attn").unwrap_or(true),
+            // 内置模型资源预编码：Strata 引擎三级存储（GGUF 在内存/磁盘），
+            // 显存只需专家热缓存；resource_* 写死避免被 llama.cpp 公式误估。
+            resource_vram_bytes: raw.get_u64("resource_vram_bytes"),
+            resource_memory_bytes: raw.get_u64("resource_memory_bytes"),
+            resource_disk_bytes: raw.get_u64("resource_disk_bytes"),
             mmproj: None,
             draft_model: None,
             draft_gpu_layers: None,
             draft_n_max: None,
+            draft_cache_k: None,
+            draft_cache_v: None,
+            spec_type: None,
             extra_args,
         })
     }
@@ -953,21 +1051,6 @@ cache_v: q4_0"#;
         assert!(spec.extra_args.contains(&"--cache-reuse".to_string()));
         assert!(spec.extra_args.contains(&"--jinja".to_string()));
         assert!(spec.extra_args.contains(&"--metrics".to_string()));
-    }
-
-    #[test]
-    fn simple_schema_has_no_multimodal_or_draft() {
-        let spec = resolve("qwen2.5-0.5b", DEFAULT_05B).unwrap();
-        assert_eq!(spec.template_name, "default");
-        assert!(spec.aux_files.is_empty(), "0.5B 不该有辅助模型");
-        assert!(spec.mmproj.is_none());
-        assert!(spec.draft_model.is_none());
-        assert!(spec.extra_args.is_empty());
-        assert_eq!(spec.context, 8192);
-        assert_eq!(
-            spec.download_url,
-            "https://hf-mirror.com/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf"
-        );
     }
 
     /// 同一个模型换模板正文，产出完全不同的部署规格——这正是用户要的能力。

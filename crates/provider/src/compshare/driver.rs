@@ -1291,38 +1291,47 @@ mod tests {
         }
     }
 
+    /// 列举规格用的事件路由：按 Action 路由，与调用顺序解耦。
+    ///
+    /// `list_available_specs` 自 2026-11-26 起先查可用区（`zones()`），再逐区
+    /// 查型号/库存/价格——固定序列的 `MockTransport` 会因首个 `zones()` 调用
+    /// 把 `TYPES` 当可用区响应吃掉而整体错位，故这里必须用 `FakeVendor`。
+    ///
+    /// `capacity` 可替换库存响应（用于模拟库存接口失败）。
+    fn spec_routes(capacity: &str) -> FakeVendor {
+        FakeVendor::new(vec![
+            ("DescribeAvailableCompShareInstanceTypes", TYPES.to_string()),
+            ("CheckCompShareResourceCapacity", capacity.to_string()),
+            ("GetCompShareInstancePrice", PRICE.to_string()),
+        ])
+    }
+
     #[test]
     fn list_specs_aggregates_types_capacity_and_price() {
-        let mock = MockTransport::sequence(vec![
-            TYPES.to_string(),
-            CAPACITY_OK.to_string(),
-            PRICE.to_string(),
-        ]);
         // 默认 max_gpu_count = 1（个人场景单卡），故只应得到 1 卡档
-        let d = driver(mock);
+        let d = driver(spec_routes(CAPACITY_OK));
         let specs = d.list_available_specs().unwrap();
         assert_eq!(specs.len(), 1, "{specs:?}");
         assert_eq!(specs[0].spec_id, "4090/1x16c/64g");
         assert_eq!(specs[0].price.per_hour_cny, 2.5);
         assert_eq!(specs[0].stock, Some(1));
         assert_eq!(specs[0].spec.gpu.model, "RTX 4090");
-        // A100 售罄，不应出现
+        // A100 售罄（Status=SoldOut），不应出现
         assert!(specs.iter().all(|s| !s.spec.gpu.model.contains("A100")));
     }
 
     #[test]
     fn list_specs_includes_multi_gpu_when_allowed() {
-        let mock = MockTransport::sequence(vec![
-            TYPES.to_string(),
-            CAPACITY_OK.to_string(),
-            PRICE.to_string(),
-            PRICE.to_string(),
-        ]);
         let mut c = cfg();
         c.max_gpu_count = 2;
         c.max_price_queries = 4;
-        let d = CompshareDriver::new("compshare", c, Credential::new("pk", "sk").unwrap(), mock)
-            .unwrap();
+        let d = CompshareDriver::new(
+            "compshare",
+            c,
+            Credential::new("pk", "sk").unwrap(),
+            spec_routes(CAPACITY_OK),
+        )
+        .unwrap();
         let specs = d.list_available_specs().unwrap();
         assert_eq!(specs.len(), 2, "{specs:?}");
         assert!(specs.iter().any(|s| s.spec_id == "4090/1x16c/64g"));
@@ -1331,17 +1340,17 @@ mod tests {
 
     #[test]
     fn list_specs_respects_price_query_budget() {
-        let mock = MockTransport::sequence(vec![
-            TYPES.to_string(),
-            CAPACITY_OK.to_string(),
-            PRICE.to_string(),
-        ]);
         let mut c = cfg();
         c.max_gpu_count = 2;
         // 只允许查 1 次价格：第二档必须是「价格未知」
         c.max_price_queries = 1;
-        let d = CompshareDriver::new("compshare", c, Credential::new("pk", "sk").unwrap(), mock)
-            .unwrap();
+        let d = CompshareDriver::new(
+            "compshare",
+            c,
+            Credential::new("pk", "sk").unwrap(),
+            spec_routes(CAPACITY_OK),
+        )
+        .unwrap();
         let specs = d.list_available_specs().unwrap();
         assert_eq!(specs.len(), 2);
         let unpriced = specs
@@ -1353,31 +1362,72 @@ mod tests {
 
     #[test]
     fn list_specs_skips_sold_out_and_unlisted_gpu() {
-        let mock = MockTransport::sequence(vec![
-            TYPES.to_string(),
-            CAPACITY_OK.to_string(),
-            PRICE.to_string(),
-        ]);
         let mut c = cfg();
         c.gpu_types = vec!["4090".to_string()];
-        let d = CompshareDriver::new("compshare", c, Credential::new("pk", "sk").unwrap(), mock)
-            .unwrap();
+        let d = CompshareDriver::new(
+            "compshare",
+            c,
+            Credential::new("pk", "sk").unwrap(),
+            spec_routes(CAPACITY_OK),
+        )
+        .unwrap();
         let specs = d.list_available_specs().unwrap();
+        // 必须非空：否则 all() 在空集合上恒真，测不出「过滤过头」
+        assert!(!specs.is_empty(), "4090 在售且在允许列表内，不应被过滤光");
         assert!(specs.iter().all(|s| s.spec.gpu.model.contains("4090")));
     }
 
     #[test]
     fn list_specs_survives_capacity_query_failure() {
         // 库存接口失败 → 仍返回规格（stock 未知），不阻断列举
-        let mock = MockTransport::sequence(vec![
-            TYPES.to_string(),
-            r#"{"RetCode":8433,"Message":"service error"}"#.to_string(),
-            PRICE.to_string(),
-        ]);
-        let d = driver(mock);
+        let d = driver(spec_routes(
+            r#"{"RetCode":8433,"Message":"service error"}"#,
+        ));
         let specs = d.list_available_specs().unwrap();
         assert!(!specs.is_empty());
         assert!(specs.iter().all(|s| s.stock.is_none()));
+    }
+
+    /// 多区域查询（2026-11-26）：每个可用区各查一遍，规格打上 region/zone 标签。
+    ///
+    /// 只查配置 region 会漏掉其它区域的可用规格；这里用两个可用区验证
+    /// 「全覆盖 + 标签正确」，并确认每个区都独立走了型号查询。
+    #[test]
+    fn list_specs_covers_all_zones_and_tags_region() {
+        let vendor = FakeVendor::new(vec![
+            (
+                "DescribeCompShareSupportZone",
+                r#"{"RetCode":0,"ZoneInfo":[
+                    {"Region":"cn-wlcb","Zone":"cn-wlcb-01","Describe":"华北二A",
+                     "IsPod":false,"UnsupportedImageTypes":[]},
+                    {"Region":"cn-sh2","Zone":"cn-sh2-01","Describe":"华东",
+                     "IsPod":false,"UnsupportedImageTypes":[]}
+                ]}"#
+                    .to_string(),
+            ),
+            ("DescribeAvailableCompShareInstanceTypes", TYPES.to_string()),
+            ("CheckCompShareResourceCapacity", CAPACITY_OK.to_string()),
+            ("GetCompShareInstancePrice", PRICE.to_string()),
+        ]);
+        let d = driver(vendor);
+        let specs = d.list_available_specs().unwrap();
+        // 两个区 × 各 1 档（默认单卡）
+        assert_eq!(specs.len(), 2, "{specs:?}");
+        let regions: std::collections::BTreeSet<&str> =
+            specs.iter().map(|s| s.region.as_str()).collect();
+        assert_eq!(regions, ["cn-sh2", "cn-wlcb"].into_iter().collect());
+        let zones: Vec<&str> = specs
+            .iter()
+            .filter_map(|s| s.extra.get("zone").map(|z| z.as_str()))
+            .collect();
+        assert!(zones.contains(&"cn-wlcb-01") && zones.contains(&"cn-sh2-01"), "{zones:?}");
+        // 型号查询应按区各发一次
+        assert_eq!(
+            d.client()
+                .transport()
+                .action_count("DescribeAvailableCompShareInstanceTypes"),
+            2
+        );
     }
 
     #[test]

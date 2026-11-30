@@ -355,6 +355,7 @@ pub fn normalize_anthropic_to_openai(
         max_tokens: Some(req.max_tokens),
         stop: req.stop_sequences.clone(),
         seed: None,
+        reasoning_effort: None,
         frequency_penalty: None,
         presence_penalty: None,
     };

@@ -269,6 +269,14 @@ impl Orchestrator {
         &self.assessor
     }
 
+    /// 引擎注册表引用（供 runprobe 等上层按引擎类型调用插件能力）。
+    ///
+    /// runprobe 等后台探测线程需要根据部署记录中的引擎类型调用
+    /// `EnginePlugin::probe_local`，本方法提供只读访问。
+    pub fn engines_registry(&self) -> &mangosteen_engine::EngineRegistry {
+        &self.engines_registry
+    }
+
     /// 测试指定自定义节点的 SSH 连通性（供 CLI / UI 设备页调用）。
     pub fn test_device(&self, id: &str) -> MnResult<()> {
         let device = self

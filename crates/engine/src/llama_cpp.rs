@@ -35,10 +35,12 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use mangosteen_core::plan::LocalPlan;
+use mangosteen_core::config::InferenceEngine;
+use mangosteen_core::plan::{EngineLaunchConfig, LocalPlan};
 use mangosteen_core::{MnError, MnResult};
 use mangosteen_platform::process;
 
+use crate::plugin::{EnginePlugin, ReadyProbe};
 use crate::remote::{self, SshTarget};
 
 // ============================================================ CLI 参数适配
@@ -87,18 +89,40 @@ pub fn llama_cpp_args(plan: &LocalPlan, bind_host: &str, port: u16) -> Vec<Strin
         args.extend(["--mmproj".to_string(), mmproj.clone()]);
     }
     if let Some(draft) = &plan.draft_model_path {
+        // 投机解码类型：模板 spec_type 优先，缺省 draft-mtp
+        let spec_type = plan.spec_type.as_deref().unwrap_or("draft-mtp");
         args.extend([
             "--model-draft".to_string(),
             draft.clone(),
             "--spec-type".to_string(),
-            "draft-mtp".to_string(),
+            spec_type.to_string(),
+        ]);
+        // 草稿模型层数：模板 draft_gpu_layers 优先，回落到主模型 gpu_layers
+        // （LocalPlan 目前只有一个 gpu_layers 字段，draft_gpu_layers 通过
+        // extra_args 或后续扩展传入；这里保持现状用 plan.gpu_layers）
+        args.extend([
             "--n-gpu-layers-draft".to_string(),
             plan.gpu_layers.to_string(),
-            "--spec-draft-type-k".to_string(),
-            plan.kv_cache_type_k.as_cli_value().to_string(),
-            "--spec-draft-type-v".to_string(),
-            plan.kv_cache_type_v.as_cli_value().to_string(),
         ]);
+        // 草稿 KV 精度：模板 draft_cache_k/v 优先，回落到主模型 kv_cache_type
+        let draft_k = plan
+            .draft_cache_type_k
+            .unwrap_or(plan.kv_cache_type_k);
+        let draft_v = plan
+            .draft_cache_type_v
+            .unwrap_or(plan.kv_cache_type_v);
+        args.extend([
+            "--spec-draft-type-k".to_string(),
+            draft_k.as_cli_value().to_string(),
+            "--spec-draft-type-v".to_string(),
+            draft_v.as_cli_value().to_string(),
+        ]);
+    }
+    // 模型别名（需求1：--alias 让 /v1/models 显示友好名）
+    if let Some(alias) = &plan.model_alias {
+        if !alias.trim().is_empty() {
+            args.extend(["--alias".to_string(), alias.clone()]);
+        }
     }
     // 特定模型模板的 llama.cpp 参数由调度器注入；动态端口和模型路径
     // 仍由本适配器统一生成，防止模板覆盖节点端口映射。
@@ -390,15 +414,71 @@ pub fn ensure_llama_server_from_archive(
     ensure_llama_server(target, workdir, download_url, github_proxy, sha256)
 }
 
-/// 节点配置阶段安装模型下载与解压依赖。
+/// 节点配置阶段安装模型下载与解压依赖（公共业务流程，不属于任一推理引擎）。
 ///
-/// 只在缺失时安装，已存在的工具保持不变；优先使用 apt-get，其次 yum/dnf。
-/// `curl`、`wget` 至少安装一个，`aria2c` 用于多连接模型下载，`unzip`/`tar`
-/// 用于 llama-server 发布包解压。
+/// 在“选择 GPU 节点 → 设备配置”环节调用。首次创建 GPU 节点时具备 root 权限，
+/// 可下载外部依赖软件；首次大模型部署成功后，root 权限会被禁止，此时若
+/// 依赖缺失则通过 sudo 提权安装，失败记录告警继续部署（不阻塞）。
+///
+/// 只在缺失时安装，已存在的工具保持不变。
 pub fn ensure_node_download_dependencies(target: &SshTarget) -> MnResult<String> {
-    let script = "set -e; need=''; command -v curl >/dev/null 2>&1 || need=\"$need curl\"; command -v wget >/dev/null 2>&1 || need=\"$need wget\"; command -v aria2c >/dev/null 2>&1 || need=\"$need aria2\"; command -v unzip >/dev/null 2>&1 || need=\"$need unzip\"; command -v tar >/dev/null 2>&1 || need=\"$need tar\"; if [ -n \"$need\" ]; then if command -v apt-get >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive; apt-get update -y >/dev/null 2>&1 && apt-get install -y $need; elif command -v dnf >/dev/null 2>&1; then dnf install -y $need; elif command -v yum >/dev/null 2>&1; then yum install -y $need; else echo \"无法找到 apt-get/dnf/yum，缺少依赖:$need\" >&2; exit 1; fi; fi; printf 'deps:'; command -v curl >/dev/null 2>&1 && printf ' curl'; command -v wget >/dev/null 2>&1 && printf ' wget'; command -v aria2c >/dev/null 2>&1 && printf ' aria2c'; command -v unzip >/dev/null 2>&1 && printf ' unzip'; command -v tar >/dev/null 2>&1 && printf ' tar'; echo"
-        .to_string();
-    remote::ssh_exec(target, &script, 600)
+    // 第一步：先检查依赖是否已全部存在（deploy 身份即可执行）。
+    // 存在则直接返回，跳过安装。
+    let check_script = "set -e; need=''; command -v curl >/dev/null 2>&1 || need=\"$need curl\"; command -v wget >/dev/null 2>&1 || need=\"$need wget\"; command -v aria2c >/dev/null 2>&1 || need=\"$need aria2\"; command -v unzip >/dev/null 2>&1 || need=\"$need unzip\"; command -v tar >/dev/null 2>&1 || need=\"$need tar\"; echo \"NEED:${need}\"";
+    let check_out = remote::ssh_exec(target, check_script, 60)?;
+    let missing = check_out.trim().strip_prefix("NEED:").unwrap_or("").trim();
+
+    if missing.is_empty() {
+        eprintln!("[node-config] 远端下载依赖全部已存在：curl wget aria2c unzip tar");
+        return Ok("curl wget aria2c unzip tar".to_string());
+    }
+
+    // 第二步：有缺失，使用 sudo 提权执行安装。
+    // sudo 提权策略：sudo -n 免密 → sudo -S 密码（target.password）→ 失败返回错误。
+    let install_script = format!(
+        "set -e; need='{}'; \
+         command -v curl >/dev/null 2>&1 || need=\"$need curl\"; \
+         command -v wget >/dev/null 2>&1 || need=\"$need wget\"; \
+         command -v aria2c >/dev/null 2>&1 || need=\"$need aria2\"; \
+         command -v unzip >/dev/null 2>&1 || need=\"$need unzip\"; \
+         command -v tar >/dev/null 2>&1 || need=\"$need tar\"; \
+         if [ -n \"$need\" ]; then \
+           if command -v apt-get >/dev/null 2>&1; then \
+             export DEBIAN_FRONTEND=noninteractive; \
+             apt-get update -y >/dev/null 2>&1 && apt-get install -y $need; \
+           elif command -v dnf >/dev/null 2>&1; then \
+             dnf install -y $need; \
+           elif command -v yum >/dev/null 2>&1; then \
+             yum install -y $need; \
+           else \
+             echo \"无法找到 apt-get/dnf/yum，缺少依赖:$need\" >&2; \
+             exit 1; \
+           fi; \
+         fi; \
+         printf 'deps:'; \
+         command -v curl >/dev/null 2>&1 && printf ' curl'; \
+         command -v wget >/dev/null 2>&1 && printf ' wget'; \
+         command -v aria2c >/dev/null 2>&1 && printf ' aria2c'; \
+         command -v unzip >/dev/null 2>&1 && printf ' unzip'; \
+         command -v tar >/dev/null 2>&1 && printf ' tar'; \
+         echo",
+        missing
+    );
+
+    match remote::ssh_exec_with_sudo(target, &install_script, 600) {
+        Ok(out) => {
+            eprintln!("[node-config] 远端下载依赖已就绪：{}", out.trim());
+            Ok(out.trim().to_string())
+        }
+        Err(e) => {
+            // sudo 提权失败：记录错误，继续部署（不阻塞）
+            eprintln!(
+                "[node-config] ✗ sudo 提权安装依赖失败（{e}）。缺失依赖：{missing}。\
+                 部署将继续，但若依赖工具缺失可能导致模型/引擎下载失败。"
+            );
+            Ok(format!("curl wget aria2c unzip tar (install_failed: {missing} missing)"))
+        }
+    }
 }
 
 pub fn ensure_llama_server(
@@ -467,7 +547,9 @@ pub fn ensure_llama_server(
     let q_file = shell_quote(file);
     let q_tmp = shell_quote(&format!("{workdir}/tmp"));
     let raw_url = strip_proxy_prefix(download_url);
-    let q_raw = shell_quote(&raw_url);
+    // q_raw 不做 shell_quote：它拼接在 u="${p}${q_raw}" 的双引号上下文中，
+    // shell_quote 的单引号会作为字面量保留，导致 URL 包含 ' 字符，aria2c 解析失败。
+    let q_raw = raw_url.clone();
     let proxies: Vec<&str> = github_proxy
         .split(';')
         .map(str::trim)
@@ -482,22 +564,11 @@ pub fn ensure_llama_server(
             .collect::<Vec<_>>()
             .join(" ")
     };
-    // 下载器（2026-11-19 用户实测裁决）：wget 替代 aria2c——GitHub CDN
-    // 对 aria2c 的多连接分片请求特征全部掐断（errorCode 15/16/22，所有
-    // 代理/参数组合），而 wget 单连接流式下载同一时刻同一代理不受影响
-    // （17MB/9s）。wget 参数：-c 断点续传、-T 12 超时、-t 2 少重试。
-    //
-    // aria2c 完成后偶发不退出（长尾连接卡 S 状态，2026-11-19 实例实测：
-    // 文件看似满 608M 但进程不退 / 文件实际 damaged → set -e 串行脚本
-    // 永久卡死）。三层兜底：
-    // 下载器 aria2c（用户裁决 2026-11-19 最终版）：-x8 -s8 多连接
-    // 速度快（wget 单连接 2-4MB/s 太慢，608MB 需要 150-300s）；
-    // --continue=true 断点续传（跨轮/跨代理累积进度，不删文件）；
-    // timeout 150 单源上限（用户裁决）；下载不成功（所有代理失败/
-    // 校验失败）即失败退出，不做「删文件重下」（保留断点续传成果，
-    // 由外层函数级重试再触发新一轮）。
-    // aria2c 完成后偶发不退（长尾连接卡死）→ timeout 150 强杀兜底，
-    // 强杀后 rc=124 视同该源失败，切换下一代理续传。
+    // 下载器多级降级（2026-11-28 用户裁决）：
+    // 1) aria2c -x8 -s8 多连接——速度快（600MB 预编译包 ~2-3min）；
+    // 2) 失败后 aria2c -x2 -s2 ——部分 CDN 允许少连接；
+    // 3) 最后 wget 单连接——GitHub CDN 不掐断单连接，稳定但慢（~17MB/9s）。
+    // 每级各自独立超时，失败即切下一级，不做「删文件重下」（保留断点续传）。
     let fetch = format!(
         "if ! command -v aria2c >/dev/null 2>&1; then \
            echo '错误：未找到 aria2c（多连接下载器）。请在节点安装后重试：apt-get install -y aria2' >&2; \
@@ -506,20 +577,52 @@ pub fn ensure_llama_server(
          if [ -n \"{proxy_list}\" ]; then \
            for p in {proxy_list}; do \
              u=\"${{p}}{q_raw}\"; \
-             echo \"尝试下载：$u\"; \
-             timeout 150 aria2c -x8 -s8 -k1M --timeout=12 --max-tries=2 --retry-wait=2 \
+             echo \"尝试下载（多连接）：$u\"; \
+             timeout 150 aria2c -x8 -s8 -k1M --timeout=12 --max-tries=3 --retry-wait=3 \
                --check-certificate=true \
                --file-allocation=none --allow-overwrite=true --auto-file-renaming=false --continue=true \
                -d {q_tmp} -o {q_file} \"$u\"; rc=$?; \
                if [ $rc -eq 0 ]; then break; fi; \
-               echo \"代理 $p 失败（rc=$rc，断点续传切下一源）\"; \
+               echo \"代理 $p 8 分片失败（rc=$rc，尝试 2 分片）\"; \
+             timeout 150 aria2c -x2 -s2 -k1M --timeout=12 --max-tries=3 --retry-wait=3 \
+               --check-certificate=true \
+               --file-allocation=none --allow-overwrite=true --auto-file-renaming=false --continue=true \
+               -d {q_tmp} -o {q_file} \"$u\"; rc=$?; \
+               if [ $rc -eq 0 ]; then break; fi; \
+               echo \"代理 $p 2 分片失败（rc=$rc，尝试 wget 单连接）\"; \
+             if command -v wget >/dev/null 2>&1; then \
+               wget -q --continue --tries=3 --timeout=30 \
+                 --no-check-certificate \
+                 -O {q_tmp}/{q_file} \"$u\"; rc=$?; \
+               if [ $rc -eq 0 ]; then break; fi; \
+               echo \"代理 $p wget 失败（rc=$rc）\"; \
+             else \
+               echo \"wget 不可用，跳过\"; \
+             fi; \
            done; \
          else \
            echo \"未配置代理，直连下载：{q_raw}\"; \
-           timeout 150 aria2c -x8 -s8 -k1M --timeout=12 --max-tries=2 --retry-wait=2 \
+           timeout 150 aria2c -x8 -s8 -k1M --timeout=12 --max-tries=3 --retry-wait=3 \
              --check-certificate=true \
              --file-allocation=none --allow-overwrite=true --auto-file-renaming=false --continue=true \
-             -d {q_tmp} -o {q_file} {q_raw}; \
+             -d {q_tmp} -o {q_file} \"{q_raw}\"; rc=$?; \
+           if [ $rc -ne 0 ]; then \
+             echo \"直连 8 分片失败（rc=$rc，尝试 2 分片）\"; \
+             timeout 150 aria2c -x2 -s2 -k1M --timeout=12 --max-tries=3 --retry-wait=3 \
+               --check-certificate=true \
+               --file-allocation=none --allow-overwrite=true --auto-file-renaming=false --continue=true \
+               -d {q_tmp} -o {q_file} \"{q_raw}\"; rc=$?; \
+             if [ $rc -ne 0 ]; then \
+               echo \"直连 2 分片失败（rc=$rc，尝试 wget 单连接）\"; \
+               if command -v wget >/dev/null 2>&1; then \
+                 wget -q --continue --tries=3 --timeout=30 \
+                   --no-check-certificate \
+                   -O {q_tmp}/{q_file} \"{q_raw}\"; rc=$?; \
+               else \
+                 echo \"wget 不可用，跳过\"; \
+               fi; \
+             fi; \
+           fi; \
          fi; \
          test -s {q_tmp}/{q_file} || {{ echo '所有代理均下载失败' >&2; exit 1; }}; \
          if [ -n \"{sha256}\" ]; then \
@@ -684,7 +787,6 @@ pub fn start_llama_server_with_key(
     } else {
         let key = format!("{workdir}/tls/server.key");
         let crt = format!("{workdir}/tls/server.crt");
-        // 探测证书是否存在（单次 ssh 往返，~0.5s）
         let check = format!("test -f {crt} && test -f {key} && echo yes || echo no");
         let exists = remote::ssh_exec(target, &check, 15)
             .map(|o| o.trim() == "yes")
@@ -849,6 +951,16 @@ pub fn start_llama_server_with_key(
          echo '--- 启动超时，关键日志 ---' >&2; {failure_digest}; exit 1",
         args = quoted.join(" "),
         failure_digest = failure_digest_script(&log)
+    );
+    // 打印完整启动命令（含动态追加的 TLS 参数），便于排查启动失败
+    let tls_flag = if args.iter().any(|a| a == "--ssl-key-file") {
+        "TLS=on"
+    } else {
+        "TLS=off"
+    };
+    eprintln!(
+        "[engine-start] 启动 llama-server: bin={bin} workdir={workdir} port={port} {tls_flag} args={}",
+        quoted.join(" ")
     );
     remote::ssh_exec(target, &script, 180)?;
     Ok(())
@@ -1340,6 +1452,189 @@ fn stop_script(term_all: &str, kill_all: &str, scope_check: &str, cleanup: &str)
     )
 }
 
+
+// ============================================================ EnginePlugin 实现
+
+/// llama.cpp 引擎插件实现（自 `plugin.rs` 迁入，与 `strata.rs` 对称）。
+///
+/// 集中放在本文件：引擎专属的启动参数、远端进程管理、健康检查、
+/// TLS 证书探测全部由本 impl 承载，`plugin.rs` 只保留 trait 定义
+/// 与注册表——新增引擎 = 新增一个 `impl EnginePlugin` + 注册表加一行。
+impl EnginePlugin for LlamaCppEngine {
+    fn engine(&self) -> InferenceEngine {
+        InferenceEngine::LlamaCpp
+    }
+
+    fn launch_config(&self, plan: &LocalPlan, bind_host: &str, port: u16) -> EngineLaunchConfig {
+        EngineLaunchConfig {
+            args: llama_cpp_args(plan, bind_host, port),
+            // API Key 由编排层按任务生成后填充（safety 分支，改动点 2）；
+            // 引擎插件不感知密钥内容，只透传启动参数。
+            api_key: None,
+        }
+    }
+
+    /// llama.cpp 就绪探测：恒启用 TLS（llama-server --ssl-*），
+    /// 证书 CN=llama-server，需 --resolve 映射到 127.0.0.1。
+    /// 有本地钉扎证书时 --cacert 强校验，否则 --insecure。
+    fn probe_ready(
+        &self,
+        bind_host: &str,
+        port: u16,
+        tls_on: bool,
+        model_size_bytes: u64,
+        api_key: Option<&str>,
+    ) -> ReadyProbe {
+        let _ = tls_on; // llama.cpp 恒启用 TLS，忽略 tls_on 参数
+        let _ = bind_host; // 远端探测固定走 127.0.0.1（引擎本机回环）
+        let caps = self.capabilities();
+        // llama-server 证书 CN 是 llama-server，需要 --resolve 映射
+        let url_host = "llama-server";
+        let scheme = "https";
+        let url = format!("{}://{}:{}{}", scheme, url_host, port, caps.health_path);
+        // 构造完整的 curl 探测命令模板
+        let insecure_flag = " --insecure"; // llama.cpp 自签证书，始终 --insecure
+        let resolve_arg = format!("--resolve {}:{}:127.0.0.1", url_host, port);
+        let bearer_flag = api_key
+            .map(|k| format!(" -H 'Authorization: Bearer {}'", k))
+            .unwrap_or_default();
+        let command_template = format!(
+            "curl -fsS --max-time 3{} {} {} {} >/dev/null 2>&1 && echo ready || echo not_ready",
+            insecure_flag, resolve_arg, bearer_flag, url
+        );
+        // 本地隧道健康检查 URL：固定回环 127.0.0.1（隧道入口），
+        // scheme 恒 https（llama.cpp 恒启用 TLS）。
+        // 注意：不能用证书 CN `llama-server`——本地无该主机名解析，
+        // 且 `http_with_key` 对 https 统一 --insecure，回环即可。
+        let local_url = format!("https://127.0.0.1:{}{}", port, caps.health_path);
+        ReadyProbe {
+            command_template,
+            url: local_url,
+            ready_budget_secs: self.ready_budget_secs(model_size_bytes),
+            needs_api_key: api_key.is_some(),
+        }
+    }
+
+    fn precheck(&self) -> MnResult<()> {
+        // 只做定位，不跑 `--version`（本机实测 20~30 秒，不能进请求路径）
+        self.locate().map(|_| ())
+    }
+
+    /// llama.cpp：下载发行包到 `{workdir}/bin/`（幂等）。
+    ///
+    /// GPU 感知：P40/V100S 等老卡回落旧版 llama.cpp 包（CUDA 13.2 包不兼容）。
+    /// 无 URL 或代理信息时退回「PATH / 镜像自带」探测（历史行为）。
+    fn download_engine(
+        &self,
+        target: &SshTarget,
+        workdir: &str,
+        url: Option<&str>,
+        github_proxy: &str,
+        sha256: &str,
+        gpu_model: Option<&str>,
+    ) -> MnResult<Option<String>> {
+        // GPU 感知：P40/V100S 等老卡回落旧版 llama.cpp 包（CUDA 13.2 包不兼容）。
+        // 编排层不再做 is_legacy_gpu 判断，由引擎插件自行决定。
+        let (download_url, download_sha256) = match gpu_model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| mangosteen_core::config::is_legacy_gpu(m))
+            .unwrap_or(false)
+        {
+            true => (
+                Some(mangosteen_core::config::LLAMA_SERVER_URL_LEGACY_GPU),
+                mangosteen_core::config::LLAMA_SERVER_SHA256_LEGACY_GPU,
+            ),
+            false => (url, sha256),
+        };
+        let download_url = download_url.filter(|u| !u.trim().is_empty());
+        // 已存在且可执行 → 直接复用（幂等）
+        let bin = format!("{}/bin/llama-server", workdir.trim_end_matches('/'));
+        let probe = remote::ssh_exec(
+            target,
+            &format!("if [ -x {bin} ]; then echo ok; else echo missing; fi"),
+            60,
+        )?;
+        if probe.trim() == "ok" {
+            return Ok(Some(bin));
+        }
+        match download_url {
+            Some(url) => {
+                ensure_llama_server_from_archive(
+                    target, workdir, url, github_proxy, download_sha256,
+                )?;
+                Ok(Some(bin))
+            }
+            // 无 URL：沿用镜像/系统 PATH 里的 llama-server（历史行为）
+            None => Ok(None),
+        }
+    }
+
+    fn start(
+        &self,
+        target: &SshTarget,
+        workdir: &str,
+        launch: &EngineLaunchConfig,
+    ) -> MnResult<()> {
+        let bin = format!("{}/bin/llama-server", workdir.trim_end_matches('/'));
+        start_llama_server_with_key(
+            target,
+            &bin,
+            &launch.args,
+            workdir,
+            launch.api_key.as_deref(),
+        )
+    }
+
+    fn stop(&self, target: &SshTarget, workdir: &str) -> MnResult<()> {
+        stop_llama_server(target, workdir)
+    }
+
+    fn stop_by_model(
+        &self,
+        target: &SshTarget,
+        workdir: &str,
+        model_name: &str,
+    ) -> MnResult<()> {
+        stop_llama_server_by_model(target, workdir, model_name)
+    }
+
+    fn stop_on_port(
+        &self,
+        target: &SshTarget,
+        workdir: &str,
+        port: u16,
+    ) -> MnResult<()> {
+        stop_llama_server_on_port(target, workdir, Some(port))
+    }
+
+    fn start_diagnostics(
+        &self,
+        target: &SshTarget,
+        workdir: &str,
+        port: u16,
+    ) -> MnResult<String> {
+        llama_server_start_diagnostics(target, workdir, port)
+    }
+
+    fn is_running(
+        &self,
+        target: &SshTarget,
+        workdir: &str,
+        port: u16,
+    ) -> MnResult<bool> {
+        llama_server_running_on_port(target, workdir, port)
+    }
+
+    fn tls_ready(&self, target: &SshTarget, workdir: &str) -> bool {
+        let key = format!("{workdir}/tls/server.key");
+        let crt = format!("{workdir}/tls/server.crt");
+        let check = format!("test -f {crt} && test -f {key} && echo yes || echo no");
+        remote::ssh_exec(target, &check, 15)
+            .map(|o| o.trim() == "yes")
+            .unwrap_or(false)
+    }
+}
 
 // ============================================================ 测试
 

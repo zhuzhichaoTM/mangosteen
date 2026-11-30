@@ -612,6 +612,7 @@ mod tests {
             config_template: None,
             config_template_text: None,
             auxiliary_models: Vec::new(),
+            engine: None,
         };
         let ar = r.to_assess_request();
         assert_eq!(ar.context_len, Some(16384));

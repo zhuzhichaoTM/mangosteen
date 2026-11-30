@@ -143,11 +143,14 @@ pub struct TunnelManager {
     ssh_bin: String,
     /// 活跃隧道：key 为 `host:port:remote_port`
     tunnels: Vec<(String, Tunnel)>,
-    /// 每个远端端口对应的隧道规格，供 [`Self::heal`] 原地重建。
+    /// 每条隧道对应的规格，供 [`Self::heal`] 原地重建。
     ///
-    /// 必须记录规格而不能从 `Tunnel` 反推：重建需要 `identity_file`、
-    /// `allow_unready_remote` 等建立参数，`Tunnel` 只保存了连接结果。
-    specs: std::collections::HashMap<u16, TunnelSpec>,
+    /// key 必须是**节点维度唯一**的 `host:port:user:remote_port`——
+    /// 不同云节点可以复用同一 remote_port（如 8080），若只按 remote_port
+    /// 做 key，后建立的隧道会覆盖先建立的，heal 时拿到错误节点的 spec
+    /// 导致隧道建到错误机器（实测：qwen2.5-0.5b 在 P40 节点 11436 端口
+    /// 因 3080Ti 节点 11435 先建立而拿不到自己的 spec，表现为 unactive）。
+    specs: std::collections::HashMap<String, TunnelSpec>,
     /// 日志目录
     log_dir: Option<PathBuf>,
 }
@@ -169,36 +172,53 @@ impl TunnelManager {
         })
     }
 
-    /// 隧道 key。
+    /// 隧道 key（tunnels 列表用）：`host:port:remote_port`。
     fn key(spec: &TunnelSpec, remote_port: u16) -> String {
         format!("{}:{}:{}", spec.ssh_host, spec.ssh_port, remote_port)
     }
 
-    /// 判断某个进程是否是「本管理器建立的、转发 (local_port → remote_port)
-    /// 的残留 ssh 隧道」。
+    /// specs 字典 key（heal/close 用）：`host:port:user:remote_port`。
+    ///
+    /// 与 [`Self::key`] 的区别：specs 需要 ssh_user 参与唯一性判定——
+    /// 同一 host:port 上可能有不同用户的隧道（deploy/root），
+    /// 且不同节点可以复用同一 remote_port。
+    fn spec_key(spec: &TunnelSpec, remote_port: u16) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            spec.ssh_host, spec.ssh_port, spec.ssh_user, remote_port
+        )
+    }
+
+    /// 判断某个进程是否是「监听 local_port 的 mangosteen ssh 隧道」
+    /// （不区分远端端口）。
     ///
     /// 识别口径（各平台命令行读取见 [`mangosteen_platform::process::pid_command_line`]）：
     /// 1. 进程名是 `ssh`（可执行路径按 `/` 与 `\` 双分隔符切末段，兼容 Windows）；
-    /// 2. 命令行含 `-L <local_port>:127.0.0.1:<remote_port>` 形态转发。
+    /// 2. 命令行含 `-L <local_port>:127.0.0.1:` 形态转发。
     ///
-    /// 之所以要求同时匹配本地与远端端口：同一台机器上可能有多条隧道
-    /// （多部署并存），只按本地端口杀会把另一条隧道的转发规则错认为残留。
+    /// 用于「台账端口是权威」的自愈：台账说某端口归本次部署，
+    /// 而端口被一条（已不在台账里的旧部署留下的）ssh 隧道占着，
+    /// 这条隧道按定义是残留，应当让位给台账指定的部署。
     /// 读不到命令行（ps/wmic 失败）时保守返回 `false`，宁可报错也不误杀
     /// 用户进程。
-    fn is_own_tunnel_process(pid: u32, local_port: u16, remote_port: u16) -> bool {
+    fn is_own_tunnel_on_port(pid: u32, local_port: u16) -> bool {
         let Some(cmd) = process::pid_command_line(pid) else {
             return false;
         };
-        // ssh 可执行路径：Unix 是 /usr/bin/ssh，Windows 是 C:\...\ssh.exe。
-        // 双分隔符切末段再判进程名（Windows 端还需兼容带 .exe 后缀）。
         let exe = cmd.split_whitespace().next().unwrap_or("");
         let exe_name = exe.rsplit(['/', '\\']).next().unwrap_or(exe);
         let exe_name = exe_name.strip_suffix(".exe").unwrap_or(exe_name);
-        if exe_name != "ssh" {
-            return false;
-        }
-        // 转发参数形态：-L 11435:127.0.0.1:8080（两端都必须在）
-        cmd.contains(&format!("{local_port}:127.0.0.1:{remote_port}"))
+        exe_name == "ssh" && cmd.contains(&format!("{local_port}:127.0.0.1:"))
+    }
+
+    /// 某本地端口是否被 mangosteen 自己的 ssh 隧道进程监听（残留隧道）。
+    ///
+    /// 供端口分配器使用：这类端口不算「被外部占用」，分配后由
+    /// `establish` 的固定端口自愈逻辑清掉残留隧道再绑定。
+    pub fn is_stale_tunnel_port(port: u16) -> bool {
+        process::find_listener_pid(port)
+            .map(|pid| Self::is_own_tunnel_on_port(pid, port))
+            .unwrap_or(false)
     }
 
     /// 取 ssh 的真实报错文本（管道优先，其次回读日志文件）。
@@ -350,17 +370,34 @@ impl TunnelManager {
             .map(|f| f.remote_port)
             .ok_or_else(|| MnError::config("tunnel.forwards", "缺少本地→远端转发规则"))?;
 
-        // 复用已有隧道
+        // 调用方指定的本地端口（0 = 未指定，由本管理器分配）。
+        let requested_local = spec
+            .forwards
+            .iter()
+            .find(|f| f.direction == mangosteen_core::net::TunnelDirection::LocalToRemote)
+            .map(|f| f.local_port)
+            .unwrap_or(0);
+
+        // 复用已有隧道——但必须「同一节点同一远端端口 + 同一本地端口」。
+        //
+        // 同一 host:remote_port 上已有一条隧道、但本地端口与本次要求的
+        // 不一致（典型：同模型重新部署，旧部署记录已清、端口换了，
+        // 网关进程里旧隧道还活着），这条隧道属于已不存在的部署，是残留。
+        // 此时若直接复用，调用方以为隧道建在台账端口上，实际流量走的是
+        // 旧端口，表现为「已重建 SSH 隧道」却永远 unactive。
+        // 台账端口是权威：关掉端口不符的旧隧道，在指定端口上重建。
         if let Some(pos) = self
             .tunnels
             .iter()
             .position(|(k, _)| *k == Self::key(spec, remote_port))
         {
             let status = self.tunnels[pos].1.check();
-            if status.is_up() {
+            let port_matches =
+                requested_local == 0 || self.tunnels[pos].1.local_port == requested_local;
+            if status.is_up() && port_matches {
                 return Ok(());
             }
-            // 已断：清理后重建
+            // 已断或端口不符：清理后重建
             let (_, mut dead) = self.tunnels.remove(pos);
             let _ = dead.close();
         }
@@ -381,12 +418,14 @@ impl TunnelManager {
             // （tunnel-<port>.log 里的 `Address already in use`），隧道永远
             // 建不起来、探测持续失败、run_status 卡在 unactive。
             //
-            // 只清理「确认是 mangosteen 自己的 ssh 隧道」进程：命令行里同时
-            // 出现 `-L <port>:` 形态转发与远端端口。其它程序占用（用户自己的
-            // 服务）不能碰，报错让上层感知。
+            // 只清理「确认是 mangosteen 自己的 ssh 隧道」进程：命令行里
+            // 出现 `-L <port>:127.0.0.1:` 形态转发。台账端口全局唯一，
+            // 占着台账端口的 mangosteen 隧道必属已不存在的旧部署（哪怕它
+            // 指向另一节点/远端端口），按台账为准让位。其它程序占用
+            // （用户自己的服务）不能碰，报错让上层感知。
             if !process::is_port_bindable(forced_port) {
                 if let Some(pid) = process::find_listener_pid(forced_port) {
-                    if Self::is_own_tunnel_process(pid, forced_port, remote_port) {
+                    if Self::is_own_tunnel_on_port(pid, forced_port) {
                         eprintln!(
                             "[tunnel] 本地端口 {forced_port} 被残留隧道进程（PID {pid}）占用，先清理再重建"
                         );
@@ -652,7 +691,10 @@ impl TunnelManager {
         // 记录「如何重建它」：重建需要 identity_file / allow_unready_remote
         // 等原始参数，只靠 Tunnel 反推不出来。spec 的 local_port 是占位值，
         // 重建时由 establish 重新分配，因此存原始 spec 即可。
-        self.specs.insert(remote_port, spec.clone());
+        // key 必须含节点标识：不同节点可复用同一 remote_port（8080），
+        // 只按 remote_port 存会互相覆盖导致 heal 拿错 spec。
+        let spec_key = Self::spec_key(spec, remote_port);
+        self.specs.insert(spec_key, spec.clone());
         Ok(())
     }
 
@@ -672,10 +714,20 @@ impl TunnelManager {
             .map(|f| f.remote_port)
             .unwrap_or(0);
         let key = Self::key(spec, remote_port);
+        // 调用方指定的本地端口（0 = 未指定）；非 0 时以它为准（台账端口）。
+        let requested_local = spec
+            .forwards
+            .iter()
+            .find(|f| f.direction == mangosteen_core::net::TunnelDirection::LocalToRemote)
+            .map(|f| f.local_port)
+            .unwrap_or(0);
 
+        // 健康且端口与调用方要求一致才复用；端口不符的隧道属于旧部署
+        // （同模型重新部署后端口换了），关掉后按要求端口重建。
         if let Some(pos) = self.tunnels.iter().position(|(k, _)| *k == key) {
             let status = self.tunnels[pos].1.check();
-            if status.is_up() {
+            let port_matches = requested_local == 0 || self.tunnels[pos].1.local_port == requested_local;
+            if status.is_up() && port_matches {
                 return Ok(status);
             }
             // 断了 → 重建
@@ -707,39 +759,43 @@ impl TunnelManager {
             t.close()?;
             self.allocator.release(port);
             // 记录一并清掉，否则 heal 会对着一条已主动关闭的隧道重建
-            self.specs.remove(&remote_port);
+            let spec_key = Self::spec_key(spec, remote_port);
+            self.specs.remove(&spec_key);
             return Ok(true);
         }
         Ok(false)
     }
 
-    /// 按远端端口关闭单条隧道。
+    /// 按 spec 精确关闭单条隧道。
     ///
-    /// 同节点多模型时必须用这个：`close_all` 会把其它模型的业务转发一起
-    /// 切断，而只按 `TunnelSpec` 关闭又要求调用方完整重建 spec。
-    /// key 的格式是 `host:port:remote_port`，因此远端端口足以唯一定位
-    /// 本进程内属于该模型的那条隧道。
+    /// 不同节点可复用同一 remote_port（如 8080），只按 remote_port
+    /// 定位会误删其它节点的隧道。必须用完整 spec（含 ssh_host）
+    /// 精确匹配 `host:port:remote_port` key。
     ///
     /// 返回是否真的关掉了一条（不存在时为 `false`，保持幂等）。
-    pub fn close_by_remote_port(&mut self, remote_port: u16) -> MnResult<bool> {
-        let suffix = format!(":{remote_port}");
-        let pos = self.tunnels.iter().position(|(k, _)| k.ends_with(&suffix));
-        let Some(pos) = pos else {
-            return Ok(false);
-        };
-        let (_, mut t) = self.tunnels.remove(pos);
-        let port = t.local_port;
-        // 关闭失败也要释放本地端口：ssh 已被 terminate 尝试过，
-        // 端口预留不释放会让反复卸载逐渐吃光端口区间。
-        let closed = t.close();
-        self.allocator.release(port);
-        self.specs.remove(&remote_port);
-        closed.map(|_| true)
+    pub fn close_by_spec(&mut self, spec: &TunnelSpec) -> MnResult<bool> {
+        let remote_port = spec
+            .forwards
+            .iter()
+            .find(|f| f.direction == mangosteen_core::net::TunnelDirection::LocalToRemote)
+            .map(|f| f.remote_port)
+            .unwrap_or(0);
+        let key = Self::key(spec, remote_port);
+        let spec_key = Self::spec_key(spec, remote_port);
+        if let Some(pos) = self.tunnels.iter().position(|(k, _)| *k == key) {
+            let (_, mut t) = self.tunnels.remove(pos);
+            let port = t.local_port;
+            let closed = t.close();
+            self.allocator.release(port);
+            self.specs.remove(&spec_key);
+            return closed.map(|_| true);
+        }
+        Ok(false)
     }
 
     /// 关闭全部隧道。进程退出前必须调用，否则残留 ssh 进程。
     ///
-    /// 共享节点卸载时按远端端口关闭单条隧道（`close_by_remote_port`），
+    /// 共享节点卸载时按「节点 + 远端端口」关闭单条隧道（`close_by_spec`），
     /// 这样能保留其它模型的隧道和业务转发。全部关闭时使用 `close_all`。
     pub fn close_all(&mut self) -> MnResult<usize> {
         let mut n = 0;
@@ -775,13 +831,23 @@ impl TunnelManager {
             .collect()
     }
 
-    /// 某个远端端口对应的本地映射端口。
+    /// 某个 spec 对应的本地映射端口。
+    ///
+    /// 不同节点可复用同一 remote_port，必须按完整 spec（含 ssh_host）
+    /// 精确匹配，不能只按 remote_port 查找——否则会返回错误节点的端口。
     ///
     /// 供编排器在建立隧道后取回实际分配到的端口（隧道本体仍由管理器持有）。
-    pub fn local_port_for_remote(&self, remote_port: u16) -> Option<u16> {
+    pub fn local_port_for_spec(&self, spec: &TunnelSpec) -> Option<u16> {
+        let remote_port = spec
+            .forwards
+            .iter()
+            .find(|f| f.direction == mangosteen_core::net::TunnelDirection::LocalToRemote)
+            .map(|f| f.remote_port)
+            .unwrap_or(0);
+        let key = Self::key(spec, remote_port);
         self.tunnels
             .iter()
-            .find(|(_, t)| t.remote_port == remote_port)
+            .find(|(k, _)| *k == key)
             .map(|(_, t)| t.local_port)
     }
 
@@ -793,33 +859,66 @@ impl TunnelManager {
     /// 把它断掉。断掉之后本地端口不再监听，对上层表现为「推理服务突然
     /// 502 / 连接被拒」——而远端 llama-server 其实活得好好的。
     ///
-    /// 这里按 `remote_port` 找回当初的隧道规格（由 `remember` 记录），
+    /// 按 `spec`（含节点标识）找回当初的隧道规格（由 `remember` 记录），
     /// 健康则不动，不健康则关闭残留 + 重新 establish。重连失败会如实
     /// 返回错误，由调用方决定是重试还是报给用户。
     ///
-    /// ## 为什么按远端端口而不是 SSH 目标
+    /// ## 为什么按 spec 而不是 remote_port
     ///
-    /// 同节点多模型部署时，同一 `host:port` 上有好几条隧道（各自转发
-    /// 不同 engine_port）。按远端端口定位才能精确重建属于这个模型的那条，
-    /// 不会误伤其它模型的业务转发。
-    pub fn heal(&mut self, remote_port: u16, timeout: Duration) -> MnResult<TunnelStatus> {
-        let spec = match self.specs.get(&remote_port).cloned() {
+    /// 不同云节点可以复用同一 remote_port（如 8080）。若只按 remote_port
+    /// 定位，后建立的隧道会覆盖先建立的 spec，heal 时拿到错误节点的
+    /// spec 导致隧道建到错误机器（实测：11436 隧道因 11435 先建立而
+    /// 拿不到自己的 spec，表现为 unactive）。
+    pub fn heal(&mut self, spec: &TunnelSpec, timeout: Duration) -> MnResult<TunnelStatus> {
+        let remote_port = spec
+            .forwards
+            .iter()
+            .find(|f| f.direction == mangosteen_core::net::TunnelDirection::LocalToRemote)
+            .map(|f| f.remote_port)
+            .unwrap_or(0);
+        let spec_key = Self::spec_key(spec, remote_port);
+        // 调用方指定的本地端口（0 = 未指定）。非 0 时它来自台账，是权威：
+        // 进程内记录的旧 spec 若端口不同（同模型重新部署、台账端口换了），
+        // 必须以台账为准，否则 heal 会把流量继续导向旧端口。
+        let requested_local = spec
+            .forwards
+            .iter()
+            .find(|f| f.direction == mangosteen_core::net::TunnelDirection::LocalToRemote)
+            .map(|f| f.local_port)
+            .unwrap_or(0);
+        let mut spec = match self.specs.get(&spec_key).cloned() {
             Some(s) => s,
             None => {
                 return Err(MnError::config(
                     "tunnel.spec",
-                    &format!("远端端口 {remote_port} 没有对应的隧道规格记录，无法重建"),
+                    &format!(
+                        "远端端口 {remote_port}（节点 {}）没有对应的隧道规格记录，无法重建",
+                        Self::key(spec, remote_port)
+                    ),
                 ))
             }
         };
-        // 还活着就什么都不做
-        if let Some(pos) = self
-            .tunnels
-            .iter()
-            .position(|(_, t)| t.remote_port == remote_port)
-        {
+        if requested_local != 0 && spec.forwards.iter().any(|f| {
+            f.direction == mangosteen_core::net::TunnelDirection::LocalToRemote
+                && f.local_port != requested_local
+        }) {
+            for f in spec.forwards.iter_mut() {
+                if f.direction == mangosteen_core::net::TunnelDirection::LocalToRemote {
+                    f.local_port = requested_local;
+                }
+            }
+            self.specs.insert(spec_key.clone(), spec.clone());
+        }
+        // 还活着就什么都不做：按完整 key 定位（host:port:remote_port），
+        // 避免同节点多模型时误伤其它模型的隧道。
+        let tunnel_key = Self::key(&spec, remote_port);
+        if let Some(pos) = self.tunnels.iter().position(|(k, _)| *k == tunnel_key) {
             let status = self.tunnels[pos].1.check();
-            if status.is_up() {
+            // 健康且本地端口与台账一致才复用；端口不符的隧道属于旧部署，
+            // 关掉后在台账端口上重建。
+            let port_matches =
+                requested_local == 0 || self.tunnels[pos].1.local_port == requested_local;
+            if status.is_up() && port_matches {
                 return Ok(status);
             }
             // 断了：先彻底清理，避免残留 ssh 进程抢占本地端口
@@ -833,7 +932,7 @@ impl TunnelManager {
         match self
             .tunnels
             .iter_mut()
-            .find(|(_, t)| t.remote_port == remote_port)
+            .find(|(k, _)| *k == tunnel_key)
         {
             Some((_, t)) => Ok(t.check()),
             None => Ok(TunnelStatus::Down),
@@ -1237,8 +1336,9 @@ s.bind(('127.0.0.1',$port)); s.listen(5); time.sleep(30)"
             .unwrap()
             .local_port;
 
+        let s = spec(8080);
         // 健康时 heal 是空操作：端口不变
-        let st = m.heal(8080, Duration::from_secs(8)).unwrap();
+        let st = m.heal(&s, Duration::from_secs(8)).unwrap();
         assert!(st.is_up(), "{st:?}");
         assert_eq!(st.local_port(), Some(first), "健康隧道不应被重建");
 
@@ -1251,18 +1351,150 @@ s.bind(('127.0.0.1',$port)); s.listen(5); time.sleep(30)"
                 .expect("应有隧道记录");
             let _ = m.tunnels[pos].1.close();
         }
-        let st = m.heal(8080, Duration::from_secs(8)).unwrap();
+        let st = m.heal(&s, Duration::from_secs(8)).unwrap();
         assert!(st.is_up(), "断开后 heal 应重建成功，实际 {st:?}");
         assert_eq!(m.len(), 1, "重建后不应残留多余隧道");
         std::fs::remove_dir_all(&d).ok();
     }
 
-    /// 没有记录过的远端端口不能瞎猜规格，必须明确报错。
+    /// 没有记录过的（节点, 端口）不能瞎猜规格，必须明确报错。
     #[test]
     fn heal_without_spec_errors_clearly() {
         let mut m = TunnelManager::new(port_base(90).0, port_base(90).1, "ssh", None).unwrap();
-        let e = m.heal(9999, Duration::from_millis(200)).unwrap_err();
+        let e = m.heal(&spec(9999), Duration::from_millis(200)).unwrap_err();
         assert!(e.to_string().contains("没有对应的隧道规格"), "got {e}");
+    }
+
+    /// 不同节点复用同一 remote_port（8080）时，spec 记录必须各存各的，
+    /// heal 只认「节点 + 端口」，不能串到别的节点。
+    ///
+    /// 这是 qwen2.5-0.5b unactive 的根因回归用例：两台机器都用 8080，
+    /// 旧实现 specs[8080] 被后者覆盖，heal 时拿到的是别的节点的 spec。
+    #[cfg(unix)]
+    #[test]
+    fn heal_distinguishes_same_remote_port_on_different_nodes() {
+        let d = tmpdir("twonodes");
+        let script = r#"
+port=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-L" ]; then port=$(echo "$a" | cut -d: -f2); fi
+  prev="$a"
+done
+exec python3 -c "import socket,time
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+s.bind(('127.0.0.1',$port)); s.listen(5); time.sleep(30)"
+"#;
+        let bin = fake_ssh(&d, script);
+        let mut m = TunnelManager::new(
+            port_base(60).0,
+            port_base(60).1,
+            bin.to_string_lossy(),
+            Some(d.clone()),
+        )
+        .unwrap();
+        let a = spec(8080); // 节点 A（fake host）
+        let mut b = a.clone();
+        b.ssh_host = "10.0.0.2".to_string(); // 节点 B，同一 remote_port
+        let pa = m.establish(&a, Duration::from_secs(8)).unwrap().local_port;
+        let pb = m.establish(&b, Duration::from_secs(8)).unwrap().local_port;
+        assert_ne!(pa, pb, "本地端口必须全局唯一");
+
+        // 各自 heal 都是空操作：端口不变，且没有多出隧道
+        let sa = m.heal(&a, Duration::from_secs(8)).unwrap();
+        let sb = m.heal(&b, Duration::from_secs(8)).unwrap();
+        assert_eq!(sa.local_port(), Some(pa));
+        assert_eq!(sb.local_port(), Some(pb));
+        assert_eq!(m.len(), 2);
+        assert_eq!(m.local_port_for_spec(&a), Some(pa));
+        assert_eq!(m.local_port_for_spec(&b), Some(pb));
+
+        // 只关节点 A：B 必须完好
+        assert!(m.close_by_spec(&a).unwrap());
+        assert_eq!(m.len(), 1, "关 A 不能误关 B");
+        assert_eq!(m.local_port_for_spec(&a), None);
+        assert_eq!(m.local_port_for_spec(&b), Some(pb));
+        assert!(!m.close_by_spec(&a).unwrap(), "重复关闭应幂等");
+        let sb = m.heal(&b, Duration::from_secs(8)).unwrap();
+        assert_eq!(sb.local_port(), Some(pb));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// 同节点同远端端口：台账端口变了（同模型重新部署），网关进程里
+    /// 旧部署的隧道还活着。heal 必须以台账端口为准：关旧隧道、在新端口
+    /// 重建，而不是复用旧隧道返回旧端口（实测导致永远 unactive）。
+    #[test]
+    fn heal_follows_ledger_port_over_stale_tunnel() {
+        let d = tmpdir("ledgerport");
+        let script = r#"
+port=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-L" ]; then port=$(echo "$a" | cut -d: -f2); fi
+  prev="$a"
+done
+exec python3 -c "import socket,time
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+s.bind(('127.0.0.1',$port)); s.listen(5); time.sleep(30)"
+"#;
+        let bin = fake_ssh(&d, script);
+        let (lo, hi) = port_base(80);
+        let mut m = TunnelManager::new(lo, hi, bin.to_string_lossy(), Some(d.clone())).unwrap();
+
+        // 旧部署：端口由管理器分配
+        let old = spec(8080);
+        let p_old = m.establish(&old, Duration::from_secs(8)).unwrap().local_port;
+
+        // 新部署：同节点同远端端口，台账端口是区间内另一个可绑定端口
+        let ledger_port = (lo..=hi)
+            .find(|p| *p != p_old && process::is_port_bindable(*p))
+            .expect("区间内应有可用端口");
+        let mut ledger = old.clone();
+        ledger.forwards[0].local_port = ledger_port;
+
+        let st = m.heal(&ledger, Duration::from_secs(8)).unwrap();
+        assert!(st.is_up(), "{st:?}");
+        assert_eq!(st.local_port(), Some(ledger_port), "必须建在台账端口上");
+        assert_eq!(m.len(), 1, "端口不符的旧隧道必须被关闭，不能残留");
+        assert_eq!(m.local_port_for_spec(&ledger), Some(ledger_port));
+
+        // 再次 heal：健康时是空操作，端口不变
+        let st = m.heal(&ledger, Duration::from_secs(8)).unwrap();
+        assert_eq!(st.local_port(), Some(ledger_port));
+        assert_eq!(m.len(), 1);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// establish 同样不能复用端口不符的旧隧道。
+    #[test]
+    fn establish_replaces_stale_tunnel_with_other_local_port() {
+        let d = tmpdir("staleport");
+        let script = r#"
+port=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-L" ]; then port=$(echo "$a" | cut -d: -f2); fi
+  prev="$a"
+done
+exec python3 -c "import socket,time
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+s.bind(('127.0.0.1',$port)); s.listen(5); time.sleep(30)"
+"#;
+        let bin = fake_ssh(&d, script);
+        let (lo, hi) = port_base(90);
+        let mut m = TunnelManager::new(lo, hi, bin.to_string_lossy(), Some(d.clone())).unwrap();
+        let old = spec(8080);
+        let p_old = m.establish(&old, Duration::from_secs(8)).unwrap().local_port;
+        let ledger_port = (lo..=hi)
+            .find(|p| *p != p_old && process::is_port_bindable(*p))
+            .expect("区间内应有可用端口");
+        let mut ledger = old.clone();
+        ledger.forwards[0].local_port = ledger_port;
+        let p = m.establish(&ledger, Duration::from_secs(8)).unwrap().local_port;
+        assert_eq!(p, ledger_port);
+        assert_eq!(m.len(), 1, "旧隧道必须被替换");
+        assert!(!process::is_port_bindable(ledger_port), "新端口应在监听");
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

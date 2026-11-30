@@ -1040,9 +1040,9 @@ impl CloudOrchestrator {
         // 如果 local_port 为 0（未分配），则传 Some(0) 让 TunnelManager 在固定范围内分配。
         let spec = self.tunnel_spec_for(&instance, plan, Some(plan.local_port))?;
         // 优先用 heal：隧道已存在且健康时直接复用，断了则原地重建。
-        // 直接 establish 也能复用，但会绕过「按远端端口定位」的清理逻辑，
-        // 残留的 ssh 进程会占着本地端口不放。
-        let mut local_port = match self.tunnels().heal(plan.engine_port, self.config.tunnel_timeout) {
+        // heal 按 spec（含节点标识 host:port:user:remote_port）定位，
+        // 避免不同节点复用同一 remote_port 时拿错 spec。
+        let mut local_port = match self.tunnels().heal(&spec, self.config.tunnel_timeout) {
             Ok(status) if status.is_up() => status.local_port(),
             _ => None,
         };
@@ -2721,12 +2721,10 @@ impl CloudOrchestrator {
                 &instance, &self.config, Some(plan.engine.engine),
             )?;
             confirm_remote_reachable(&ssh)?;
-            let local_port = if local_port != 0 { local_port } else { 0 };
-            let spec = tunnel_spec_for(&ssh, plan.engine_port, true, Some(local_port));
-            let local_port = self
-                .tunnels()
-                .establish(&spec, self.config.tunnel_timeout)?
-                .local_port;
+            // 隧道不在此建立：此时引擎尚未启动（远端端口无人监听），
+            // 且隧道统一由 commit_cloud 的 ensure_tunnel_to 在启动后建立。
+            // 这里只回传调用方从调度器分配的本地端口——端口全程只分配
+            // 一次、以台账为准，避免 prepare/commit 两阶段端口漂移。
             return Ok(ProvisionedResources {
                 instance: Some(instance),
                 ssh,
@@ -2860,16 +2858,8 @@ impl CloudOrchestrator {
                     "[cloud] ✓ 实例 {} 远端探活成功，隧道可建立",
                     instance.id
                 );
-                let local_port = if local_port != 0 { local_port } else { 0 };
-                let spec = tunnel_spec_for(&ssh, plan.engine_port, true, Some(local_port));
-                let local_port = self
-                    .tunnels()
-                    .establish(&spec, self.config.tunnel_timeout)?
-                    .local_port;
-                eprintln!(
-                    "[cloud] ✓ 实例 {} SSH 隧道已建立，本地端口 {}",
-                    instance.id, local_port
-                );
+                // 隧道不在此建立：统一由 commit_cloud 的 ensure_tunnel_to
+                // 在引擎启动后建立，端口以台账为准只分配一次。
                 return Ok(ProvisionedResources {
                     instance: Some(instance),
                     ssh,
@@ -2961,16 +2951,8 @@ impl CloudOrchestrator {
                 "[cloud] ✓ 实例 {} 远端探活成功，隧道可建立",
                 instance.id
             );
-            let local_port = if local_port != 0 { local_port } else { 0 };
-            let spec = tunnel_spec_for(&ssh, plan.engine_port, true, Some(local_port));
-            let local_port = self
-                .tunnels()
-                .establish(&spec, self.config.tunnel_timeout)?
-                .local_port;
-            eprintln!(
-                "[cloud] ✓ 实例 {} SSH 隧道已建立，本地端口 {}",
-                instance.id, local_port
-            );
+            // 隧道不在此建立：统一由 commit_cloud 的 ensure_tunnel_to
+            // 在引擎启动后建立，端口以台账为准只分配一次。
             Ok(ProvisionedResources {
                 instance: Some(instance.clone()),
                 ssh,
@@ -3028,16 +3010,20 @@ impl CloudOrchestrator {
     /// SSH 转发通道真正打开前退出。启动模型阶段必须使用严格模式重新
     /// 建立/复用隧道，确保远端端口确实已经转发，而不是继续使用旧的
     /// `local_port` 假设。
+    /// `local_port` 是台账里的本地端口（0 表示未分配）。非 0 时隧道必须
+    /// 建在这个端口上：端口由台账分配并全局唯一，启动阶段不能重新分配，
+    /// 否则部署期间端口会从台账值漂移到隧道管理器的空闲端口
+    /// （实测：provisioning 显示 11438，ready 后变成 11435）。
     pub fn ensure_tunnel_to(
         &self,
         ssh: &mangosteen_engine::remote::SshTarget,
         remote_port: u16,
+        local_port: u16,
     ) -> MnResult<u16> {
         // 本地端口不能跟随 remote_port（多模型同节点时必然撞车）：
-        // 传 0 让 TunnelManager 在分配区间内挑一个空闲端口。
-        // 业务上 local_port 已由调度器写入台账（plan.cloud.local_port），
-        // 调用方（commit_cloud）随后会把真实值回写台账，这里只是建立通道。
-        let spec = tunnel_spec_for(ssh, remote_port, false, Some(0));
+        // 以台账端口为准；台账未分配（0）时才让 TunnelManager 挑空闲端口。
+        // 调用方（commit_cloud）随后会把真实值回写台账。
+        let spec = tunnel_spec_for(ssh, remote_port, false, Some(local_port));
         // 严格模式前主动关闭同一目标的旧隧道。旧隧道可能是配置阶段
         // 用 allow_unready_remote 建立的惰性转发：SSH 进程还活着，但
         // 远端端口并未真正转发，继续复用会表现为本地 connection refused。
@@ -3937,6 +3923,8 @@ mod tests {
             download_sha256: None,
             tls: false,
             tls_cert_path: None,
+            engine_name: None,
+            engine_download_url: None,
         }
     }
 

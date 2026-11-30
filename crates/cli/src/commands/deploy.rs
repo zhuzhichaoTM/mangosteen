@@ -22,7 +22,7 @@ use std::time::Duration;
 use mangosteen_base::state::DeploymentStatus;
 use mangosteen_base::state::RunStatus;
 use mangosteen_core::estimate::KvCacheType;
-use mangosteen_core::MnResult;
+use mangosteen_core::{MnError, MnResult};
 use mangosteen_gateway::DeploymentRequest;
 
 use crate::cli::Args;
@@ -83,7 +83,7 @@ fn print_deploy_help() {
     println!("  {:<w$}  {}", "--max-price <元/小时>", "最高价格上限（元/小时）", w = 22);
     println!("  {:<w$}  {}", "--template <槽位>", "配置模板槽位（default / uncensored / mode1…）", w = 22);
     println!("  {:<w$}  {}", "--device <节点ID>", "指定自定义节点部署", w = 22);
-    println!("  {:<w$}  {}", "--reuse-instance", "复用已有实例（不重新创建）", w = 22);
+    println!("  {:<w$}  {}", "--reuse-instance [实例ID]", "复用已有实例（不重新创建）；不带 ID 时配合 --gpu-model 自动开机同型号停机实例", w = 28);
     println!("  {:<w$}  {}", "--reuse-provider <厂商>", "指定复用的云厂商", w = 22);
     println!("  {:<w$}  {}", "--alias <名称>", "API 模型别名（默认取模板 alias 字段）", w = 22);
     println!("  {:<w$}  {}", "--watch", "部署后轮询查看进度（每 5 秒刷新）", w = 22);
@@ -123,8 +123,26 @@ fn execute(args: Args) -> MnResult<i32> {
     if let Some(device_id) = args.get("device") {
         req.device_id = Some(device_id.to_string());
     }
+    // --reuse-instance <实例ID>：挂到指定实例（后端按 ID 精确复用）
     if let Some(instance_id) = args.get("reuse-instance") {
         req.reuse_instance_id = Some(instance_id.to_string());
+    } else if args.has("reuse-instance") {
+        // 裸写 --reuse-instance（不带 ID）：后端没有「任意复用一台」的语义，
+        // 只会按 --gpu-model 自动开机同型号的停机实例。没有型号就无处复用，
+        // 明确拒绝而不是静默忽略（否则用户以为复用了，实际新建计费实例）。
+        if args.get("gpu-model").is_none() {
+            return Err(MnError::bad_request(
+                "裸写 --reuse-instance 需要配合 --gpu-model <型号>：\
+                 后端会自动开机同型号的停机实例。\
+                 若要指定实例，用 --reuse-instance <实例ID>。",
+            ));
+        }
+        if !args.has("quiet") {
+            println!(
+                "· --reuse-instance：将优先开机同型号（{}）的停机实例，没有才新建",
+                args.get("gpu-model").unwrap_or("")
+            );
+        }
     }
     if let Some(provider) = args.get("reuse-provider") {
         req.reuse_provider = Some(provider.to_string());
@@ -732,7 +750,11 @@ fn deploy_from_template(
     // 估算评估：用模板中的模型名和默认量化
     let est_name = model_key;
     let est_quant = Quantization::Q4KM; // 默认 Q4_K_M
-    let est_size = download.expected_bytes.unwrap_or(0);
+    // 优先用下载规格的 expected_bytes；若缺失，尝试从模型规格查找 file_size_bytes
+    let est_size = download.expected_bytes.or_else(|| {
+        mangosteen_core::model::ModelSpec::find_by_name(model_key)
+            .map(|s| s.file_size_bytes)
+    }).unwrap_or(0);
 
     // 设置下载信息到请求
     let mut req_with_download = req.clone();
