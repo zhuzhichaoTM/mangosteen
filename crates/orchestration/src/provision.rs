@@ -1520,7 +1520,10 @@ impl Orchestrator {
     /// 启动失败（模型文件缺失、参数不兼容、动态库缺失）通常是配置问题，
     /// 机器上的引擎与权重都还有用。关机停止 GPU 计费即可，销毁等于把
     /// 下次重试的成本全部重置。自定义节点只停进程，机器不动。
-    fn rollback_failed_cloud(
+    ///
+    /// `pub(crate)`：部署超时看门狗（`lifecycle.rs`）复用同一套回滚语义，
+    /// 避免两份「停进程/关隧道/关机/标 failed」逻辑漂移。
+    pub(crate) fn rollback_failed_cloud(
         &self,
         id: &str,
         ssh: &SshTarget,

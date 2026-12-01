@@ -2381,6 +2381,108 @@ impl Orchestrator {
     pub fn shutdown(&self) -> Vec<(String, String)> {
         self.stop_all()
     }
+
+    /// 部署超时看门狗：把累计超过 [`PROVISIONING_TIMEOUT_SECS`] 仍未就绪的
+    /// `provisioning` 记录判为失败并回收节点。
+    ///
+    /// ## 为什么必须有这条
+    ///
+    /// `provisioning` 覆盖「建实例 → 配置环境 → 远端下载权重 → 拉起引擎 →
+    /// 探活」全程。大模型（几十 GB 权重）在慢链路下很容易超过 10 分钟，
+    /// 此时部署线程还在跑，但用户侧看到的只是「一直 provisioning」。
+    /// 如果不设上限，这条记录会永久占着 GPU 实例计费，且因为状态是
+    /// active，后续同模型部署还会被唯一性检查挡住。
+    ///
+    /// ## 判定口径
+    ///
+    /// - 只处理 `Provisioning`：`Ready`/`Stopped`/`Failed` 都不是「还在部署」。
+    /// - 只处理**累计**超时：`updated_at` 每次状态写入都会刷新，因此
+    ///   「阶段推进中」的部署不会被误杀——真正卡住的部署其 `updated_at`
+    ///   会停在最后一次进展上。
+    /// - 回收动作复用 [`Self::rollback_failed_cloud`] 的同一套语义：
+    ///   按模型名停进程 → 关隧道 → 厂商实例关机（共享节点除外）→ 标 `failed`。
+    ///   机器保留（停机不销毁），用户修好配置可直接重新部署复用。
+    ///
+    /// 返回被处理的部署 ID 列表（供调用方打日志/上报）。
+    pub fn reap_timed_out_provisioning(&self) -> Vec<String> {
+        let timeout = crate::PROVISIONING_TIMEOUT_SECS as i64;
+        let now = mangosteen_core::time::now_unix();
+        let records = match self.state.list() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[deploy-watchdog] 读取台账失败，跳过本轮：{e}");
+                return Vec::new();
+            }
+        };
+        let mut reaped = Vec::new();
+        for rec in records {
+            if rec.status != DeploymentStatus::Provisioning {
+                continue;
+            }
+            let age = now.saturating_sub(rec.updated_at);
+            if age < timeout {
+                continue;
+            }
+            let id = rec.plan.id.clone();
+            // 复用启动失败的回滚路径：停进程、关隧道、关机（共享节点跳过）、
+            // 台账标 Failed。它内部已处理「厂商实例 vs 自建设备」的差异。
+            // SSH 目标优先用台账可推导的（自定义节点 / 厂商 service_target），
+            // 推导不出时退回 host/port/user 占位（密钥走默认 ~/.ssh）。
+            let ssh = self
+                .tunnel_target_for(&rec)
+                .unwrap_or_else(|| fallback_ssh_for(&rec));
+            let workdir = self.config().cloud.remote_workdir.clone();
+            let note = MnError::Network {
+                stage: "部署超时".to_string(),
+                reason: format!(
+                    "部署累计 {} 分钟未就绪，已自动取消并回收节点。\
+                     常见原因：模型过大下载缓慢、节点 SSH/网络中断、\
+                     引擎启动后健康检查始终未通过。机器已停机保存，\
+                     修复后可重新部署复用。",
+                    timeout / 60
+                ),
+            };
+            self.rollback_failed_cloud(&id, &ssh, &workdir, &rec.plan.origin, &note);
+            // rollback_failed_cloud 内部已标 failed；这里再兜底一次，
+            // 覆盖「台账缺 cloud 字段」等它无法处理的边角。
+            if let Ok(Some(after)) = self.state.get(&id) {
+                if after.status == DeploymentStatus::Provisioning {
+                    let _ = self
+                        .state
+                        .set_status(&id, DeploymentStatus::Failed, Some(note.to_string()));
+                }
+            }
+            eprintln!(
+                "[deploy-watchdog] 部署 {id} 超过 {}s 未就绪，已标记 failed 并回收节点",
+                timeout
+            );
+            reaped.push(id);
+        }
+        reaped
+    }
+}
+
+/// 超时回滚用的 SSH 目标兜底：台账里没有 SSH 信息时返回占位目标，
+/// 让 `rollback_failed_cloud` 的「按模型名停进程」尽力而为（失败只记日志）。
+///
+/// 真实 SSH 目标在正常部署路径上由 `PreparedCloud` 内存持有；看门狗只能
+/// 从台账恢复，故此处构造「仅 host/port/user」的目标——密钥认证走默认
+/// `~/.ssh` 查找，与部署期 `ssh-copy-id` 写入的位置一致。
+///
+/// 注意：这个函数只在 `tunnel_target_for` 推导不出来时才用到（比如
+/// 厂商实例的 SSH 信息还没回写台账）。host 为空时 SSH 必然失败，
+/// 但 `rollback_failed_cloud` 对进程停止失败是容忍的，不会中断关机流程。
+fn fallback_ssh_for(rec: &DeploymentRecord) -> mangosteen_engine::remote::SshTarget {
+    let cloud = rec.plan.cloud.as_ref();
+    mangosteen_engine::remote::SshTarget {
+        host: cloud.and_then(|c| c.node_ip.clone()).unwrap_or_default(),
+        port: cloud.and_then(|c| c.node_ssh_port).unwrap_or(22),
+        user: cloud
+            .and_then(|c| c.node_ssh_user.clone())
+            .unwrap_or_else(|| "root".to_string()),
+        password: None,
+        identity_file: None,
+    }
 }
 
 /// 台账记录的「实例占用视图」：过滤共享部署所需的最小投影。

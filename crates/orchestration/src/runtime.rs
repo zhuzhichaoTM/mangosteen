@@ -83,6 +83,14 @@ pub struct ActiveDeployment {
     pub api_key: Option<String>,
 }
 
+/// 部署超时看门狗：`provisioning` 态累计超过该时长仍未就绪的部署，
+/// 由后台线程标记 `failed` 并回收节点。
+///
+/// 用户裁决（2026-12-01）：大模型部署若累计 10 分钟仍未成功，
+/// 必须标记 failed、取消部署、关闭节点——否则卡在 provisioning 的
+/// 部署会一直占用 GPU 计费，用户只能手动去厂商控制台关机。
+pub const PROVISIONING_TIMEOUT_SECS: u64 = 600;
+
 /// 部署编排核心。
 ///
 /// 持有执行所需的下层能力；生命周期与状态都收敛在这里，网关只做转发。

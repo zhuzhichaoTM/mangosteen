@@ -347,6 +347,11 @@ impl GatewayServer {
     /// 与云端监控同理：后台线程每 5 秒探一次本地隧道端口的 `/health`，
     /// HTTP 端点只读缓存。不启用时 `running` 回退为台账状态，
     /// 测试不必等待真实端口。
+    ///
+    /// 顺带启动部署超时看门狗：`provisioning` 累计超过
+    /// [`mangosteen_orchestration::PROVISIONING_TIMEOUT_SECS`]（默认 600s）
+    /// 仍未就绪的部署会被标记 `failed` 并回收节点（停实例/关隧道），
+    /// 避免大模型部署卡死后 GPU 实例无限期计费。
     pub fn with_runtime_probe(mut self) -> Self {
         let probe = crate::runprobe::RuntimeProbe::new();
         crate::runprobe::spawn_runtime_probe(
@@ -354,6 +359,10 @@ impl GatewayServer {
             Arc::clone(&self.backend_snapshot),
             probe.clone(),
         );
+        // 看门狗与探测线程同生命周期：都是后台维护，随 serve 退出。
+        // 不放在构造函数里是为了与「测试不启用网络探测」的约定一致——
+        // e2e 测试走的是 without_runtime_probe 路径，不会意外触发回收。
+        crate::deploywatch::spawn_deploy_watchdog(Arc::clone(&self.gateway));
         self.runtime_probe = Some(probe);
         self
     }

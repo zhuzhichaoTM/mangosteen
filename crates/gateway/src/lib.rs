@@ -40,6 +40,8 @@ mod pull_worker;
 pub mod pulljobs;
 /// 部署运行态探测缓存（`running` 字段的数据源）。
 pub mod runprobe;
+/// 部署超时看门狗（`provisioning` 超时 → failed + 回收节点）。
+pub mod deploywatch;
 pub mod server;
 
 pub use gateway::{ActiveDeployment, Gateway, GatewayBuilder, GatewayStatus};
@@ -50,6 +52,7 @@ pub use mangosteen_orchestration::{
     Assessor, DeploymentRequest, Evaluated, ModelDownloadSpec, PreparedDeployment,
 };
 pub use runprobe::{spawn_runtime_probe, RuntimeProbe};
+pub use deploywatch::spawn_deploy_watchdog;
 
 pub use mangosteen_orchestration::{Decision, Scheduler, SchedulerOutcome};
 pub use protocol::BackendTarget;

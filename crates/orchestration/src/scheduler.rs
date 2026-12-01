@@ -846,7 +846,9 @@ mod tests {
             .unwrap();
         match d {
             Decision::Cloud { plan, .. } => {
-                assert!(plan.local_port >= 11500 && plan.local_port <= 11600);
+                // local_port 在 decide 阶段为 0，由 prepare_vendor_node /
+                // prepare_device_node 在节点确定后统一分配（避免重复分配）。
+                assert_eq!(plan.local_port, 0);
                 assert!(plan.engine.gpu_layers > 0);
             }
             other => panic!("expected cloud, got {other:?}"),
@@ -861,7 +863,9 @@ mod tests {
         let mut ports = Vec::new();
         for _ in 0..5 {
             if let Decision::Cloud { plan, .. } = s.decide(&e, &req).unwrap() {
-                ports.push(plan.local_port);
+                // decide 阶段 local_port=0，真正的端口分配由
+                // allocate_local_port() 完成；这里验证分配器轮转。
+                ports.push(s.allocate_local_port());
             }
         }
         assert_eq!(ports.len(), 5);
@@ -1117,6 +1121,11 @@ mod tests {
                 engine: Default::default(),
                 mmproj_path: None,
                 draft_model_path: None,
+                draft_cache_type_k: None,
+                draft_cache_type_v: None,
+                spec_type: None,
+                model_alias: None,
+                resolved_args: Vec::new(),
                 auxiliary_downloads: Vec::new(),
                 extra_args: Vec::new(),
                 api_key: None,
