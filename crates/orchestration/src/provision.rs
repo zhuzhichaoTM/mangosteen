@@ -1020,6 +1020,16 @@ impl Orchestrator {
         // .enc 路径回写（2026-11-19 V100S 部署失败根因）：加密后主模型
         // 路径变为 .enc，必须写回 plan.cloud 供 commit_cloud_inner 的
         // 启动前检查与 launch_config 使用——否则仍指向已删除的明文文件。
+        //
+        // 注意：cloud_plan 是 plan.cloud 的深拷贝，prepare 阶段对
+        // plan.cloud 的修改（local_port、engine_port、node_ip 等）
+        // 需要同步到 cloud_plan，否则会被下面的赋值覆盖回旧值。
+        cloud_plan.local_port = p.local_port;
+        cloud_plan.engine_port = plan.cloud.as_ref().map(|c| c.engine_port).unwrap_or(cloud_plan.engine_port);
+        cloud_plan.engine.port = cloud_plan.engine_port;
+        cloud_plan.node_ip = plan.cloud.as_ref().and_then(|c| c.node_ip.clone());
+        cloud_plan.node_ssh_port = plan.cloud.as_ref().and_then(|c| c.node_ssh_port);
+        cloud_plan.node_ssh_user = plan.cloud.as_ref().and_then(|c| c.node_ssh_user.clone());
         plan.cloud = Some(cloud_plan);
 
         // 模型量化当前暂不激活：不执行任何量化处理，也不把阶段标记为
