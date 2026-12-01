@@ -413,7 +413,7 @@ fn apple_silicon_gpu(total_mem: u64, warnings: &mut Vec<String>) -> Option<Accel
         None
     };
     Some(Accelerator {
-        name: brand.clone(),
+        name: brand,
         vendor: AcceleratorVendor::Apple,
         vram_bytes: 0,
         unified_memory_bytes: total_mem,

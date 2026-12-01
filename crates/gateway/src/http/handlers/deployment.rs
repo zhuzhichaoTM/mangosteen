@@ -262,7 +262,10 @@ impl GatewayServer {
                 200,
                 &serde_json::json!({"ok": true, "id": id, "status": "stopped"}),
             ),
-            Err(e) => Response::json(500, &serde_json::json!({"error": crate::http::handlers::sanitize_error(&e.to_string())})),
+            Err(e) => Response::json(
+                500,
+                &serde_json::json!({"error": crate::http::handlers::sanitize_error(&e.to_string())}),
+            ),
         }
     }
     /// 启动服务：云端开机并重新拉起推理进程。
@@ -273,7 +276,10 @@ impl GatewayServer {
                 200,
                 &serde_json::json!({"ok": true, "id": id, "status": "ready"}),
             ),
-            Err(e) => Response::json(500, &serde_json::json!({"error": crate::http::handlers::sanitize_error(&e.to_string())})),
+            Err(e) => Response::json(
+                500,
+                &serde_json::json!({"error": crate::http::handlers::sanitize_error(&e.to_string())}),
+            ),
         }
     }
     /// 登陆方式：向云厂商 API 查询实例的 SSH 登录指令。
@@ -591,13 +597,13 @@ impl GatewayServer {
                 // 这是 CLI 部署完成后「主动注册到网关」的最后一步。
                 self.rebuild_backend_snapshot();
                 Response::json(
-                200,
-                &serde_json::json!({
-                    "ok": true,
-                    "deployment_id": id,
-                    "message": "隧道已就绪",
-                }),
-            )
+                    200,
+                    &serde_json::json!({
+                        "ok": true,
+                        "deployment_id": id,
+                        "message": "隧道已就绪",
+                    }),
+                )
             }
             Err(msg) => Response::json(
                 502,

@@ -320,8 +320,7 @@ pub fn network_endpoint(uhost: &UHost) -> NetworkEndpoint {
     // 主机地址优先从登录指令解析：共享算力实例重启后 IP 会漂移，
     // `IPSet` 可能滞后，而 `ssh_login_command` 里的 `root@<IP>` 都是当前值。
     // 只有登录指令缺 host 时才回退到 IPSet。
-    let ssh_host = parse_ssh_host(login_cmd)
-        .or_else(|| uhost.primary_ip().map(|s| s.to_string()));
+    let ssh_host = parse_ssh_host(login_cmd).or_else(|| uhost.primary_ip().map(|s| s.to_string()));
     NetworkEndpoint {
         ssh_host,
         ssh_port: parse_ssh_port(&uhost.ssh_login_command).or(Some(22)),
@@ -934,9 +933,15 @@ mod tests {
             parse_ssh_host("ssh -p 2222 root@host.example.com").as_deref(),
             Some("host.example.com")
         );
-        assert_eq!(parse_ssh_host("ssh root@host -p2222").as_deref(), Some("host"));
+        assert_eq!(
+            parse_ssh_host("ssh root@host -p2222").as_deref(),
+            Some("host")
+        );
         // 选项取值不能被误认成 host
-        assert_eq!(parse_ssh_host("ssh -p 60022 root@10.0.0.1").as_deref(), Some("10.0.0.1"));
+        assert_eq!(
+            parse_ssh_host("ssh -p 60022 root@10.0.0.1").as_deref(),
+            Some("10.0.0.1")
+        );
         // 无 @ 时取不到
         assert_eq!(parse_ssh_host("ssh host"), None);
         assert_eq!(parse_ssh_host(""), None);
@@ -1220,7 +1225,7 @@ mod tests {
         assert!(to_available_spec(&sold, 1, 16, 64, Some(&price), "img", Some(0)).is_none());
 
         // 无显存信息 → 无候选
-        let mut no_vram = item.clone();
+        let mut no_vram = item;
         no_vram.graphics_memory = None;
         no_vram.name = "UnknownCard".into();
         assert!(to_available_spec(&no_vram, 1, 16, 64, Some(&price), "img", None).is_none());

@@ -312,9 +312,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         region: if region.is_empty() {
             "cn-wlcb".to_string()
         } else {
-            region.clone()
+            region
         },
-        zone: zone.clone(),
+        zone: zone,
         ..Default::default()
     };
 

@@ -145,11 +145,9 @@ impl GatewayBuilder {
         for (k, v) in &self.config.scheduler.gpu_preference {
             pref.insert(k.clone(), *v);
         }
-        let selector = mangosteen_core::policy::NodeSelector::new(
-            self.config.scheduler.weights,
-            pref,
-        )?
-        .with_strategy(self.config.scheduler.strategy);
+        let selector =
+            mangosteen_core::policy::NodeSelector::new(self.config.scheduler.weights, pref)?
+                .with_strategy(self.config.scheduler.strategy);
         let tunnels = mangosteen_provider::TunnelManager::new(
             self.config.local.port_range_start,
             self.config.local.port_range_end,
@@ -164,9 +162,7 @@ impl GatewayBuilder {
                 provision_timeout: Duration::from_secs(
                     self.config.scheduler.provision_timeout_secs,
                 ),
-                start_timeout: Duration::from_secs(
-                    self.config.scheduler.provision_timeout_secs,
-                ),
+                start_timeout: Duration::from_secs(self.config.scheduler.provision_timeout_secs),
                 ssh_password: self
                     .config
                     .cloud
@@ -209,10 +205,9 @@ impl GatewayBuilder {
         {
             let mut config = self.config.clone();
             if seed_builtin_templates(&mut config) {
-                let store = self
-                    .config_store_override
-                    .clone()
-                    .unwrap_or_else(|| mangosteen_base::config::ConfigStore::platform_default(None));
+                let store = self.config_store_override.clone().unwrap_or_else(|| {
+                    mangosteen_base::config::ConfigStore::platform_default(None)
+                });
                 match store.save(&config) {
                     Ok(_) => eprintln!("[config] ✓ 已写入内置模型配置模板（仅补充缺失项）"),
                     Err(e) => eprintln!("[config] 写入内置模板失败（忽略，使用内存配置）：{e}"),
@@ -259,9 +254,21 @@ pub fn scheduler_config_with_overrides(
 /// 上下文/仓库会被冲掉。因此只在「该模型或该槽位还不存在」时写入，
 /// 已存在的一律保持用户版本。
 ///
+/// ## 过时内置 slot 清理
+///
+/// 历史版本中 `uncensored` 曾是 `qwen3.8-27b` 的内置 slot，后来拆成独立
+/// 模型 `qwen3.8-27b-uncensored`。旧配置里残留的 `uncensored` slot 会让
+/// `models list` 显示重复项，这里做一次性清理。
+///
+/// 清理条件（必须同时满足，避免误删用户自定义）：
+/// 1. slot 名为 `uncensored`；
+/// 2. 该 `(model, slot)` 不在当前 `BUILTIN_TEMPLATES` 中；
+/// 3. 正文包含旧内置模板的独有仓库指纹 `JonathanColetti/Qwen3.8-27B-Uncensored-GGUF`。
+///
 /// 返回是否发生了改动（true 表示需要落盘）。
 fn seed_builtin_templates(cfg: &mut mangosteen_core::config::Config) -> bool {
     let mut changed = false;
+    let legacy_fingerprint = "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF";
     for (model, slot, _display, text) in mangosteen_core::template::BUILTIN_TEMPLATES {
         let entry = cfg
             .model_whitelist
@@ -272,13 +279,65 @@ fn seed_builtin_templates(cfg: &mut mangosteen_core::config::Config) -> bool {
                 template: String::new(),
                 templates: Default::default(),
             });
-        // 只在缺失时插入：用户已定制的版本必须保留。
+        // 只在缺失或内容与内置不一致时刷新：用户已定制的版本必须保留，
+        // 但内置模板本身升级后（如 `template:` 显示名变更）需要自动同步。
         // 主段辅助字段（display_name/template）保持为空——空值不序列化，
         // 生成的配置只含 templates 段，展示端空时回落模型 ID。
-        if !entry.templates.contains_key(*slot) {
-            entry.templates.insert((*slot).to_string(), (*text).to_string());
-            changed = true;
+        match entry.templates.get(*slot) {
+            Some(existing) if existing == text => {}
+            Some(existing) => {
+                // 内容不同：若与旧内置指纹一致（或首行仍是旧显示名）则视为
+                // 内置残留，刷新为最新内置；否则视为用户定制，保留不动。
+                let stale_display = existing
+                    .lines()
+                    .next()
+                    .map(|l| l.trim() == "template: Uncensored")
+                    .unwrap_or(false);
+                if existing.contains(legacy_fingerprint) || stale_display {
+                    entry.templates.insert((*slot).to_string(), (*text).to_string());
+                    changed = true;
+                }
+            }
+            None => {
+                entry
+                    .templates
+                    .insert((*slot).to_string(), (*text).to_string());
+                changed = true;
+            }
         }
     }
+
+    // 清理过时内置 slot：只删「内容匹配旧内置指纹」的条目，
+    // 用户手动新增或修改过的同名 slot 不受影响。
+    let models_to_clean: Vec<String> = cfg.model_whitelist.keys().cloned().collect();
+    for model in models_to_clean {
+        let Some(entry) = cfg.model_whitelist.get_mut(&model) else {
+            continue;
+        };
+        let is_current_builtin = |m: &str, s: &str| {
+            mangosteen_core::template::BUILTIN_TEMPLATES
+                .iter()
+                .any(|(bm, bs, _, _)| *bm == m && *bs == s)
+        };
+        let stale_slots: Vec<String> = entry
+            .templates
+            .iter()
+            .filter(|(slot, text)| {
+                slot.as_str() == "uncensored"
+                    && !is_current_builtin(&model, slot)
+                    && text.contains(legacy_fingerprint)
+            })
+            .map(|(slot, _)| slot.clone())
+            .collect();
+        for slot in stale_slots {
+            entry.templates.remove(&slot);
+            changed = true;
+        }
+        // 模型下没有任何模板了就移除整个条目，避免空壳残留
+        if entry.templates.is_empty() {
+            cfg.model_whitelist.remove(&model);
+        }
+    }
+
     changed
 }

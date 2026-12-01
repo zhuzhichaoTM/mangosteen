@@ -815,9 +815,7 @@ mod tests {
             min_vram_bytes: 32 << 30, // 要求 32G，但候选只有 24G
             ..Default::default()
         };
-        let e = sel
-            .select_best(&cands, &HashMap::new(), &cons)
-            .unwrap_err();
+        let e = sel.select_best(&cands, &HashMap::new(), &cons).unwrap_err();
         assert!(matches!(&e, MnError::NoViableCandidate { .. }));
         assert!(e.is_retryable());
         assert!(e.to_string().contains("不满足约束"));

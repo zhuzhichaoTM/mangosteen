@@ -40,13 +40,11 @@
 
 use mangosteen_core::cloud::InstanceState;
 use mangosteen_core::config::SchedulerConfig;
-use mangosteen_core::estimate::{KvCacheType, Placement, ResourceEstimate};
+use mangosteen_core::estimate::{Placement, ResourceEstimate};
 use mangosteen_core::plan::{CloudPlan, ComputeOrigin, DeploymentPlan, LocalPlan};
 use mangosteen_core::policy::SelectionConstraints;
-use mangosteen_core::template::ModelDeploySpec;
 use mangosteen_core::{MnError, MnResult};
 
-use mangosteen_engine::builtin_plugin;
 
 use crate::assess::{Assessor, DeploymentRequest, Evaluated};
 
@@ -121,8 +119,6 @@ impl SchedulerOutcome {
 pub struct Scheduler {
     assessor: Assessor,
     config: SchedulerConfig,
-    /// 端口分配起始偏移（每次部署递增，避免重复绑定）
-    next_port_offset: std::sync::atomic::AtomicU32,
     /// 本地端口区间（含端点）
     ///
     /// 内部锁：Scheduler 被 Orchestrator 以 `&self` 共享，端口区间是
@@ -143,12 +139,9 @@ impl Scheduler {
         Self {
             assessor,
             config,
-            next_port_offset: std::sync::atomic::AtomicU32::new(0),
             local_ports: std::sync::Mutex::new((11_435, 11_999)),
             reserved: std::sync::Mutex::new(Vec::new()),
-            remote_workdir: std::sync::RwLock::new(
-                "/home/deploy/mangosteen".to_string(),
-            ),
+            remote_workdir: std::sync::RwLock::new("/home/deploy/mangosteen".to_string()),
         }
     }
 
@@ -185,77 +178,6 @@ impl Scheduler {
     /// 评估器引用。
     pub fn assessor(&self) -> &Assessor {
         &self.assessor
-    }
-
-    /// 分配一个本地端口（区间内轮转，跳过已预留与不可绑定的端口）。
-    ///
-    /// 区间耗尽时退回起点（此时部署会因端口占用失败并触发降级，
-    /// 但仍返回一个合法端口，让错误发生在启动阶段而非分配阶段）。
-    pub(crate) fn allocate_local_port(&self) -> u16 {
-        use std::sync::atomic::Ordering;
-        let reserved = self.reserved.lock().map(|v| v.clone()).unwrap_or_default();
-        let span = self.config_port_span().max(1);
-        let base = self.local_port_base();
-
-        // 优先从区间起点扫描，找最小可用端口（端口回收：已释放的端口优先复用）。
-        // 这样已释放端口（如 stop/失败后的 11435）不会被长期浪费，新部署
-        // 会优先复用较小的端口，避免端口号无端递增（11435→11441 等问题）。
-        //
-        // 「已释放」以台账为准：台账里已没有记录占用的端口，若仍被一条
-        // mangosteen 自己的 ssh 隧道监听（旧部署清理后网关进程里残留的
-        // 隧道），该端口照样算可用——后续 establish 会在该端口上清掉残留
-        // 隧道再绑定。否则会跳过 11435/11437 分到 11438，与用户预期
-        // （「最初就应该分到 11435」）不符。
-        let available = |port: u16| {
-            mangosteen_platform::process::is_port_bindable(port)
-                || mangosteen_provider::TunnelManager::is_stale_tunnel_port(port)
-        };
-        for i in 0..span {
-            let port = base + (i % span) as u16;
-            if reserved.contains(&port) {
-                continue;
-            }
-            if !available(port) {
-                continue;
-            }
-            if let Ok(mut v) = self.reserved.lock() {
-                if !v.contains(&port) {
-                    v.push(port);
-                }
-            }
-            return port;
-        }
-
-        // 区间耗尽，退回轮转（保持原有兜底行为）。
-        let start_offset = self.next_port_offset.fetch_add(1, Ordering::Relaxed);
-        for i in 0..span {
-            let port = base + ((start_offset.wrapping_add(i)) % span) as u16;
-            if reserved.contains(&port) {
-                continue;
-            }
-            if !available(port) {
-                continue;
-            }
-            if let Ok(mut v) = self.reserved.lock() {
-                if !v.contains(&port) {
-                    v.push(port);
-                }
-            }
-            return port;
-        }
-        base
-    }
-
-    fn local_port_base(&self) -> u16 {
-        // 端口区间由 local 配置给出；调度器只负责轮转
-        self.local_ports.lock().unwrap_or_else(|e| e.into_inner()).0
-    }
-
-    fn config_port_span(&self) -> u32 {
-        // 一次加锁取整个区间：Mutex 不可重入，同一表达式里 lock 两次
-        // 会同线程自锁死（第一个 guard 活到表达式结束）。
-        let (start, end) = *self.local_ports.lock().unwrap_or_else(|e| e.into_inner());
-        (end - start) as u32 + 1
     }
 
     /// 设置本地端口区间（链式，失败时返回错误）。
@@ -421,16 +343,17 @@ impl Scheduler {
             },
             |p| p.resource_estimate(&evaluated.spec, ctx, kv, batch),
         );
-        let (required_vram, required_memory, required_disk) =
-            (estimate.vram_bytes, estimate.memory_bytes, estimate.disk_bytes);
+        let (required_vram, required_memory, required_disk) = (
+            estimate.vram_bytes,
+            estimate.memory_bytes,
+            estimate.disk_bytes,
+        );
 
         let _constraints = SelectionConstraints {
             min_vram_bytes: required_vram,
             min_memory_bytes: required_memory,
             min_disk_bytes: required_disk,
-            max_price_per_hour: req
-                .max_price_per_hour
-                .or(self.config.max_price_per_hour),
+            max_price_per_hour: req.max_price_per_hour.or(self.config.max_price_per_hour),
             allowed_providers: Vec::new(),
             allowed_regions: Vec::new(),
             require_stock: self.config.require_stock,
@@ -445,7 +368,12 @@ impl Scheduler {
         let plugin = mangosteen_engine::builtin_plugin(plan_engine);
         let models_dir = plugin.map_or_else(
             || format!("{}/models", self.remote_workdir().trim_end_matches('/')),
-            |p| p.model_download_dir(self.remote_workdir().trim_end_matches('/'), &deploy_spec.extra_args),
+            |p| {
+                p.model_download_dir(
+                    self.remote_workdir().trim_end_matches('/'),
+                    &deploy_spec.extra_args,
+                )
+            },
         );
         let remote_file = deploy_spec.model_file.clone();
         let mmproj_file = deploy_spec
@@ -540,9 +468,7 @@ impl Scheduler {
                 .collect(),
             local_port: 0, // 部署时由 prepare_vendor_node / prepare_device_node 统一分配，避免重复分配导致端口跳变
             engine,
-            max_price_per_hour: req
-                .max_price_per_hour
-                .or(self.config.max_price_per_hour),
+            max_price_per_hour: req.max_price_per_hour.or(self.config.max_price_per_hour),
             // 主链路：**远端自己下载**。设备选云端时，下载就该发生在云端——
             // 不要求本地先下一份再传上去。地址由模板决定（仓库 + 文件名），
             // 保证「下到哪里」与「从哪下」始终一致。
@@ -649,9 +575,6 @@ impl Scheduler {
     }
 }
 
-
-
-
 /// 从最终下载地址提取模型文件名。
 pub(crate) fn download_file_name(url: &str) -> Option<String> {
     let raw = url
@@ -676,7 +599,7 @@ pub(crate) fn model_file_name(model: &str) -> String {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
                 c
             } else {
-                '-' 
+                '-'
             }
         })
         .collect();
@@ -689,7 +612,9 @@ pub(crate) fn model_file_name(model: &str) -> String {
 mod tests {
     use super::*;
     use crate::assess::ComputeTarget;
-    use mangosteen_core::estimate::{AssessRequest, Assessment, KvCacheType, ResourceEstimate, ResourceRequirement};
+    use mangosteen_core::estimate::{
+        AssessRequest, Assessment, KvCacheType, ResourceRequirement,
+    };
     use mangosteen_core::hardware::{Accelerator, AcceleratorVendor, HardwareProfile, HostProfile};
     use mangosteen_core::model::{ModelSpec, Quantization};
 
@@ -853,57 +778,6 @@ mod tests {
             }
             other => panic!("expected cloud, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn cloud_local_ports_rotate_across_decisions() {
-        let s = scheduler(24, 64);
-        let e = evaluated(spec_7b(), &s);
-        let req = DeploymentRequest::for_model("m").with_context(4096);
-        let mut ports = Vec::new();
-        for _ in 0..5 {
-            if let Decision::Cloud { plan, .. } = s.decide(&e, &req).unwrap() {
-                // decide 阶段 local_port=0，真正的端口分配由
-                // allocate_local_port() 完成；这里验证分配器轮转。
-                ports.push(s.allocate_local_port());
-            }
-        }
-        assert_eq!(ports.len(), 5);
-        // 严格递增即可，**不要求连续**：区间内的端口若被本机其它进程
-        // （或并行的其它测试）占住，分配器会跳过——那是正确行为。
-        assert!(
-            ports.windows(2).all(|w| w[1] > w[0]),
-            "连续分配应严格递增：{ports:?}"
-        );
-    }
-
-    /// 释放预留的端口，之后可被重新分配。
-    ///
-    /// 这条守护的是「部署被中止后端口能还回去」——若不还，
-    /// 反复「部署→停止」会一点点吃光区间，最终表现为
-    /// 「端口耗尽，部署失败」，而用户根本没跑过几个模型。
-    #[test]
-    fn released_port_becomes_allocatable_again() {
-        let s = scheduler(24, 64);
-        let span = (s.port_range_end() - s.port_range_start()) as usize + 1;
-
-        // 把区间里**每一个**端口都预留掉
-        for p in s.port_range_start()..=s.port_range_end() {
-            s.reserve_port(p);
-        }
-        // 全被预留时，分配器只能回退到区间起点（此时部署会因端口占用失败）
-        let starved = s.allocate_local_port();
-        assert_eq!(starved, s.port_range_start(), "区间耗尽时应回退到起点");
-
-        // 释放其中一个 → 必须能被分配出来
-        let target = s.port_range_start() + 7;
-        s.release_port(target);
-        let got = s.allocate_local_port();
-        assert_eq!(
-            got, target,
-            "释放后的端口 {target} 应可被再次分配（实际给了 {got}），\
-             区间跨度 {span}"
-        );
     }
 
     #[test]
@@ -1133,9 +1007,10 @@ mod tests {
             max_price_per_hour: None,
             download_sha256: None,
             tls_cert_path: None,
-        
+
             engine_name: None,
-            engine_download_url: None,};
+            engine_download_url: None,
+        };
         Scheduler::apply_selection(&mut plan, "autodl", "s1", "RTX 4090", 24 << 30);
         assert_eq!(plan.provider, "autodl");
         assert_eq!(plan.gpu_model, "RTX 4090");
@@ -1145,7 +1020,7 @@ mod tests {
     #[test]
     fn port_range_validation() {
         let a = Assessor::new(hw(24, 64));
-        let mut s = Scheduler::new(a, SchedulerConfig::default());
+        let s = Scheduler::new(a, SchedulerConfig::default());
         assert!(s.set_port_range(11600, 11500).is_err());
         assert!(s.set_port_range(11500, 11500).is_err());
         assert!(s.set_port_range(80, 90).is_err(), "特权端口必须拒绝");
@@ -1316,7 +1191,7 @@ mod tests {
         // sha256 字段能正确流入 ModelDeploySpec。
         use mangosteen_core::template::resolve;
         const STRATA_WITH_SHA: &str = r#"template: default
-model_id: qwen3.8-flash-next-125b-iq2xs
+model_id: qwen3.8-flash-next-125b
 engine: strata
 source: https://hf-mirror.com/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
 framework: strata
@@ -1326,10 +1201,7 @@ sha256: abc123def456
 family: qwen
 model_quant: IQ2_XS
 context: 65536"#;
-        let spec = resolve("qwen3.8-flash-next-125b-iq2xs", STRATA_WITH_SHA).unwrap();
+        let spec = resolve("qwen3.8-flash-next-125b", STRATA_WITH_SHA).unwrap();
         assert_eq!(spec.sha256.as_deref(), Some("abc123def456"));
     }
 }
-
-
-

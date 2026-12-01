@@ -20,14 +20,7 @@ use crate::commands::{build_gateway, reject_unknown_options};
 use crate::output;
 
 /// 允许的选项。
-const ALLOWED: &[&str] = &[
-    "config",
-    "json",
-    "quiet",
-    "force",
-    "slot",
-    "file",
-];
+const ALLOWED: &[&str] = &["config", "json", "quiet", "force", "slot", "file"];
 
 /// 入口。
 pub fn run(args: Args) -> MnResult<i32> {
@@ -114,8 +107,16 @@ fn list(args: Args) -> MnResult<i32> {
     println!();
 
     for (model, wl) in &cfg.model_whitelist {
-        let display = if wl.display_name.is_empty() { model.as_str() } else { wl.display_name.as_str() };
-        println!("  {} ({})", output::paint(model, output::Color::Cyan), display);
+        let display = if wl.display_name.is_empty() {
+            model.as_str()
+        } else {
+            wl.display_name.as_str()
+        };
+        println!(
+            "  {} ({})",
+            output::paint(model, output::Color::Cyan),
+            display
+        );
         for (slot, text) in &wl.templates {
             let builtin = mangosteen_core::template::BUILTIN_TEMPLATES
                 .iter()
@@ -127,41 +128,47 @@ fn list(args: Args) -> MnResult<i32> {
         println!();
     }
 
-    println!("{}", output::dim("用 `mangosteen models show <模型> --slot <槽位>` 查看模板详情"));
-    println!("{}", output::dim("用 `mangosteen models add <模型> --slot <槽位> --file <文件>` 新增/更新模板"));
-    println!("{}", output::dim("用 `mangosteen models remove <模型> --slot <槽位>` 删除自定义模板"));
+    println!(
+        "{}",
+        output::dim("用 `mangosteen models show <模型> --slot <槽位>` 查看模板详情")
+    );
+    println!(
+        "{}",
+        output::dim("用 `mangosteen models add <模型> --slot <槽位> --file <文件>` 新增/更新模板")
+    );
+    println!(
+        "{}",
+        output::dim("用 `mangosteen models remove <模型> --slot <槽位>` 删除自定义模板")
+    );
 
     Ok(0)
 }
 
 /// `models add` - 新增或更新一个配置模板。
 fn add(args: Args) -> MnResult<i32> {
-    let model = args
-        .pos(2)
-        .map(|s| s.to_string())
-        .ok_or_else(|| mangosteen_core::MnError::bad_request(
-            "缺少模型参数。用法：mangosteen models add <模型> --slot <槽位> --file <文件>"
-        ))?;
+    let model = args.pos(2).map(|s| s.to_string()).ok_or_else(|| {
+        mangosteen_core::MnError::bad_request(
+            "缺少模型参数。用法：mangosteen models add <模型> --slot <槽位> --file <文件>",
+        )
+    })?;
 
     let slot = args
         .get("slot")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| mangosteen_core::MnError::bad_request(
-            "缺少 --slot 参数（配置模板名，如 default / uncensored）"
-        ))?;
+        .ok_or_else(|| {
+            mangosteen_core::MnError::bad_request(
+                "缺少 --slot 参数（配置模板名，如 default / custom）",
+            )
+        })?;
 
     let file_path = args
         .get("file")
         .map(std::path::PathBuf::from)
-        .ok_or_else(|| mangosteen_core::MnError::bad_request(
-            "缺少 --file 参数（模板文件路径）"
-        ))?;
+        .ok_or_else(|| mangosteen_core::MnError::bad_request("缺少 --file 参数（模板文件路径）"))?;
 
     let text = std::fs::read_to_string(&file_path)
-        .map_err(|e| mangosteen_core::MnError::bad_request(
-            format!("读取文件失败：{e}")
-        ))?;
+        .map_err(|e| mangosteen_core::MnError::bad_request(format!("读取文件失败：{e}")))?;
 
     if text.trim().is_empty() {
         return Err(mangosteen_core::MnError::bad_request("模板文件内容为空"));
@@ -176,9 +183,9 @@ fn add(args: Args) -> MnResult<i32> {
         .iter()
         .any(|(m, s, _, _)| m.eq_ignore_ascii_case(&model) && *s == slot);
     if is_builtin && !args.has("force") {
-        return Err(mangosteen_core::MnError::bad_request(
-            format!("模板 `{slot}` 是内置模板，不能覆盖。如要修改，请用 --force 强制覆盖，或换一个槽位名")
-        ));
+        return Err(mangosteen_core::MnError::bad_request(format!(
+            "模板 `{slot}` 是内置模板，不能覆盖。如要修改，请用 --force 强制覆盖，或换一个槽位名"
+        )));
     }
 
     // 保存到配置
@@ -187,24 +194,20 @@ fn add(args: Args) -> MnResult<i32> {
         (gw.config().as_ref().clone(), gw.config_store())
     };
 
-    let entry = cfg
-        .model_whitelist
-        .entry(model.clone())
-        .or_insert_with(|| mangosteen_core::config::WhitelistedModel {
+    let entry = cfg.model_whitelist.entry(model.clone()).or_insert_with(|| {
+        mangosteen_core::config::WhitelistedModel {
             display_name: model.clone(),
             source_spec: String::new(),
             template: slot.clone(),
             templates: Default::default(),
-        });
+        }
+    });
     entry.templates.insert(slot.clone(), text.clone());
 
     cfg.validate()?;
     store.save(&cfg)?;
 
-    output::print_success(&format!(
-        "模板已保存：{} / {}",
-        model, slot
-    ));
+    output::print_success(&format!("模板已保存：{} / {}", model, slot));
     println!();
     println!("{}", output::bold("解析摘要"));
     if let Ok(spec) = mangosteen_core::template::resolve(&model, &text) {
@@ -228,29 +231,26 @@ fn add(args: Args) -> MnResult<i32> {
 
 /// `models remove` - 删除一个自定义配置模板。
 fn remove(args: Args) -> MnResult<i32> {
-    let model = args
-        .pos(2)
-        .map(|s| s.to_string())
-        .ok_or_else(|| mangosteen_core::MnError::bad_request(
-            "缺少模型参数。用法：mangosteen models remove <模型> --slot <槽位>"
-        ))?;
+    let model = args.pos(2).map(|s| s.to_string()).ok_or_else(|| {
+        mangosteen_core::MnError::bad_request(
+            "缺少模型参数。用法：mangosteen models remove <模型> --slot <槽位>",
+        )
+    })?;
 
     let slot = args
         .get("slot")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| mangosteen_core::MnError::bad_request(
-            "缺少 --slot 参数（配置模板名）"
-        ))?;
+        .ok_or_else(|| mangosteen_core::MnError::bad_request("缺少 --slot 参数（配置模板名）"))?;
 
     // 检查是否是内置模板
     let is_builtin = mangosteen_core::template::BUILTIN_TEMPLATES
         .iter()
         .any(|(m, s, _, _)| m.eq_ignore_ascii_case(&model) && *s == slot);
     if is_builtin && !args.has("force") {
-        return Err(mangosteen_core::MnError::bad_request(
-            format!("`{slot}` 是内置模板，不能删除。如要删除，请用 --force 强制删除")
-        ));
+        return Err(mangosteen_core::MnError::bad_request(format!(
+            "`{slot}` 是内置模板，不能删除。如要删除，请用 --force 强制删除"
+        )));
     }
 
     let (mut cfg, store) = {
@@ -259,57 +259,51 @@ fn remove(args: Args) -> MnResult<i32> {
     };
 
     let Some(wl) = cfg.model_whitelist.get_mut(&model) else {
-        return Err(mangosteen_core::MnError::bad_request(
-            format!("模型 `{model}` 不存在")
-        ));
+        return Err(mangosteen_core::MnError::bad_request(format!(
+            "模型 `{model}` 不存在"
+        )));
     };
 
     if wl.templates.remove(&slot).is_none() {
-        return Err(mangosteen_core::MnError::bad_request(
-            format!("模型 `{model}` 下没有模板 `{slot}`")
-        ));
+        return Err(mangosteen_core::MnError::bad_request(format!(
+            "模型 `{model}` 下没有模板 `{slot}`"
+        )));
     }
 
     store.save(&cfg)?;
 
-    output::print_success(&format!(
-        "模板已删除：{} / {}",
-        model, slot
-    ));
+    output::print_success(&format!("模板已删除：{} / {}", model, slot));
 
     Ok(0)
 }
 
 /// `models show` - 显示指定模板的正文和解析摘要。
 fn show(args: Args) -> MnResult<i32> {
-    let model = args
-        .pos(2)
-        .map(|s| s.to_string())
-        .ok_or_else(|| mangosteen_core::MnError::bad_request(
-            "缺少模型参数。用法：mangosteen models show <模型> --slot <槽位>"
-        ))?;
+    let model = args.pos(2).map(|s| s.to_string()).ok_or_else(|| {
+        mangosteen_core::MnError::bad_request(
+            "缺少模型参数。用法：mangosteen models show <模型> --slot <槽位>",
+        )
+    })?;
 
     let slot = args
         .get("slot")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| mangosteen_core::MnError::bad_request(
-            "缺少 --slot 参数（配置模板名）"
-        ))?;
+        .ok_or_else(|| mangosteen_core::MnError::bad_request("缺少 --slot 参数（配置模板名）"))?;
 
     let gw = build_gateway(&args)?;
     let cfg = gw.config();
 
     let Some(wl) = cfg.model_whitelist.get(&model) else {
-        return Err(mangosteen_core::MnError::bad_request(
-            format!("模型 `{model}` 不存在")
-        ));
+        return Err(mangosteen_core::MnError::bad_request(format!(
+            "模型 `{model}` 不存在"
+        )));
     };
 
     let Some(text) = wl.templates.get(&slot) else {
-        return Err(mangosteen_core::MnError::bad_request(
-            format!("模型 `{model}` 下没有模板 `{slot}`")
-        ));
+        return Err(mangosteen_core::MnError::bad_request(format!(
+            "模型 `{model}` 下没有模板 `{slot}`"
+        )));
     };
 
     let is_builtin = mangosteen_core::template::BUILTIN_TEMPLATES
@@ -342,9 +336,23 @@ fn show(args: Args) -> MnResult<i32> {
         return Ok(0);
     }
 
-    let display = if wl.display_name.is_empty() { model.as_str() } else { wl.display_name.as_str() };
-    println!("{}", output::bold(&format!("模型：{} ({})", model, display)));
-    println!("{}", output::bold(&format!("槽位：{} [{}]", slot, if is_builtin { "内置" } else { "自定义" })));
+    let display = if wl.display_name.is_empty() {
+        model.as_str()
+    } else {
+        wl.display_name.as_str()
+    };
+    println!(
+        "{}",
+        output::bold(&format!("模型：{} ({})", model, display))
+    );
+    println!(
+        "{}",
+        output::bold(&format!(
+            "槽位：{} [{}]",
+            slot,
+            if is_builtin { "内置" } else { "自定义" }
+        ))
+    );
     println!();
     println!("{}", output::bold("模板正文"));
     println!("{}", text);
@@ -367,7 +375,9 @@ fn show(args: Args) -> MnResult<i32> {
             }
         }
         Err(e) => {
-            output::print_error(&mangosteen_core::MnError::bad_request(format!("解析失败：{e}")));
+            output::print_error(&mangosteen_core::MnError::bad_request(format!(
+                "解析失败：{e}"
+            )));
         }
     }
 
@@ -395,19 +405,23 @@ fn print_models_help() {
     println!("模板是部署的唯一真源：下哪个仓库的哪个文件、用什么参数启动，全部由它决定。");
     println!();
     println!("{}", output::bold("子命令"));
-    println!("  {:<w$}  {}", "list", "列出全部模型的配置模板", w = 12);
-    println!("  {:<w$}  {}", "add", "新增或更新一个配置模板", w = 12);
-    println!("  {:<w$}  {}", "remove", "删除一个自定义配置模板", w = 12);
-    println!("  {:<w$}  {}", "show", "显示指定模板的正文和解析摘要", w = 12);
+    println!("  {:<w$}  列出全部模型的配置模板", "list", w = 12);
+    println!("  {:<w$}  新增或更新一个配置模板", "add", w = 12);
+    println!("  {:<w$}  删除一个自定义配置模板", "remove", w = 12);
+    println!(
+        "  {:<w$}  显示指定模板的正文和解析摘要",
+        "show",
+        w = 12
+    );
     println!();
     println!("{}", output::bold("全局选项"));
-    println!("  {:<w$}  {}", "--config <path>", "指定配置文件", w = 22);
-    println!("  {:<w$}  {}", "--json", "以 JSON 格式输出", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner", w = 22);
+    println!("  {:<w$}  指定配置文件", "--config <path>", w = 22);
+    println!("  {:<w$}  以 JSON 格式输出", "--json", w = 22);
+    println!("  {:<w$}  抑制 banner", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen models list");
-    println!("  mangosteen models show qwen3.8-27b --slot uncensored");
+    println!("  mangosteen models show qwen3.8-27b-uncensored --slot default");
     println!("  mangosteen models add qwen3.8-27b --slot custom --file ./my-template.yaml");
     println!("  mangosteen models remove qwen3.8-27b --slot custom");
     println!();
@@ -420,7 +434,7 @@ fn print_models_list_help() {
     println!("列出全部模型的配置模板。");
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--json", "以 JSON 格式输出", w = 12);
+    println!("  {:<w$}  以 JSON 格式输出", "--json", w = 12);
     println!();
     println!("示例：mangosteen models list");
 }
@@ -431,12 +445,24 @@ fn print_models_add_help() {
     println!("新增或更新一个配置模板。");
     println!();
     println!("{}", output::bold("位置参数"));
-    println!("  {:<w$}  {}", "<模型>", "模型名称（如 qwen3.8-27b）", w = 12);
+    println!(
+        "  {:<w$}  模型名称（如 qwen3.8-27b）",
+        "<模型>",
+        w = 12
+    );
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--slot <槽位>", "配置模板名（如 default / uncensored / custom）", w = 16);
-    println!("  {:<w$}  {}", "--file <文件>", "模板文件路径（YAML 格式）", w = 16);
-    println!("  {:<w$}  {}", "--force", "强制覆盖内置模板", w = 16);
+    println!(
+        "  {:<w$}  配置模板名（如 default / custom）",
+        "--slot <槽位>",
+        w = 16
+    );
+    println!(
+        "  {:<w$}  模板文件路径（YAML 格式）",
+        "--file <文件>",
+        w = 16
+    );
+    println!("  {:<w$}  强制覆盖内置模板", "--force", w = 16);
     println!();
     println!("示例：mangosteen models add qwen3.8-27b --slot custom --file ./my-template.yaml");
 }
@@ -447,11 +473,11 @@ fn print_models_remove_help() {
     println!("删除一个自定义配置模板。");
     println!();
     println!("{}", output::bold("位置参数"));
-    println!("  {:<w$}  {}", "<模型>", "模型名称", w = 12);
+    println!("  {:<w$}  模型名称", "<模型>", w = 12);
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--slot <槽位>", "配置模板名", w = 16);
-    println!("  {:<w$}  {}", "--force", "强制删除内置模板", w = 16);
+    println!("  {:<w$}  配置模板名", "--slot <槽位>", w = 16);
+    println!("  {:<w$}  强制删除内置模板", "--force", w = 16);
     println!();
     println!("示例：mangosteen models remove qwen3.8-27b --slot custom");
 }
@@ -462,11 +488,11 @@ fn print_models_show_help() {
     println!("显示指定模板的正文和解析摘要。");
     println!();
     println!("{}", output::bold("位置参数"));
-    println!("  {:<w$}  {}", "<模型>", "模型名称", w = 12);
+    println!("  {:<w$}  模型名称", "<模型>", w = 12);
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--slot <槽位>", "配置模板名", w = 16);
-    println!("  {:<w$}  {}", "--json", "以 JSON 格式输出", w = 16);
+    println!("  {:<w$}  配置模板名", "--slot <槽位>", w = 16);
+    println!("  {:<w$}  以 JSON 格式输出", "--json", w = 16);
     println!();
-    println!("示例：mangosteen models show qwen3.8-27b --slot uncensored");
+    println!("示例：mangosteen models show qwen3.8-27b-uncensored --slot default");
 }

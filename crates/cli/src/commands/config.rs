@@ -10,11 +10,8 @@
 use mangosteen_core::MnResult;
 
 use crate::cli::Args;
-use crate::commands::{load_config, reject_unknown_options};
+use crate::commands::load_config;
 use crate::output;
-
-/// 允许的选项。
-const ALLOWED: &[&str] = &["config", "json", "force", "quiet"];
 
 /// 入口。
 pub fn run(args: Args) -> MnResult<i32> {
@@ -291,15 +288,23 @@ fn print_config_help() {
     println!("配置管理。");
     println!();
     println!("{}", output::bold("子命令"));
-    println!("  {:<w$}  {}", "show", "显示当前完整配置", w = 18);
-    println!("  {:<w$}  {}", "init", "初始化默认配置文件", w = 18);
-    println!("  {:<w$}  {}", "path", "显示配置文件所在路径", w = 18);
+    println!("  {:<w$}  显示当前完整配置", "show", w = 18);
+    println!("  {:<w$}  初始化默认配置文件", "init", w = 18);
+    println!("  {:<w$}  显示配置文件所在路径", "path", w = 18);
     println!();
     println!("{}", output::bold("全局选项"));
-    println!("  {:<w$}  {}", "--config <path>", "指定配置文件", w = 22);
-    println!("  {:<w$}  {}", "--json", "以 JSON 输出（便于脚本处理）", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
-    println!("  {:<w$}  {}", "--force", "强制覆盖已存在的配置文件", w = 22);
+    println!("  {:<w$}  指定配置文件", "--config <path>", w = 22);
+    println!(
+        "  {:<w$}  以 JSON 输出（便于脚本处理）",
+        "--json",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
+    println!(
+        "  {:<w$}  强制覆盖已存在的配置文件",
+        "--force",
+        w = 22
+    );
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen config show");
@@ -316,8 +321,12 @@ fn print_config_show_help() {
     println!("显示当前完整配置。");
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--json", "以 JSON 输出（便于脚本处理）", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
+    println!(
+        "  {:<w$}  以 JSON 输出（便于脚本处理）",
+        "--json",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen config show");
@@ -333,8 +342,12 @@ fn print_config_init_help() {
     println!("初始化默认配置文件。");
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--force", "强制覆盖已存在的配置文件", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
+    println!(
+        "  {:<w$}  强制覆盖已存在的配置文件",
+        "--force",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen config init");
@@ -350,62 +363,17 @@ fn print_config_path_help() {
     println!("显示配置文件所在路径。");
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--json", "以 JSON 输出（便于脚本处理）", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
+    println!(
+        "  {:<w$}  以 JSON 输出（便于脚本处理）",
+        "--json",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen config path");
     println!();
     println!("更多信息：docs/USAGE.md");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unknown_subcommand_is_actionable() {
-        let a = crate::cli::parse_args(&["config".to_string(), "nope".to_string()]).unwrap();
-        let e = run(a).unwrap_err();
-        assert!(e.to_string().contains("config nope"));
-        assert!(e.to_string().contains("show"));
-    }
-
-    #[test]
-    fn opt_num_formats() {
-        assert_eq!(opt_num(None::<f64>), "不限");
-        assert_eq!(opt_num(Some(2.5f64)), "2.5");
-    }
-
-    #[test]
-    fn rejects_unknown_option() {
-        let a =
-            crate::cli::parse_args(&["config".to_string(), "show".to_string(), "--xx".to_string()]);
-        // --xx 会被当成带值选项且缺值 → 解析报错；否则 reject 报错
-        assert!(a.is_err() || run(a.unwrap()).is_err());
-    }
-
-    /// 已删除的子命令传入应报未知子命令（不静默执行）。
-    #[test]
-    fn removed_subcommands_are_rejected() {
-        for sub in ["validate", "reset-templates"] {
-            let a =
-                crate::cli::parse_args(&["config".to_string(), sub.to_string()]).unwrap();
-            let e = run(a).unwrap_err();
-            assert!(e.to_string().contains("未知子命令"), "{sub} 未被拦截：{e}");
-            assert!(e.to_string().contains("show"), "提示未列出可用命令：{e}");
-        }
-    }
-
-    /// 未知子命令的提示必须列出当前可用命令，避免用户以为它不存在。
-    #[test]
-    fn unknown_subcommand_lists_current_commands() {
-        let a = crate::cli::parse_args(&["config".to_string(), "nope".to_string()]).unwrap();
-        let msg = run(a).unwrap_err().to_string();
-        assert!(msg.contains("show"), "提示未列出命令：{msg}");
-        assert!(msg.contains("init"), "提示未列出命令：{msg}");
-        assert!(msg.contains("path"), "提示未列出命令：{msg}");
-    }
 }
 
 // ==================== P0-1/P0-2 密钥生命周期（2026-11-19） ====================
@@ -419,7 +387,10 @@ fn backup_keys(args: Args) -> MnResult<i32> {
         println!("用法：mangosteen config backup-keys");
         println!();
         let dir = mangosteen_platform::paths::config_dir(&mangosteen_platform::paths::real_env);
-        println!("备份本地密钥文件（gateway.key / ssh_known_hosts）到 {}。", dir.join("backups").display());
+        println!(
+            "备份本地密钥文件（gateway.key / ssh_known_hosts）到 {}。",
+            dir.join("backups").display()
+        );
         println!("密钥文件损坏/误删时可用备份恢复。已有备份不覆盖。");
         return Ok(0);
     }
@@ -496,13 +467,11 @@ fn rotate_gateway_key(args: Args) -> MnResult<i32> {
 
     // 原子写：临时文件 → rename（避免写一半崩溃损坏 key）
     let tmp = dir.join("gateway.key.tmp");
-    std::fs::write(&tmp, strong.as_bytes()).map_err(|e| {
-        mangosteen_core::MnError::io(format!("写入 {}", tmp.display()), &e)
-    })?;
+    std::fs::write(&tmp, strong.as_bytes())
+        .map_err(|e| mangosteen_core::MnError::io(format!("写入 {}", tmp.display()), &e))?;
     mangosteen_platform::fs::set_private_permissions(&tmp)?;
-    std::fs::rename(&tmp, &key_path).map_err(|e| {
-        mangosteen_core::MnError::io(format!("替换 {}", key_path.display()), &e)
-    })?;
+    std::fs::rename(&tmp, &key_path)
+        .map_err(|e| mangosteen_core::MnError::io(format!("替换 {}", key_path.display()), &e))?;
 
     mangosteen_platform::fs::audit_critical(&format!(
         "gateway-key-rotated {}",
@@ -541,10 +510,57 @@ fn reset_host_keys(args: Args) -> MnResult<i32> {
         mangosteen_core::MnError::io(format!("备份 {} → {}", kh.display(), bak.display()), &e)
     })?;
     mangosteen_platform::fs::set_private_permissions(&bak)?;
-    std::fs::remove_file(&kh).map_err(|e| {
-        mangosteen_core::MnError::io(format!("删除 {}", kh.display()), &e)
-    })?;
+    std::fs::remove_file(&kh)
+        .map_err(|e| mangosteen_core::MnError::io(format!("删除 {}", kh.display()), &e))?;
     println!("✓ ssh_known_hosts 已备份到 {} 并清空。", bak.display());
     println!("  下次部署将重新 keyscan 并钉扎实例指纹。");
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_subcommand_is_actionable() {
+        let a = crate::cli::parse_args(&["config".to_string(), "nope".to_string()]).unwrap();
+        let e = run(a).unwrap_err();
+        assert!(e.to_string().contains("config nope"));
+        assert!(e.to_string().contains("show"));
+    }
+
+    #[test]
+    fn opt_num_formats() {
+        assert_eq!(opt_num(None::<f64>), "不限");
+        assert_eq!(opt_num(Some(2.5f64)), "2.5");
+    }
+
+    #[test]
+    fn rejects_unknown_option() {
+        let a =
+            crate::cli::parse_args(&["config".to_string(), "show".to_string(), "--xx".to_string()]);
+        // --xx 会被当成带值选项且缺值 → 解析报错；否则 reject 报错
+        assert!(a.is_err() || run(a.unwrap()).is_err());
+    }
+
+    /// 已删除的子命令传入应报未知子命令（不静默执行）。
+    #[test]
+    fn removed_subcommands_are_rejected() {
+        for sub in ["validate", "reset-templates"] {
+            let a = crate::cli::parse_args(&["config".to_string(), sub.to_string()]).unwrap();
+            let e = run(a).unwrap_err();
+            assert!(e.to_string().contains("未知子命令"), "{sub} 未被拦截：{e}");
+            assert!(e.to_string().contains("show"), "提示未列出可用命令：{e}");
+        }
+    }
+
+    /// 未知子命令的提示必须列出当前可用命令，避免用户以为它不存在。
+    #[test]
+    fn unknown_subcommand_lists_current_commands() {
+        let a = crate::cli::parse_args(&["config".to_string(), "nope".to_string()]).unwrap();
+        let msg = run(a).unwrap_err().to_string();
+        assert!(msg.contains("show"), "提示未列出命令：{msg}");
+        assert!(msg.contains("init"), "提示未列出命令：{msg}");
+        assert!(msg.contains("path"), "提示未列出命令：{msg}");
+    }
 }

@@ -156,7 +156,8 @@ impl GatewayServer {
                     .and_then(|s| s.rsplit_once(':'))
                     .map(|(_, p)| p)
                 {
-                    cmd.arg("--resolve").arg(format!("llama-server:{port}:127.0.0.1"));
+                    cmd.arg("--resolve")
+                        .arg(format!("llama-server:{port}:127.0.0.1"));
                 }
             } else {
                 cmd.arg("--insecure");
@@ -430,6 +431,4 @@ mod stream_tests {
             "chunked 帧格式错误：{got:?}"
         );
     }
-
-
 }

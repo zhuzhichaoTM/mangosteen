@@ -1,7 +1,7 @@
 //! 内置模型模板：QWEN38_27B_UNCENSORED（独立文件，模型通过文件隔离）。
 
 /// 模板正文（唯一真源）。
-pub const TEMPLATE: &str = r#"template: Uncensored
+pub const TEMPLATE: &str = r#"template: default
 model_id: qwen3.8-27b-uncensored
 source: https://hf-mirror.com/
 repository: JonathanColetti/Qwen3.8-27B-Uncensored-GGUF
@@ -36,9 +36,9 @@ alias: qwen3.8-27b-uncensored
 /// 模型标识（与部署页下拉框一致）。
 pub const MODEL_ID: &str = "qwen3.8-27b-uncensored";
 /// 模板槽位。
-pub const SLOT: &str = "uncensored";
-/// 展示名。
-pub const DISPLAY: &str = "Uncensored";
+pub const SLOT: &str = "default";
+/// 展示名（与模板正文首行 `template:` 一致）。
+pub const DISPLAY: &str = "default";
 /// 该模型全部下载文件的 SHA256（(文件名小写, 哈希)），供 `builtin_file_sha256` 聚合。
 pub const HASHES: &[(&str, &str)] = &[
     ("qwen3.8-27b-uncensored-q4_k_m.gguf", "4c5e2db039e9325ac7724c8846c71356a24ad1cdfa28002d73ecb6be645f9675"),

@@ -117,13 +117,25 @@ fn print_stop_help() {
     println!("停止部署并释放云端资源。");
     println!();
     println!("{}", output::bold("位置参数"));
-    println!("  {:<w$}  {}", "<部署ID>", "要停止的部署 ID（可用 `mangosteen status` 查看）", w = 22);
+    println!(
+        "  {:<w$}  要停止的部署 ID（可用 `mangosteen status` 查看）",
+        "<部署ID>",
+        w = 22
+    );
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--all", "停止全部活跃部署", w = 22);
-    println!("  {:<w$}  {}", "--yes", "免确认直接执行（与 --all 配合使用）", w = 22);
-    println!("  {:<w$}  {}", "--json", "以 JSON 输出（便于脚本处理）", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
+    println!("  {:<w$}  停止全部活跃部署", "--all", w = 22);
+    println!(
+        "  {:<w$}  免确认直接执行（与 --all 配合使用）",
+        "--yes",
+        w = 22
+    );
+    println!(
+        "  {:<w$}  以 JSON 输出（便于脚本处理）",
+        "--json",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen stop dep-1a1c8xxxx --yes");

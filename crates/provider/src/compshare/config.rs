@@ -466,12 +466,18 @@ mod tests {
         let mut o = opts(&base);
         o.insert("cpu_platform".into(), "Arm/Auto".into());
         let c = CompshareConfig::from_options(&o).unwrap();
-        assert!(c.validate().is_err(), "非法 cpu_platform 应被 validate 拒绝");
+        assert!(
+            c.validate().is_err(),
+            "非法 cpu_platform 应被 validate 拒绝"
+        );
 
         let mut o = opts(&base);
         o.insert("machine_type".into(), "C".into());
         let c = CompshareConfig::from_options(&o).unwrap();
-        assert!(c.validate().is_err(), "非法 machine_type 应被 validate 拒绝");
+        assert!(
+            c.validate().is_err(),
+            "非法 machine_type 应被 validate 拒绝"
+        );
     }
 
     #[test]
@@ -498,9 +504,8 @@ mod tests {
         ] {
             let mut o = opts(&[("image_id", "img-1")]);
             o.insert(k.to_string(), v.to_string());
-            let c = CompshareConfig::from_options(&o).unwrap_or_else(|e| {
-                panic!("{k}={v} 应在 validate 拒绝而非解析失败：{e}")
-            });
+            let c = CompshareConfig::from_options(&o)
+                .unwrap_or_else(|e| panic!("{k}={v} 应在 validate 拒绝而非解析失败：{e}"));
             assert!(c.validate().is_err(), "应拒绝 {k}={v}");
         }
     }

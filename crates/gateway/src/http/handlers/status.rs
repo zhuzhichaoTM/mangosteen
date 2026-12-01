@@ -53,7 +53,11 @@ impl GatewayServer {
         // 可对话模型。只读台账（list_active 不触发厂商网络）。
         if let Ok(recs) = gw.state().list_active() {
             for r in recs {
-                let id = mangosteen_core::model::ModelEntry::derive_id(&r.plan.model.name, r.plan.model.quant, r.plan.model.alias.as_deref());
+                let id = mangosteen_core::model::ModelEntry::derive_id(
+                    &r.plan.model.name,
+                    r.plan.model.quant,
+                    r.plan.model.alias.as_deref(),
+                );
                 if !entries.iter().any(|(eid, _)| eid == &id) {
                     let owner = if r.plan.cloud.is_some() {
                         "cloud"
@@ -187,7 +191,8 @@ impl GatewayServer {
         // 各活跃部署的进程资源占用
         let deps = {
             let gw = self.gateway.as_ref();
-            let models_dir = mangosteen_platform::paths::models_dir(&mangosteen_platform::paths::real_env);
+            let models_dir =
+                mangosteen_platform::paths::models_dir(&mangosteen_platform::paths::real_env);
             gw.list_deployments()
                 .unwrap_or_default()
                 .into_iter()
@@ -214,7 +219,8 @@ impl GatewayServer {
         let hardware = {
             let gw = self.gateway.as_ref();
             let hw = gw.assessor().hardware().clone();
-            let models_dir = mangosteen_platform::paths::models_dir(&mangosteen_platform::paths::real_env);
+            let models_dir =
+                mangosteen_platform::paths::models_dir(&mangosteen_platform::paths::real_env);
             (hw, models_dir)
         };
 

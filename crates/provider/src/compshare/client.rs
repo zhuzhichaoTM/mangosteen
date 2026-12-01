@@ -1440,8 +1440,8 @@ mod tests {
 
         // 对照：错误口径（逗号分隔 / JSON 字面量）必须得到不同结果，
         // 否则上面的断言无法证明「拼接方式」被正确实现
-        let alt1 = got.clone();
-        let mut wrong = fields.clone();
+        let alt1 = got;
+        let mut wrong = fields;
         wrong.insert(
             "UHostIds".to_string(),
             serde_json::Value::String("u-1,u-2".to_string()),

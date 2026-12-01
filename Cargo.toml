@@ -13,6 +13,73 @@ members = [
     "crates/cli",
 ]
 
+[workspace.lints.rust]
+# 编译期告警看护：把常见告警提升为错误，确保编译/测试/CI 过程零告警。
+# 覆盖 lib、bin、test、example 全部目标（lints 对整 crate 生效，不区分 cfg(test)）。
+unused_imports = "deny"
+unused_variables = "deny"
+unused_mut = "deny"
+unused_assignments = "deny"
+unused_must_use = "deny"
+dead_code = "deny"
+unreachable_patterns = "deny"
+unused_doc_comments = "deny"
+unused_import_braces = "deny"
+unused_lifetimes = "deny"
+unused_macros = "deny"
+unused_parens = "deny"
+
+[workspace.lints.clippy]
+# Clippy 看护：分两层——
+#   1. 零误报层（deny）：当前代码库零触发，且能捕获真实 bug
+#      （UB / 无限循环 / 逻辑错误 / IO 不完整等）。
+#   2. 低误报层（warn）：有少量触发或场景复杂，但仍有价值，
+#      保持 warn 让 CI 可见但不阻塞。
+#
+# 真正误报多的风格类 lint（redundant_clone / float_cmp /
+# redundant_type_annotations / too_many_arguments 等）不强制——
+# 它们误报多、可读性取舍因人而异，强制会引入噪音。
+# 需要时用 `cargo clippy -- -W clippy::<name>` 单独开启。
+
+# ---- 零误报层：当前代码零触发 ----
+clone_on_copy = "deny"
+needless_return = "deny"
+no_effect = "deny"
+unnecessary_cast = "deny"
+unnecessary_operation = "deny"
+if_same_then_else = "deny"
+let_unit_value = "deny"
+unused_unit = "deny"
+debug_assert_with_mut_call = "deny"
+fn_to_numeric_cast_any = "deny"
+absurd_extreme_comparisons = "deny"
+eq_op = "deny"
+erasing_op = "deny"
+identity_op = "deny"
+misrefactored_assign_op = "deny"
+precedence = "deny"
+unchecked_time_subtraction = "deny"
+
+# ---- 高危层：当前代码零触发 ----
+diverging_sub_expression = "deny"
+invalid_upcast_comparisons = "deny"
+mem_forget = "deny"
+nonstandard_macro_braces = "deny"
+rc_buffer = "deny"
+rc_mutex = "deny"
+suspicious_operation_groupings = "deny"
+transmute_ptr_to_ref = "deny"
+unit_cmp = "deny"
+unit_return_expecting_ord = "deny"
+unused_io_amount = "deny"
+while_immutable_condition = "deny"
+
+# ---- 低误报层：有触发但有价值，保持 warn ----
+redundant_clone = "warn"
+float_cmp = "warn"
+float_cmp_const = "warn"
+redundant_type_annotations = "warn"
+
 [workspace.package]
 version = "0.2.0"
 edition = "2021"

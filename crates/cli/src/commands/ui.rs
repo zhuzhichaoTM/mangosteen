@@ -173,7 +173,7 @@ fn start_background(args: &Args) -> MnResult<i32> {
             // 便捷访问（普通用户友好）：鉴权开启时读 gateway.key，
             // 打印带 token 的一键登录地址（前端 initGatewayToken 会
             // 自动写入 localStorage，无需手动输入）。
-            let gw_for_key = crate::commands::build_gateway(&args).ok();
+            let gw_for_key = crate::commands::build_gateway(args).ok();
             if let Some(gw) = gw_for_key {
                 if gw.config().gateway.require_api_key {
                     let key = gw
@@ -257,10 +257,9 @@ pub fn run(args: Args) -> MnResult<i32> {
     // {config_dir}/gateway.key（600）+ file 引用，并清除明文。
     if let mangosteen_core::config::SecretRef::Inline(plain) = &cfg.gateway.api_key {
         if !plain.trim().is_empty() {
-            let key_path = mangosteen_platform::paths::config_dir(
-                &mangosteen_platform::paths::real_env,
-            )
-            .join("gateway.key");
+            let key_path =
+                mangosteen_platform::paths::config_dir(&mangosteen_platform::paths::real_env)
+                    .join("gateway.key");
             let migrated = (|| -> std::io::Result<()> {
                 if let Some(dir) = key_path.parent() {
                     let _ = std::fs::create_dir_all(dir);
@@ -275,10 +274,8 @@ pub fn run(args: Args) -> MnResult<i32> {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &key_path,
-                        std::fs::Permissions::from_mode(0o600),
-                    );
+                    let _ =
+                        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
                 }
                 Ok(())
             })();
@@ -351,13 +348,11 @@ pub fn run(args: Args) -> MnResult<i32> {
             // 不可用时退化为「时间戳 ^ pid」弱熵（打日志提示）
             let strong = {
                 use std::io::Read as _;
-                std::fs::File::open("/dev/urandom")
-                    .ok()
-                    .and_then(|mut f| {
-                        let mut buf = [0u8; 32];
-                        f.read_exact(&mut buf).ok()?;
-                        Some(buf.iter().map(|b| format!("{b:02x}")).collect::<String>())
-                    })
+                std::fs::File::open("/dev/urandom").ok().and_then(|mut f| {
+                    let mut buf = [0u8; 32];
+                    f.read_exact(&mut buf).ok()?;
+                    Some(buf.iter().map(|b| format!("{b:02x}")).collect::<String>())
+                })
             }
             .unwrap_or_else(|| {
                 let nanos = std::time::SystemTime::now()
@@ -374,10 +369,9 @@ pub fn run(args: Args) -> MnResult<i32> {
             // config 里只留 { file = "..." } 引用（SecretRef::resolve
             // 会读文件，网关鉴权不受影响）。迁移兼容：旧 config 的
             // Inline 明文 token 仍可读（resolve 支持），只是不推荐。
-            let key_path = mangosteen_platform::paths::config_dir(
-                &mangosteen_platform::paths::real_env,
-            )
-            .join("gateway.key");
+            let key_path =
+                mangosteen_platform::paths::config_dir(&mangosteen_platform::paths::real_env)
+                    .join("gateway.key");
             if let Some(dir) = key_path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
@@ -436,7 +430,7 @@ pub fn run(args: Args) -> MnResult<i32> {
                 if require_key {
                     "已开启（页面需在浏览器中带上 Bearer key）".to_string()
                 } else {
-                    output::dim("未开启").to_string()
+                    output::dim("未开启")
                 },
             ),
         ]);
@@ -478,13 +472,15 @@ pub fn run(args: Args) -> MnResult<i32> {
         let open_url = if require_key && !api_key.is_empty() {
             format!("{url}?token={api_key}")
         } else {
-            url.clone()
+            url
         };
         match open_browser(&open_url) {
             Ok(()) => {}
             Err(e) => {
                 // 打不开浏览器不是致命错误：用户可手工粘贴地址
-                output::print_warning(&format!("无法自动打开浏览器（{e}）。请手工访问：{open_url}"));
+                output::print_warning(&format!(
+                    "无法自动打开浏览器（{e}）。请手工访问：{open_url}"
+                ));
             }
         }
     }
@@ -561,18 +557,26 @@ fn print_ui_help() {
     println!("启动 Web UI 控制台。");
     println!();
     println!("{}", output::bold("子命令"));
-    println!("  {:<w$}  {}", "start", "后台启动 UI/API 网关", w = 18);
-    println!("  {:<w$}  {}", "stop", "停止 UI/API 网关", w = 18);
-    println!("  {:<w$}  {}", "restart", "重启 UI/API 网关", w = 18);
-    println!("  {:<w$}  {}", "status", "查看 UI/API 网关运行状态", w = 18);
+    println!("  {:<w$}  后台启动 UI/API 网关", "start", w = 18);
+    println!("  {:<w$}  停止 UI/API 网关", "stop", w = 18);
+    println!("  {:<w$}  重启 UI/API 网关", "restart", w = 18);
+    println!("  {:<w$}  查看 UI/API 网关运行状态", "status", w = 18);
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--config <path>", "指定配置文件", w = 22);
-    println!("  {:<w$}  {}", "--port <端口>", "指定网关监听端口", w = 22);
-    println!("  {:<w$}  {}", "--host <地址>", "指定网关监听地址", w = 22);
-    println!("  {:<w$}  {}", "--no-open", "不自动打开浏览器（适合 SSH/容器环境）", w = 22);
-    println!("  {:<w$}  {}", "--foreground", "前台运行（不守护进程）", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
+    println!("  {:<w$}  指定配置文件", "--config <path>", w = 22);
+    println!("  {:<w$}  指定网关监听端口", "--port <端口>", w = 22);
+    println!("  {:<w$}  指定网关监听地址", "--host <地址>", w = 22);
+    println!(
+        "  {:<w$}  不自动打开浏览器（适合 SSH/容器环境）",
+        "--no-open",
+        w = 22
+    );
+    println!(
+        "  {:<w$}  前台运行（不守护进程）",
+        "--foreground",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen ui start");
@@ -591,18 +595,26 @@ fn print_ui_lifecycle_help() {
     println!("UI/API 网关生命周期管理。");
     println!();
     println!("{}", output::bold("子命令"));
-    println!("  {:<w$}  {}", "start", "后台启动 UI/API 网关", w = 18);
-    println!("  {:<w$}  {}", "stop", "停止 UI/API 网关", w = 18);
-    println!("  {:<w$}  {}", "restart", "重启 UI/API 网关", w = 18);
-    println!("  {:<w$}  {}", "status", "查看 UI/API 网关运行状态", w = 18);
+    println!("  {:<w$}  后台启动 UI/API 网关", "start", w = 18);
+    println!("  {:<w$}  停止 UI/API 网关", "stop", w = 18);
+    println!("  {:<w$}  重启 UI/API 网关", "restart", w = 18);
+    println!("  {:<w$}  查看 UI/API 网关运行状态", "status", w = 18);
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--config <path>", "指定配置文件", w = 22);
-    println!("  {:<w$}  {}", "--port <端口>", "指定网关监听端口", w = 22);
-    println!("  {:<w$}  {}", "--host <地址>", "指定网关监听地址", w = 22);
-    println!("  {:<w$}  {}", "--no-open", "不自动打开浏览器（适合 SSH/容器环境）", w = 22);
-    println!("  {:<w$}  {}", "--foreground", "前台运行（不守护进程）", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
+    println!("  {:<w$}  指定配置文件", "--config <path>", w = 22);
+    println!("  {:<w$}  指定网关监听端口", "--port <端口>", w = 22);
+    println!("  {:<w$}  指定网关监听地址", "--host <地址>", w = 22);
+    println!(
+        "  {:<w$}  不自动打开浏览器（适合 SSH/容器环境）",
+        "--no-open",
+        w = 22
+    );
+    println!(
+        "  {:<w$}  前台运行（不守护进程）",
+        "--foreground",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen ui start");

@@ -33,7 +33,6 @@
 //! 但 `reason` 文案不同，CLI 会把它们翻译成不同的建议。
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use mangosteen_core::config::InferenceEngine;
 use mangosteen_core::plan::{EngineLaunchConfig, LocalPlan};
@@ -105,12 +104,8 @@ pub fn llama_cpp_args(plan: &LocalPlan, bind_host: &str, port: u16) -> Vec<Strin
             plan.gpu_layers.to_string(),
         ]);
         // 草稿 KV 精度：模板 draft_cache_k/v 优先，回落到主模型 kv_cache_type
-        let draft_k = plan
-            .draft_cache_type_k
-            .unwrap_or(plan.kv_cache_type_k);
-        let draft_v = plan
-            .draft_cache_type_v
-            .unwrap_or(plan.kv_cache_type_v);
+        let draft_k = plan.draft_cache_type_k.unwrap_or(plan.kv_cache_type_k);
+        let draft_v = plan.draft_cache_type_v.unwrap_or(plan.kv_cache_type_v);
         args.extend([
             "--spec-draft-type-k".to_string(),
             draft_k.as_cli_value().to_string(),
@@ -256,6 +251,7 @@ pub struct LlamaCppEngine {
     /// 额外搜索目录（如随包分发的 `bin/`、`runtime/`）
     extra_dirs: Vec<PathBuf>,
     /// 日志目录（引擎输出重定向于此）
+    #[allow(dead_code)]
     log_dir: Option<PathBuf>,
     /// 用户显式指定的额外环境变量（配置 `local.engine_env`）
     engine_env: std::collections::BTreeMap<String, String>,
@@ -378,8 +374,6 @@ impl LlamaCppEngine {
     }
 }
 
-
-
 /// 在远端准备好 `llama-server`，返回其绝对路径。
 ///
 /// ## 为什么要有「已存在就跳过」
@@ -476,7 +470,9 @@ pub fn ensure_node_download_dependencies(target: &SshTarget) -> MnResult<String>
                 "[node-config] ✗ sudo 提权安装依赖失败（{e}）。缺失依赖：{missing}。\
                  部署将继续，但若依赖工具缺失可能导致模型/引擎下载失败。"
             );
-            Ok(format!("curl wget aria2c unzip tar (install_failed: {missing} missing)"))
+            Ok(format!(
+                "curl wget aria2c unzip tar (install_failed: {missing} missing)"
+            ))
         }
     }
 }
@@ -549,7 +545,7 @@ pub fn ensure_llama_server(
     let raw_url = strip_proxy_prefix(download_url);
     // q_raw 不做 shell_quote：它拼接在 u="${p}${q_raw}" 的双引号上下文中，
     // shell_quote 的单引号会作为字面量保留，导致 URL 包含 ' 字符，aria2c 解析失败。
-    let q_raw = raw_url.clone();
+    let q_raw = raw_url;
     let proxies: Vec<&str> = github_proxy
         .split(';')
         .map(str::trim)
@@ -771,7 +767,7 @@ pub fn start_llama_server_with_key(
         if !has_key_flag {
             owned_args = args.to_vec();
             owned_args.push("--api-key-file".to_string());
-            owned_args.push(api_key_file.clone());
+            owned_args.push(api_key_file);
             &owned_args
         } else {
             args
@@ -781,7 +777,9 @@ pub fn start_llama_server_with_key(
     };
     // TLS 参数追加（P1）：引导链生成的证书存在则加 `--ssl-key-file/--ssl-cert-file`
     // （llama.cpp 参数名）；证书缺失则明文。已在 args 里则不重复（幂等）。
-    let has_ssl = args.iter().any(|a| a == "--ssl-key-file" || a == "--ssl-cert-file");
+    let has_ssl = args
+        .iter()
+        .any(|a| a == "--ssl-key-file" || a == "--ssl-cert-file");
     let tls_args: Vec<String> = if has_ssl {
         Vec::new()
     } else {
@@ -863,12 +861,11 @@ pub fn start_llama_server_with_key(
                     q_key = shell_quote(key_path),
                     dest = path,
                 );
-                let dec = remote::ssh_exec(target, &dec_cmd, 600).map_err(|e| {
-                    MnError::Network {
+                let dec =
+                    remote::ssh_exec(target, &dec_cmd, 600).map_err(|e| MnError::Network {
                         stage: "模型解密".to_string(),
                         reason: format!("加密模型解密失败：{e}"),
-                    }
-                })?;
+                    })?;
                 if !dec.contains("decrypted-ok") {
                     return Err(MnError::Network {
                         stage: "模型解密".to_string(),
@@ -1092,10 +1089,19 @@ mod shell_tests {
     #[test]
     fn start_llama_server_without_key_is_unchanged_path() {
         // 无 key：args 原样保留（--api-key-file 不应出现）
-        let args: Vec<String> = vec!["--host".into(), "127.0.0.1".into(), "--port".into(), "8080".into()];
-        assert!(!args.iter().any(|a| a == "--api-key-file" || a == "--api-key"));
+        let args: Vec<String> = vec![
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            "8080".into(),
+        ];
+        assert!(!args
+            .iter()
+            .any(|a| a == "--api-key-file" || a == "--api-key"));
         // 模拟 with_key 的判定逻辑：无既存 key flag → 允许追加
-        let has_key_flag = args.iter().any(|a| a == "--api-key" || a == "--api-key-file");
+        let has_key_flag = args
+            .iter()
+            .any(|a| a == "--api-key" || a == "--api-key-file");
         assert!(!has_key_flag);
     }
 
@@ -1200,10 +1206,7 @@ pub fn stop_llama_server(target: &SshTarget, workdir: &str) -> MnResult<()> {
 /// 只删 mangosteen 管理的文件（models/*.enc、tls/.model_key），
 /// 不动用户的其它数据。失败仅返回错误（由调用方记 warning 不阻断
 /// stop——进程已停、实例将关机，残留文件随实例销毁一并消失）。
-pub fn shred_encrypted_models(
-    target: &SshTarget,
-    workdir: &str,
-) -> MnResult<()> {
+pub fn shred_encrypted_models(target: &SshTarget, workdir: &str) -> MnResult<()> {
     let script = format!(
         "set -e; \
          rm -f {workdir}/models/*.enc {workdir}/models/*.enc.download.* 2>/dev/null || true; \
@@ -1452,7 +1455,6 @@ fn stop_script(term_all: &str, kill_all: &str, scope_check: &str, cleanup: &str)
     )
 }
 
-
 // ============================================================ EnginePlugin 实现
 
 /// llama.cpp 引擎插件实现（自 `plugin.rs` 迁入，与 `strata.rs` 对称）。
@@ -1536,9 +1538,8 @@ impl EnginePlugin for LlamaCppEngine {
         // GPU 感知：P40/V100S 等老卡回落旧版 llama.cpp 包（CUDA 13.2 包不兼容）。
         // 编排层不再做 is_legacy_gpu 判断，由引擎插件自行决定。
         let (download_url, download_sha256) = match gpu_model
-            .as_deref()
             .filter(|m| !m.trim().is_empty())
-            .map(|m| mangosteen_core::config::is_legacy_gpu(m))
+            .map(mangosteen_core::config::is_legacy_gpu)
             .unwrap_or(false)
         {
             true => (
@@ -1561,7 +1562,11 @@ impl EnginePlugin for LlamaCppEngine {
         match download_url {
             Some(url) => {
                 ensure_llama_server_from_archive(
-                    target, workdir, url, github_proxy, download_sha256,
+                    target,
+                    workdir,
+                    url,
+                    github_proxy,
+                    download_sha256,
                 )?;
                 Ok(Some(bin))
             }
@@ -1590,39 +1595,19 @@ impl EnginePlugin for LlamaCppEngine {
         stop_llama_server(target, workdir)
     }
 
-    fn stop_by_model(
-        &self,
-        target: &SshTarget,
-        workdir: &str,
-        model_name: &str,
-    ) -> MnResult<()> {
+    fn stop_by_model(&self, target: &SshTarget, workdir: &str, model_name: &str) -> MnResult<()> {
         stop_llama_server_by_model(target, workdir, model_name)
     }
 
-    fn stop_on_port(
-        &self,
-        target: &SshTarget,
-        workdir: &str,
-        port: u16,
-    ) -> MnResult<()> {
+    fn stop_on_port(&self, target: &SshTarget, workdir: &str, port: u16) -> MnResult<()> {
         stop_llama_server_on_port(target, workdir, Some(port))
     }
 
-    fn start_diagnostics(
-        &self,
-        target: &SshTarget,
-        workdir: &str,
-        port: u16,
-    ) -> MnResult<String> {
+    fn start_diagnostics(&self, target: &SshTarget, workdir: &str, port: u16) -> MnResult<String> {
         llama_server_start_diagnostics(target, workdir, port)
     }
 
-    fn is_running(
-        &self,
-        target: &SshTarget,
-        workdir: &str,
-        port: u16,
-    ) -> MnResult<bool> {
+    fn is_running(&self, target: &SshTarget, workdir: &str, port: u16) -> MnResult<bool> {
         llama_server_running_on_port(target, workdir, port)
     }
 
@@ -1749,7 +1734,7 @@ mod tests {
         let d = tmpdir("noexec");
         let f = d.join("llama-server");
         std::fs::write(&f, "not executable").unwrap();
-        let e = LlamaCppEngine::new(Some(f.clone()), vec![], None);
+        let e = LlamaCppEngine::new(Some(f), vec![], None);
         let err = e.locate().unwrap_err();
         assert!(err.to_string().contains("可执行权限"), "got {err}");
         std::fs::remove_dir_all(&d).ok();
@@ -1852,14 +1837,14 @@ mod tests {
         plan
     }
 
-    /// 真实模板驱动：uncensored 与 default 生成的命令必须包含全部
+    /// 真实模板驱动：uncensored（独立 model_id）生成的命令必须包含全部
     /// 用户在模板里声明的参数，且 **uncensored 不得引用外置草稿模型**。
     #[test]
     fn builtin_templates_translate_to_expected_cli() {
         use mangosteen_core::template::BUILTIN_TEMPLATES;
 
         for (model, slot, _name, text) in BUILTIN_TEMPLATES {
-            if *model != "qwen3.8-27b" || *slot != "uncensored" {
+            if *model != "qwen3.8-27b-uncensored" || *slot != "default" {
                 continue;
             }
             let spec = mangosteen_core::template::resolve(model, text).expect("模板可解析");
@@ -1880,10 +1865,7 @@ mod tests {
             }
             assert!(joined.contains("512"), "ubatch 的值应下发：{joined}");
             assert!(joined.contains("--spec-draft-n-max"), "{joined}");
-            assert!(
-                joined.contains("--mmproj"),
-                "多模态投影必须下发：{joined}"
-            );
+            assert!(joined.contains("--mmproj"), "多模态投影必须下发：{joined}");
             assert!(
                 !joined.contains("--model-draft"),
                 "uncensored 模板不应引用外置草稿模型：{joined}"
@@ -1966,7 +1948,10 @@ mod tests {
             "回环 bind_host 必须原样出现在 --host 后"
         );
         let args2 = llama_cpp_args(&p, "0.0.0.0", 8080);
-        assert_eq!(args2[args2.iter().position(|a| a == "--host").unwrap() + 1], "0.0.0.0");
+        assert_eq!(
+            args2[args2.iter().position(|a| a == "--host").unwrap() + 1],
+            "0.0.0.0"
+        );
     }
 
     #[allow(dead_code)]

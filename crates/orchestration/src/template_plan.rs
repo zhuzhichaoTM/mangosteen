@@ -174,8 +174,6 @@ fn base_model_name(name: &str) -> String {
         .to_string()
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;

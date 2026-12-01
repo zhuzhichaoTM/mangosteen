@@ -98,8 +98,10 @@ fn dedupe_by_model(records: Vec<DeploymentRecord>) -> (Vec<DeploymentRecord>, Ve
                 let newer = match (cur_ready, new_ready) {
                     (true, false) => false, // 已有 Ready，新记录不是 Ready，保留旧记录
                     (false, true) => true,  // 新记录是 Ready，优先保留新记录
-                    _ => (new_r.plan.created_at, new_r.updated_at)
-                        > (cur_r.plan.created_at, cur_r.updated_at), // 都非 Ready，按时间戳比较
+                    _ => {
+                        (new_r.plan.created_at, new_r.updated_at)
+                            > (cur_r.plan.created_at, cur_r.updated_at)
+                    } // 都非 Ready，按时间戳比较
                 };
                 if newer {
                     best.insert(mid, idx);
@@ -139,10 +141,7 @@ impl Orchestrator {
     /// 因此「台账说 Ready」不等于「现在真的能服务」。
     pub fn refresh(&self) -> MnResult<Vec<ActiveDeployment>> {
         let records = self.state.list_active()?;
-        eprintln!(
-            "[refresh] list_active returned {} records",
-            records.len()
-        );
+        eprintln!("[refresh] list_active returned {} records", records.len());
         for r in &records {
             eprintln!(
                 "[refresh] record: id={} status={:?} model={}",
@@ -170,10 +169,7 @@ impl Orchestrator {
             dup_ids
         );
         for id in &dup_ids {
-            eprintln!(
-                "[refresh] stopping duplicate deployment id={}",
-                id
-            );
+            eprintln!("[refresh] stopping duplicate deployment id={}", id);
             // 尽力停止；失败也不阻断刷新（台账状态仍会被探活修正）
             let _ = self.stop(id);
         }
@@ -194,8 +190,8 @@ impl Orchestrator {
                 id: id.clone(),
                 // 用完整模型 ID（`name:quant`）而不是裸模型名：
                 // `/v1/models`、推理请求、推理响应三处必须给出同一个标识，
-                /// 否则上层应用做一致性校验会失败。同一模型的不同量化版本
-                /// 也才能区分开。
+                // 否则上层应用做一致性校验会失败。同一模型的不同量化版本
+                // 也才能区分开。
                 model: mangosteen_core::model::ModelEntry::derive_id(
                     &r.plan.model.name,
                     r.plan.model.quant,
@@ -355,7 +351,12 @@ impl Orchestrator {
         let records = self.state.list()?;
         let active: Vec<ActiveDeployment> = records
             .iter()
-            .filter(|r| matches!(r.status, DeploymentStatus::Provisioning | DeploymentStatus::Ready))
+            .filter(|r| {
+                matches!(
+                    r.status,
+                    DeploymentStatus::Provisioning | DeploymentStatus::Ready
+                )
+            })
             .map(|r| ActiveDeployment {
                 id: r.plan.id.clone(),
                 model: mangosteen_core::model::ModelEntry::derive_id(
@@ -472,9 +473,10 @@ mod tests {
                 device_id: None,
                 reuse_instance_id: None,
                 reuse_provider: None,
-            
+
                 engine_name: None,
-                engine_download_url: None,}),
+                engine_download_url: None,
+            }),
             assessment,
             created_at: 1_700_000_000,
             fallback_trail: vec![],

@@ -1,8 +1,8 @@
-//! 内置模型模板：QWEN38_FLASH_NEXT_IQ2XS_DEFAULT（独立文件，模型通过文件隔离）。
+//! 内置模型模板：QWEN38_FLASH_NEXT_125B_DEFAULT（独立文件，模型通过文件隔离）。
 
 /// 模板正文（唯一真源）。
 pub const TEMPLATE: &str = r#"template: default
-model_id: qwen3.8-flash-next-125b-iq2xs
+model_id: qwen3.8-flash-next-125b
 engine: strata
 source: https://hf-mirror.com/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
 model: qwen/iq2_xs/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf, qwen/iq2_xs/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00002-of-00002.gguf
@@ -15,7 +15,7 @@ kv: int8
 mtp: on
 vision: on
 parallel: 1
-alias: qwen3.8-flash-next-125b-iq2xs
+alias: qwen3.8-flash-next-125b
 # IQ2_XS 档位（68GB）：
 #   - 推荐 3090 24GB / V100S 32GB 节点（三级存储要求 32GB+ 内存、80GB+ SSD）
 #   - 相比 IQ3_S（83.6GB）更小，适合显存/磁盘受限的节点
@@ -28,7 +28,7 @@ alias: qwen3.8-flash-next-125b-iq2xs
 
 
 /// 模型标识（与部署页下拉框一致）。
-pub const MODEL_ID: &str = "qwen3.8-flash-next-125b-iq2xs";
+pub const MODEL_ID: &str = "qwen3.8-flash-next-125b";
 /// 模板槽位。
 pub const SLOT: &str = "default";
 /// 展示名。

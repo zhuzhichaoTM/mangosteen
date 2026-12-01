@@ -67,7 +67,7 @@ pub fn run(args: Args) -> MnResult<i32> {
         (
             "云服务商".into(),
             if st.providers.is_empty() {
-                output::dim("未配置（无法部署云端算力）").to_string()
+                output::dim("未配置（无法部署云端算力）")
             } else {
                 st.providers.join(", ")
             },
@@ -103,7 +103,10 @@ fn print_all_deployments(
 ) {
     if all_records.is_empty() {
         println!("  {}", output::dim("当前没有部署记录"));
-        println!("  {}", output::dim("执行 `mangosteen deploy <模型>` 开始部署"));
+        println!(
+            "  {}",
+            output::dim("执行 `mangosteen deploy <模型>` 开始部署")
+        );
         return;
     }
 
@@ -121,14 +124,26 @@ fn print_all_deployments(
                     a.status.as_str().to_string(),
                     a.run_status.as_str().to_string(),
                     a.port.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
-                    a.remote_port.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+                    a.remote_port
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "-".into()),
                     a.api_key.clone().unwrap_or_else(|| "-".into()),
                     if a.ready { "就绪" } else { "未就绪" }.to_string(),
                 ]
             })
             .collect();
         output::print_table(
-            &["部署 ID", "模型", "算力来源", "状态", "运行状态", "本地端口", "远端端口", "API Key", "健康"],
+            &[
+                "部署 ID",
+                "模型",
+                "算力来源",
+                "状态",
+                "运行状态",
+                "本地端口",
+                "远端端口",
+                "API Key",
+                "健康",
+            ],
             &rows,
         );
         println!();
@@ -152,8 +167,11 @@ fn print_all_deployments(
         let rows: Vec<Vec<String>> = inactive
             .iter()
             .map(|r| {
-                let model_id =
-                    mangosteen_core::model::ModelEntry::derive_id(&r.plan.model.name, r.plan.model.quant, r.plan.model.alias.as_deref());
+                let model_id = mangosteen_core::model::ModelEntry::derive_id(
+                    &r.plan.model.name,
+                    r.plan.model.quant,
+                    r.plan.model.alias.as_deref(),
+                );
                 let local_port = r.plan.local_access_port();
                 let remote_port = r.plan.cloud.as_ref().map(|c| c.engine_port);
                 let api_key_full = r
@@ -168,8 +186,12 @@ fn print_all_deployments(
                     r.plan.origin.label(),
                     r.status.as_str().to_string(),
                     r.run_status.as_str().to_string(),
-                    local_port.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
-                    remote_port.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+                    local_port
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    remote_port
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "-".into()),
                     api_key_full,
                     if r.run_status == mangosteen_base::state::RunStatus::Active {
                         "就绪".to_string()
@@ -180,7 +202,17 @@ fn print_all_deployments(
             })
             .collect();
         output::print_table(
-            &["部署 ID", "模型", "算力来源", "状态", "运行状态", "本地端口", "远端端口", "API Key", "健康"],
+            &[
+                "部署 ID",
+                "模型",
+                "算力来源",
+                "状态",
+                "运行状态",
+                "本地端口",
+                "远端端口",
+                "API Key",
+                "健康",
+            ],
             &rows,
         );
     }
@@ -193,8 +225,12 @@ fn print_status_help() {
     println!("查看网关与部署状态。");
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--json", "以 JSON 输出（便于脚本处理）", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
+    println!(
+        "  {:<w$}  以 JSON 输出（便于脚本处理）",
+        "--json",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen status");

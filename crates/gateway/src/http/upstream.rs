@@ -85,14 +85,13 @@ pub fn http_post_json_with_key_tls(
                 .and_then(|s| s.rsplit_once(':'))
                 .map(|(_, p)| p)
             {
-                cmd.arg("--resolve").arg(format!("llama-server:{port}:127.0.0.1"));
+                cmd.arg("--resolve")
+                    .arg(format!("llama-server:{port}:127.0.0.1"));
             }
-
         } else {
             cmd.arg("--insecure");
         }
-        cmd
-            .arg("--max-time")
+        cmd.arg("--max-time")
             .arg(timeout.as_secs().to_string())
             .arg("-X")
             .arg("POST")
@@ -124,7 +123,7 @@ pub fn http_post_json_with_key_tls(
                 reason: format!("{e}"),
             })?;
         // curl 已启动（header 已读取）→ 立即删除临时 key 文件
-        if let Some(key) = api_key {
+        if let Some(_key) = api_key {
             let _ = std::fs::remove_file(
                 std::env::temp_dir().join(format!("mn-key-up-{}.tmp", std::process::id())),
             );
@@ -141,12 +140,10 @@ pub fn http_post_json_with_key_tls(
                 stage: "curl stdin 写入".to_string(),
                 reason: format!("{e}"),
             })?;
-        let out = child
-            .wait_with_output()
-            .map_err(|e| MnError::Network {
-                stage: "curl 等待".to_string(),
-                reason: format!("{e}"),
-            })?;
+        let out = child.wait_with_output().map_err(|e| MnError::Network {
+            stage: "curl 等待".to_string(),
+            reason: format!("{e}"),
+        })?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let mut lines = stdout.rsplitn(2, '\n');
         let code = lines
@@ -157,10 +154,7 @@ pub fn http_post_json_with_key_tls(
         if code == 0 {
             return Err(MnError::Network {
                 stage: "上游推理服务".to_string(),
-                reason: format!(
-                    "curl 失败：{}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
+                reason: format!("curl 失败：{}", String::from_utf8_lossy(&out.stderr).trim()),
             });
         }
         return Ok((code, resp_body));

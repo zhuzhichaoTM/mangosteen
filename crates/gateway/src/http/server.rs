@@ -152,9 +152,7 @@ impl UpstreamGuard {
     fn check(&self) -> Option<u64> {
         let now = std::time::Instant::now();
         if now < self.open_until {
-            Some(
-                (self.open_until - now).as_secs().max(1),
-            )
+            Some((self.open_until - now).as_secs().max(1))
         } else {
             None
         }
@@ -248,8 +246,7 @@ impl GatewayServer {
                                         )
                                         .join("tls")
                                         .join(format!("{id}.crt"));
-                                        p.is_file()
-                                            .then(|| p.to_string_lossy().to_string())
+                                        p.is_file().then(|| p.to_string_lossy().to_string())
                                     })
                                     .flatten(),
                             },
@@ -260,10 +257,9 @@ impl GatewayServer {
         }
         // UI 会话令牌：持久化到 {config_dir}/ui.session（600），网关重启
         // 后会话不失效。文件不存在则随机生成。
-        let ui_session_path = mangosteen_platform::paths::config_dir(
-            &mangosteen_platform::paths::real_env,
-        )
-        .join("ui.session");
+        let ui_session_path =
+            mangosteen_platform::paths::config_dir(&mangosteen_platform::paths::real_env)
+                .join("ui.session");
         let ui_session_token = (|| -> std::io::Result<String> {
             if let Ok(tok) = std::fs::read_to_string(&ui_session_path) {
                 if !tok.trim().is_empty() {
@@ -281,12 +277,12 @@ impl GatewayServer {
             std::fs::write(&ui_session_path, tok.as_bytes())?;
             let _ = mangosteen_platform::fs::set_private_permissions(&ui_session_path);
             Ok(tok)
-        })().unwrap_or_else(|_| {
+        })()
+        .unwrap_or_else(|_| {
             // 兜底：无法写文件时用进程内随机（重启后会话失效，可接受）
             use std::io::Read as _;
             let mut buf = [0u8; 32];
-            let _ = std::fs::File::open("/dev/urandom")
-                .and_then(|mut f| f.read_exact(&mut buf));
+            let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut buf));
             buf.iter().map(|b| format!("{b:02x}")).collect()
         });
 
@@ -787,7 +783,11 @@ fn audit_log(peer: &str, req: &ParsedRequest, status: u16) {
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(|k| {
             let k = k.trim();
-            if k.len() > 8 { format!("{}...", &k[..8]) } else { k.to_string() }
+            if k.len() > 8 {
+                format!("{}...", &k[..8])
+            } else {
+                k.to_string()
+            }
         })
         .unwrap_or_else(|| "-".into());
     // P2 401 暴力尝试升级标记（2026-11-19）：同来源短时间连续 auth-failed
@@ -821,8 +821,8 @@ fn audit_log(peer: &str, req: &ParsedRequest, status: u16) {
         (_, true) => " [non-loopback]",
         _ => "",
     };
-    let dir = mangosteen_platform::paths::config_dir(&mangosteen_platform::paths::real_env)
-        .join("logs");
+    let dir =
+        mangosteen_platform::paths::config_dir(&mangosteen_platform::paths::real_env).join("logs");
     let _ = std::fs::create_dir_all(&dir);
     // P1 日志目录权限收紧（2026-11-19）：700（同 audit 文件 600）。
     // 平台差异走 platform crate（gateway 层禁止 cfg(unix) 分支）。

@@ -1160,7 +1160,7 @@ mod tests {
                 }
                 "CheckCompShareResourceCapacity" => {
                     let c = self.capacity.lock().unwrap();
-                    match c.get(&(zone.clone(), gpu.clone())) {
+                    match c.get(&(zone, gpu)) {
                         Some(specs) => {
                             format!(r#"{{"RetCode":0,"Specs":{specs}}}"#)
                         }

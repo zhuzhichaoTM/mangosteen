@@ -228,7 +228,9 @@ impl GatewayServer {
         // 远端 32G V100 这种明明够用的机器也开不起来。
         if deploy_target == "local" {
             if let Some(need) = opts.expected_bytes {
-                if let Ok(avail) = mangosteen_platform::fs::available_space(&mangosteen_platform::paths::models_dir(&mangosteen_platform::paths::real_env)) {
+                if let Ok(avail) = mangosteen_platform::fs::available_space(
+                    &mangosteen_platform::paths::models_dir(&mangosteen_platform::paths::real_env),
+                ) {
                     let required = need + need / 20 + (128 << 20);
                     if avail < required {
                         return Response::json(
@@ -249,7 +251,9 @@ impl GatewayServer {
 
         // 本地已有完整文件 → 不必启动下载线程，直接标记完成
         let file_name = model.local_file_name();
-        let final_path = mangosteen_platform::paths::models_dir(&mangosteen_platform::paths::real_env).join(&file_name);
+        let final_path =
+            mangosteen_platform::paths::models_dir(&mangosteen_platform::paths::real_env)
+                .join(&file_name);
         let already = match (opts.expected_bytes, std::fs::metadata(&final_path)) {
             (Some(expected), Ok(meta)) => meta.len() == expected,
             _ => false,
@@ -544,8 +548,7 @@ impl GatewayServer {
                                     )
                                     .join("tls")
                                     .join(format!("{id}.crt"));
-                                    p.is_file()
-                                        .then(|| p.to_string_lossy().to_string())
+                                    p.is_file().then(|| p.to_string_lossy().to_string())
                                 })
                                 .flatten(),
                         },
@@ -590,9 +593,10 @@ impl GatewayServer {
                     &job_id,
                     "本地已存在模型文件，仍执行完整部署流程并在下载阶段重新校验",
                 );
-                let resumed = mangosteen_platform::paths::models_dir(&mangosteen_platform::paths::real_env)
-                    .join(format!("{file_name}.part"))
-                    .is_file();
+                let resumed =
+                    mangosteen_platform::paths::models_dir(&mangosteen_platform::paths::real_env)
+                        .join(format!("{file_name}.part"))
+                        .is_file();
                 // 阶段状态只能由 worker 在完成真实校验后上报。这里不能提前
                 // 下载阶段只由真实 worker/prepare 流程上报，不能在 HTTP 受理时提前
                 // 后续阶段已经“完成”，掩盖 auxiliary_models 尚未校验的问题。
@@ -629,7 +633,8 @@ impl GatewayServer {
             let size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
             self.pull_jobs.mark_done(&job_id, &model_id, size, true);
         } else {
-                let resumed = mangosteen_platform::paths::models_dir(&mangosteen_platform::paths::real_env)
+            let resumed =
+                mangosteen_platform::paths::models_dir(&mangosteen_platform::paths::real_env)
                     .join(format!("{file_name}.part"))
                     .is_file();
             crate::pulljobs::spawn(

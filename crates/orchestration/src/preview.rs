@@ -31,34 +31,38 @@ fn get_hardcoded_model_spec(model_id: &str) -> Option<mangosteen_core::model::Mo
         .replace("-instruct", "")
         .replace("instruct", "")
         .replace("gguf", "");
-    
+
     match base_id.as_str() {
-        id if id.contains("qwen2.5") && id.contains("0.5b") => Some(mangosteen_core::model::ModelSpec {
-            name: "qwen2.5-0.5b".to_string(),
-            alias: None,
-            params_b: 0.5, // 0.5B 参数
-            quant: Quantization::Q4KM,
-            n_layers: 24,
-            n_heads: 14,
-            n_kv_heads: 2,
-            embedding_dim: 896,
-            vocab_size: 151936,
-            native_context: 32768,
-            file_size_bytes: 16_464_440_224, // qwen2.5-0.5b-instruct-q4_k_m.gguf 约 15.3GB
-        }),
-        id if id.contains("qwen3.8") && id.contains("27b") => Some(mangosteen_core::model::ModelSpec {
-            name: "qwen3.8-27b".to_string(),
-            alias: None,
-            params_b: 27.0, // 27B 参数
-            quant: Quantization::Q4KM,
-            n_layers: 62,
-            n_heads: 40,
-            n_kv_heads: 8,
-            embedding_dim: 5120,
-            vocab_size: 152064,
-            native_context: 32768,
-            file_size_bytes: 16_464_440_224, // Qwen3.8-27B-UD-Q4_K_M.gguf 约 15.3GB
-        }),
+        id if id.contains("qwen2.5") && id.contains("0.5b") => {
+            Some(mangosteen_core::model::ModelSpec {
+                name: "qwen2.5-0.5b".to_string(),
+                alias: None,
+                params_b: 0.5, // 0.5B 参数
+                quant: Quantization::Q4KM,
+                n_layers: 24,
+                n_heads: 14,
+                n_kv_heads: 2,
+                embedding_dim: 896,
+                vocab_size: 151936,
+                native_context: 32768,
+                file_size_bytes: 16_464_440_224, // qwen2.5-0.5b-instruct-q4_k_m.gguf 约 15.3GB
+            })
+        }
+        id if id.contains("qwen3.8") && id.contains("27b") => {
+            Some(mangosteen_core::model::ModelSpec {
+                name: "qwen3.8-27b".to_string(),
+                alias: None,
+                params_b: 27.0, // 27B 参数
+                quant: Quantization::Q4KM,
+                n_layers: 62,
+                n_heads: 40,
+                n_kv_heads: 8,
+                embedding_dim: 5120,
+                vocab_size: 152064,
+                native_context: 32768,
+                file_size_bytes: 16_464_440_224, // Qwen3.8-27B-UD-Q4_K_M.gguf 约 15.3GB
+            })
+        }
         _ => None,
     }
 }
@@ -76,8 +80,12 @@ impl Orchestrator {
     pub fn preview(&self, req: &DeploymentRequest) -> MnResult<DeploymentPreview> {
         // 使用硬编码的模型参数（离线阶段提前读取）
         // 当前只支持 qwen2.5-0.5b 和 qwen3.8-27b 两个模型
-        let spec = get_hardcoded_model_spec(&req.model)
-            .ok_or_else(|| MnError::bad_request(format!("不支持的模型: {}，当前只支持 qwen2.5-0.5b 和 qwen3.8-27b", req.model)))?;
+        let spec = get_hardcoded_model_spec(&req.model).ok_or_else(|| {
+            MnError::bad_request(format!(
+                "不支持的模型: {}，当前只支持 qwen2.5-0.5b 和 qwen3.8-27b",
+                req.model
+            ))
+        })?;
 
         let assessment = self.assessor.evaluate_spec(&spec, req);
 
@@ -107,10 +115,7 @@ impl Orchestrator {
         let constraints = SelectionConstraints {
             min_vram_bytes: required_vram,
             min_memory_bytes: assessment.assessment.requirement.total_bytes().max(8 << 30),
-            min_disk_bytes: spec
-                .file_size_bytes
-                .saturating_mul(2)
-                .max(50 << 30),
+            min_disk_bytes: spec.file_size_bytes.saturating_mul(2).max(50 << 30),
             max_price_per_hour: req.max_price_per_hour,
             allowed_providers: Vec::new(),
             allowed_regions: Vec::new(),

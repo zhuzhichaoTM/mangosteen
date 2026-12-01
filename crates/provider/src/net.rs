@@ -354,11 +354,7 @@ impl TunnelManager {
     /// 3. 拉起 `ssh -N -L ...`；
     /// 4. 等待本地端口连通（最多 `connect_timeout`）；
     /// 5. 失败则清理进程与端口分配。
-    fn establish_once(
-        &mut self,
-        spec: &TunnelSpec,
-        connect_timeout: Duration,
-    ) -> MnResult<()> {
+    fn establish_once(&mut self, spec: &TunnelSpec, connect_timeout: Duration) -> MnResult<()> {
         // 注意：调用方给的 local_port 可能只是占位（如 0），
         // 真实端口由本管理器分配。因此这里只校验「除本地端口外」的部分。
         spec.validate_for_establish()?;
@@ -432,9 +428,7 @@ impl TunnelManager {
                         let _ = process::terminate_pid(pid, Duration::from_secs(2));
                         // 等端口释放（最多 3 秒），避免 kill 后立即 bind 仍失败
                         let deadline = Instant::now() + Duration::from_secs(3);
-                        while !process::is_port_bindable(forced_port)
-                            && Instant::now() < deadline
-                        {
+                        while !process::is_port_bindable(forced_port) && Instant::now() < deadline {
                             std::thread::sleep(Duration::from_millis(100));
                         }
                     }
@@ -726,7 +720,8 @@ impl TunnelManager {
         // （同模型重新部署后端口换了），关掉后按要求端口重建。
         if let Some(pos) = self.tunnels.iter().position(|(k, _)| *k == key) {
             let status = self.tunnels[pos].1.check();
-            let port_matches = requested_local == 0 || self.tunnels[pos].1.local_port == requested_local;
+            let port_matches =
+                requested_local == 0 || self.tunnels[pos].1.local_port == requested_local;
             if status.is_up() && port_matches {
                 return Ok(status);
             }
@@ -891,23 +886,25 @@ impl TunnelManager {
             None => {
                 return Err(MnError::config(
                     "tunnel.spec",
-                    &format!(
+                    format!(
                         "远端端口 {remote_port}（节点 {}）没有对应的隧道规格记录，无法重建",
                         Self::key(spec, remote_port)
                     ),
                 ))
             }
         };
-        if requested_local != 0 && spec.forwards.iter().any(|f| {
-            f.direction == mangosteen_core::net::TunnelDirection::LocalToRemote
-                && f.local_port != requested_local
-        }) {
+        if requested_local != 0
+            && spec.forwards.iter().any(|f| {
+                f.direction == mangosteen_core::net::TunnelDirection::LocalToRemote
+                    && f.local_port != requested_local
+            })
+        {
             for f in spec.forwards.iter_mut() {
                 if f.direction == mangosteen_core::net::TunnelDirection::LocalToRemote {
                     f.local_port = requested_local;
                 }
             }
-            self.specs.insert(spec_key.clone(), spec.clone());
+            self.specs.insert(spec_key, spec.clone());
         }
         // 还活着就什么都不做：按完整 key 定位（host:port:remote_port），
         // 避免同节点多模型时误伤其它模型的隧道。
@@ -929,11 +926,7 @@ impl TunnelManager {
             eprintln!("[tunnel] 远端端口 {remote_port} 的隧道已断开，正在重建");
         }
         self.establish(&spec, timeout)?;
-        match self
-            .tunnels
-            .iter_mut()
-            .find(|(k, _)| *k == tunnel_key)
-        {
+        match self.tunnels.iter_mut().find(|(k, _)| *k == tunnel_key) {
             Some((_, t)) => Ok(t.check()),
             None => Ok(TunnelStatus::Down),
         }
@@ -1443,7 +1436,10 @@ s.bind(('127.0.0.1',$port)); s.listen(5); time.sleep(30)"
 
         // 旧部署：端口由管理器分配
         let old = spec(8080);
-        let p_old = m.establish(&old, Duration::from_secs(8)).unwrap().local_port;
+        let p_old = m
+            .establish(&old, Duration::from_secs(8))
+            .unwrap()
+            .local_port;
 
         // 新部署：同节点同远端端口，台账端口是区间内另一个可绑定端口
         let ledger_port = (lo..=hi)
@@ -1484,13 +1480,19 @@ s.bind(('127.0.0.1',$port)); s.listen(5); time.sleep(30)"
         let (lo, hi) = port_base(90);
         let mut m = TunnelManager::new(lo, hi, bin.to_string_lossy(), Some(d.clone())).unwrap();
         let old = spec(8080);
-        let p_old = m.establish(&old, Duration::from_secs(8)).unwrap().local_port;
+        let p_old = m
+            .establish(&old, Duration::from_secs(8))
+            .unwrap()
+            .local_port;
         let ledger_port = (lo..=hi)
             .find(|p| *p != p_old && process::is_port_bindable(*p))
             .expect("区间内应有可用端口");
         let mut ledger = old.clone();
         ledger.forwards[0].local_port = ledger_port;
-        let p = m.establish(&ledger, Duration::from_secs(8)).unwrap().local_port;
+        let p = m
+            .establish(&ledger, Duration::from_secs(8))
+            .unwrap()
+            .local_port;
         assert_eq!(p, ledger_port);
         assert_eq!(m.len(), 1, "旧隧道必须被替换");
         assert!(!process::is_port_bindable(ledger_port), "新端口应在监听");

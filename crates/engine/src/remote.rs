@@ -200,7 +200,8 @@ pub fn http_with_key(
         .arg("-");
 
     if let Some(key) = api_key {
-        cmd.arg("--header").arg(format!("Authorization: Bearer {key}"));
+        cmd.arg("--header")
+            .arg(format!("Authorization: Bearer {key}"));
     }
     // https 上游（P1 TLS，自签证书）：跳过证书链校验——证书是引导链
     // 自签的，信任根是本机台账，无第三方 CA 可校验；加密本身仍有效。
@@ -323,6 +324,7 @@ pub fn wait_http_ready(url: &str, budget: Duration, interval: Duration) -> MnRes
     wait_http_ready_with_key(url, budget, interval, None)
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -364,7 +366,6 @@ mod tests {
         ));
     }
 
-
     /// 幂等追加命令必须：先建目录/权限、用精确匹配判断、再按需追加。
     #[test]
     fn authorized_keys_cmd_is_idempotent() {
@@ -374,10 +375,15 @@ mod tests {
         assert!(cmd.contains("chmod 700 ~/.ssh"), "{cmd}");
         assert!(cmd.contains("chmod 600 ~/.ssh/authorized_keys"), "{cmd}");
         // 用整行精确匹配做去重判断（-qxF：quiet + 整行 + 固定字符串）
-        assert!(cmd.contains("grep -qxF 'ssh-ed25519 AAAA test@host'"), "{cmd}");
+        assert!(
+            cmd.contains("grep -qxF 'ssh-ed25519 AAAA test@host'"),
+            "{cmd}"
+        );
         // 只有没命中才追加
         assert!(
-            cmd.contains("|| printf '%s\\n' 'ssh-ed25519 AAAA test@host' >> ~/.ssh/authorized_keys"),
+            cmd.contains(
+                "|| printf '%s\\n' 'ssh-ed25519 AAAA test@host' >> ~/.ssh/authorized_keys"
+            ),
             "{cmd}"
         );
     }
@@ -395,7 +401,6 @@ mod tests {
         // 与 with_extension 的结果一致，证明当前实现不会丢文件名前缀
         assert_eq!(key.with_extension("pub"), pub_key);
     }
-
 
     /// 连不上时必须报错而不是 panic，且错误里带上是哪个 URL。
     #[test]
@@ -444,9 +449,9 @@ mod tests {
 // 走 SSH，而 SSH 的密码认证没有命令行参数，只能靠 `SSH_ASKPASS`
 // （OpenSSH 8.4+ 的 `SSH_ASKPASS_REQUIRE=force` 才允许无 tty 时使用）。
 
-use std::path::PathBuf;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 
 /// SSH 目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -529,8 +534,13 @@ impl SshTarget {
         let pinned = mangosteen_platform::ssh::pinned_known_hosts_path();
         let (hostkey_opt, known_opt) = if pinned.is_file() {
             if hostkey_self_heal_pending(&pinned) {
-                ("StrictHostKeyChecking=accept-new".to_string(),
-                 format!("UserKnownHostsFile={}", mangosteen_platform::ssh::null_device_path()))
+                (
+                    "StrictHostKeyChecking=accept-new".to_string(),
+                    format!(
+                        "UserKnownHostsFile={}",
+                        mangosteen_platform::ssh::null_device_path()
+                    ),
+                )
             } else {
                 (
                     "StrictHostKeyChecking=yes".to_string(),
@@ -735,7 +745,7 @@ fn ensure_identity_key() -> MnResult<PathBuf> {
     // 私钥 600（ssh-keygen 默认 644 私钥过宽；同机其他用户/进程可读）。
     // 失败仅告警（权限收紧失败不应阻断密钥可用）。
     let ssh_dir = ssh_dir_of(&key);
-    for (path, mode) in [(ssh_dir.clone(), 0o700u32), (key.clone(), 0o600u32)] {
+    for (path, mode) in [(ssh_dir, 0o700u32), (key.clone(), 0o600u32)] {
         if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)) {
             eprintln!("[ssh] ⚠ 密钥权限收紧失败（{}）：{e}", path.display());
         }
@@ -874,15 +884,20 @@ pub fn ssh_key_auth_ok(target: &SshTarget) -> bool {
     ssh_exec_once_opts(
         target,
         "true",
-        &["-o", "BatchMode=yes", "-o", "PreferredAuthentications=publickey"],
+        &[
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "PreferredAuthentications=publickey",
+        ],
     )
     .is_ok()
 }
 
 pub fn ssh_probe(target: &SshTarget, timeout_secs: u64) -> MnResult<bool> {
     let _ = timeout_secs; // 实际超时由 base_opts 的 ConnectTimeout 约束
-    // BatchMode=yes：探活必须非交互。password 为 None 时若不加，
-    // sshd 要求密码认证会让前台 CLI 卡在 `root@host's password:` 提示。
+                          // BatchMode=yes：探活必须非交互。password 为 None 时若不加，
+                          // sshd 要求密码认证会让前台 CLI 卡在 `root@host's password:` 提示。
     match ssh_exec_once_opts(target, "true", &["-o", "BatchMode=yes"]) {
         Ok(_) => Ok(true),
         Err(SshFailure::Transient(reason)) => {
@@ -904,7 +919,7 @@ pub fn ssh_probe(target: &SshTarget, timeout_secs: u64) -> MnResult<bool> {
     }
 }
 
-pub fn ssh_exec(target: &SshTarget, cmd: &str, timeout_secs: u64) -> MnResult<String> {
+pub fn ssh_exec(target: &SshTarget, cmd: &str, _timeout_secs: u64) -> MnResult<String> {
     // 重试 2 次（总尝试 2）：连接层瞬时中断重发一次通常即可恢复；
     // 5 次会把「实例已关机/失联」的场景拖成数分钟假死（用户实测 stop
     // 卡在 SSH 重试上），而真正不可达的节点重试几次都一样。
@@ -975,9 +990,10 @@ pub fn ssh_exec_with_stdin(
     timeout_secs: u64,
 ) -> MnResult<()> {
     use std::io::Write as _;
-    let askpass = target
-        .write_askpass()
-        .map_err(|e| MnError::Network { stage: "远端执行命令".to_string(), reason: e.to_string() })?;
+    let askpass = target.write_askpass().map_err(|e| MnError::Network {
+        stage: "远端执行命令".to_string(),
+        reason: e.to_string(),
+    })?;
     let mut args = target.base_opts();
     args.push(format!("{}@{}", target.user, target.host));
     args.push(cmd.to_string());
@@ -1004,7 +1020,9 @@ pub fn ssh_exec_with_stdin(
     let child = match &mut child {
         Ok(c) => c,
         Err(e) => {
-            if let Some(ap) = &askpass { ap.cleanup(); }
+            if let Some(ap) = &askpass {
+                ap.cleanup();
+            }
             return Err(MnError::Network {
                 stage: "远端执行命令".to_string(),
                 reason: format!("无法启动 ssh：{e}"),
@@ -1013,10 +1031,7 @@ pub fn ssh_exec_with_stdin(
     };
     // stdin 写入：密钥内容写入管道后关闭写端，ssh 转发 EOF 给远端命令。
     // （SSH_ASKPASS 已在 spawn 前设置，ssh 不会从 stdin 读密码响应）
-    let write_result = child
-        .stdin
-        .take()
-        .map(|mut stdin| stdin.write_all(&input));
+    let write_result = child.stdin.take().map(|mut stdin| stdin.write_all(&input));
     let _ = write_result;
     drop(child.stdin.take());
 
@@ -1028,8 +1043,12 @@ pub fn ssh_exec_with_stdin(
                 let mut so = String::new();
                 let mut se = String::new();
                 use std::io::Read as _;
-                if let Some(mut o) = child.stdout.take() { let _ = o.read_to_string(&mut so); }
-                if let Some(mut e) = child.stderr.take() { let _ = e.read_to_string(&mut se); }
+                if let Some(mut o) = child.stdout.take() {
+                    let _ = o.read_to_string(&mut so);
+                }
+                if let Some(mut e) = child.stderr.take() {
+                    let _ = e.read_to_string(&mut se);
+                }
                 break (status, se);
             }
             Ok(None) => {
@@ -1043,12 +1062,17 @@ pub fn ssh_exec_with_stdin(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break (std::process::ExitStatus::default(), format!("wait 失败：{e}"));
+                break (
+                    std::process::ExitStatus::default(),
+                    format!("wait 失败：{e}"),
+                );
             }
         }
     };
     let (status, se) = out;
-    if let Some(ap) = &askpass { ap.cleanup(); }
+    if let Some(ap) = &askpass {
+        ap.cleanup();
+    }
     if status.success() {
         Ok(())
     } else {
@@ -1062,9 +1086,17 @@ pub fn ssh_exec_with_stdin(
         Err(MnError::Network {
             stage: "远端执行命令".to_string(),
             reason: if tail.is_empty() {
-                format!("`{}` 失败（退出码 {:?}），无 stderr", truncate_cmd(cmd), status.code())
+                format!(
+                    "`{}` 失败（退出码 {:?}），无 stderr",
+                    truncate_cmd(cmd),
+                    status.code()
+                )
             } else {
-                format!("`{}` 失败：{}", truncate_cmd(cmd), tail.into_iter().rev().collect::<Vec<_>>().join(" / "))
+                format!(
+                    "`{}` 失败：{}",
+                    truncate_cmd(cmd),
+                    tail.into_iter().rev().collect::<Vec<_>>().join(" / ")
+                )
             },
         })
     }
@@ -1084,11 +1116,7 @@ pub fn ssh_exec_with_stdin(
 /// ## 密码安全
 /// `sudo -S` 的密码通过 stdin 传递（`ssh_exec_with_stdin` 机制），
 /// **密码不出现在 argv、不出现在远端进程列表、不写任何日志**。
-pub fn ssh_exec_with_sudo(
-    target: &SshTarget,
-    cmd: &str,
-    timeout_secs: u64,
-) -> MnResult<String> {
+pub fn ssh_exec_with_sudo(target: &SshTarget, cmd: &str, timeout_secs: u64) -> MnResult<String> {
     // 第一步：尝试 sudo -n（免密 sudo，最快路径）
     let sudo_n_cmd = format!("sudo -n bash -c {}", shell_quote(cmd));
     match ssh_exec(target, &sudo_n_cmd, timeout_secs) {
@@ -1108,7 +1136,12 @@ pub fn ssh_exec_with_sudo(
     let sudo_s_cmd = format!("sudo -S bash -c {}", shell_quote(cmd));
     if let Some(password) = target.password.as_deref() {
         // 密码通过 stdin 传递，不出现在 argv
-        match ssh_exec_with_stdin(target, &sudo_s_cmd, password.as_bytes().to_vec(), timeout_secs) {
+        match ssh_exec_with_stdin(
+            target,
+            &sudo_s_cmd,
+            password.as_bytes().to_vec(),
+            timeout_secs,
+        ) {
             Ok(()) => {
                 // stdin 已写入密码，sudo -S 会从 stdin 读取
                 // 但 ssh_exec_with_stdin 不返回 stdout，需要重新执行获取输出
@@ -1122,7 +1155,8 @@ pub fn ssh_exec_with_sudo(
     // 第三步：无密码可用，返回错误
     Err(MnError::Network {
         stage: "远端执行命令（sudo 提权）".to_string(),
-        reason: "sudo 提权失败：无免密 sudo 权限，且 SshTarget.password 为空，无法提供 root 密码".to_string(),
+        reason: "sudo 提权失败：无免密 sudo 权限，且 SshTarget.password 为空，无法提供 root 密码"
+            .to_string(),
     })
 }
 
@@ -1168,9 +1202,7 @@ fn ssh_exec_once_opts(
     if let Some(ap) = &askpass {
         ap.cleanup();
     }
-    let out = out.map_err(|e| {
-        SshFailure::Fatal(format!("无法启动 ssh：{e}"))
-    })?;
+    let out = out.map_err(|e| SshFailure::Fatal(format!("无法启动 ssh：{e}")))?;
 
     // 诊断（2026-11-18 压测排查）：非 0 退出时把原始 stderr 全文打日志，
     // 便于区分「认证失败/连接断/远端被杀」——线上错误的过滤视图经常
@@ -1236,13 +1268,7 @@ fn ssh_exec_once_opts(
             // 时先打 `--- 启动失败，关键日志 ---`，真正原因在随后的几行。
             // 只取前 3 行会恰好把结论留下、把原因丢掉；压成一行则让多行
             // 日志（参数回显、堆栈）彻底不可读。
-            let tail: Vec<&str> = real
-                .iter()
-                .rev()
-                .take(12)
-                .rev()
-                .cloned()
-                .collect();
+            let tail: Vec<&str> = real.iter().rev().take(12).rev().cloned().collect();
             format!(
                 "`{}` 失败（退出码 {:?}）：\n{}",
                 truncate_cmd(cmd),
@@ -1264,8 +1290,8 @@ fn ssh_exec_once_opts(
         //
         // 退出码 255 且 stderr 未命中「认证/配置类」关键词 → 视为连接层
         // 中断，可重试。判定逻辑见 [`classify_ssh_failure`]。
-        let transient = out.status.code() == Some(255)
-            && !real.iter().any(|l| is_deterministic_ssh_error(l));
+        let transient =
+            out.status.code() == Some(255) && !real.iter().any(|l| is_deterministic_ssh_error(l));
         return Err(if transient {
             SshFailure::Transient(reason)
         } else {
@@ -1448,10 +1474,7 @@ pub fn download_model_remote_with_progress(
         urls.push(&alt_url);
     }
     // 备用源 2: modelscope.cn（国内镜像）
-    let ms_url = url.replace(
-        "hf-mirror.com",
-        "modelscope.cn/api/v1/models",
-    );
+    let ms_url = url.replace("hf-mirror.com", "modelscope.cn/api/v1/models");
     if ms_url != url && !urls.contains(&ms_url.as_str()) {
         urls.push(&ms_url);
     }
@@ -1468,7 +1491,7 @@ pub fn download_model_remote_with_progress(
                 candidate_url,
                 dest,
                 expected_bytes,
-            expected_sha256,
+                expected_sha256,
                 hf_token,
                 on_progress,
                 should_cancel,
@@ -1476,9 +1499,7 @@ pub fn download_model_remote_with_progress(
             ) {
                 Ok(size) => return Ok(size),
                 Err(e) => {
-                    eprintln!(
-                        "[download] 第 {source_round} 轮 源站 {candidate_url} 下载失败：{e}"
-                    );
+                    eprintln!("[download] 第 {source_round} 轮 源站 {candidate_url} 下载失败：{e}");
                     last_err = Some(e);
                 }
             }
@@ -1493,15 +1514,13 @@ pub fn download_model_remote_with_progress(
         }
     }
 
-    Err(last_err.unwrap_or_else(|| {
-        MnError::Network {
-            stage: "云端下载模型".to_string(),
-            reason: format!(
-                "所有源站均下载失败（共尝试 {} 轮，每轮 {} 个源站）",
-                MAX_SOURCE_ROUNDS,
-                urls.len()
-            ),
-        }
+    Err(last_err.unwrap_or_else(|| MnError::Network {
+        stage: "云端下载模型".to_string(),
+        reason: format!(
+            "所有源站均下载失败（共尝试 {} 轮，每轮 {} 个源站）",
+            MAX_SOURCE_ROUNDS,
+            urls.len()
+        ),
     }))
 }
 
@@ -1698,7 +1717,8 @@ fn download_single_url(
             1800
         }
     };
-    let mut deadline = std::time::Instant::now() + std::time::Duration::from_secs(download_timeout_secs); // 基于模型大小的动态超时（可变：增长则续期）
+    let mut deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(download_timeout_secs); // 基于模型大小的动态超时（可变：增长则续期）
     let mut last_size: u64 = 0;
     let mut stalled: u32 = 0;
     // 当前轮次（1 起）与本轮已执行的续传次数（0 起）
@@ -1734,7 +1754,11 @@ fn download_single_url(
 
     loop {
         if should_cancel.map(|check| check()).unwrap_or(false) {
-            let _ = ssh_exec(target, &format!("{stop_cmd}; rm -f {}", shell_quote(&pid_file)), 30);
+            let _ = ssh_exec(
+                target,
+                &format!("{stop_cmd}; rm -f {}", shell_quote(&pid_file)),
+                30,
+            );
             return Err(MnError::Cancelled {
                 stage: "云端模型下载".to_string(),
             });
@@ -1773,9 +1797,7 @@ fn download_single_url(
                         ),
                     });
                 }
-                eprintln!(
-                    "[download] 轮询失败（第 {failed_polls} 次连续），跳过本次采样：{e}"
-                );
+                eprintln!("[download] 轮询失败（第 {failed_polls} 次连续），跳过本次采样：{e}");
                 continue;
             }
         };
@@ -1863,11 +1885,7 @@ fn download_single_url(
                             _ => true, // 无 sha 配置时信任大小
                         };
                         if sha_ok {
-                            let _ = ssh_exec(
-                                target,
-                                &format!("echo \"{size}\" > {q_ok}"),
-                                15,
-                            );
+                            let _ = ssh_exec(target, &format!("echo \"{size}\" > {q_ok}"), 15);
                             return Ok(size);
                         }
                     }
@@ -1888,8 +1906,12 @@ fn download_single_url(
             size_at_last_attempt = size;
 
             if stalled_attempts >= MAX_STALLED_ATTEMPTS {
-                let tail = ssh_exec(target, &format!("tail -5 {} 2>/dev/null", shell_quote(&log)), 60)
-                    .unwrap_or_default();
+                let tail = ssh_exec(
+                    target,
+                    &format!("tail -5 {} 2>/dev/null", shell_quote(&log)),
+                    60,
+                )
+                .unwrap_or_default();
                 return Err(MnError::Network {
                     stage: "云端下载模型".to_string(),
                     reason: format!(
@@ -1912,9 +1934,22 @@ fn download_single_url(
                     // 进程 + 删 .download.sh（含 CDN 签名 URL）/ .download.pid
                     // / .download.log。.part 断点文件保留（恢复后可从断点
                     // 续传），脚本与日志（URL 泄露面）必须删。
-                    let tail = ssh_exec(target, &format!("tail -5 {} 2>/dev/null", shell_quote(&log)), 60)
-                        .unwrap_or_default();
-                    let _ = ssh_exec(target, &format!("{stop_cmd}; rm -f {} {} {}", shell_quote(&script_path), shell_quote(&pid_file), shell_quote(&log)), 30);
+                    let tail = ssh_exec(
+                        target,
+                        &format!("tail -5 {} 2>/dev/null", shell_quote(&log)),
+                        60,
+                    )
+                    .unwrap_or_default();
+                    let _ = ssh_exec(
+                        target,
+                        &format!(
+                            "{stop_cmd}; rm -f {} {} {}",
+                            shell_quote(&script_path),
+                            shell_quote(&pid_file),
+                            shell_quote(&log)
+                        ),
+                        30,
+                    );
                     let total_attempts = MAX_ROUNDS * ATTEMPTS_PER_ROUND;
                     return Err(MnError::Network {
                         stage: "云端下载模型".to_string(),
@@ -2051,7 +2086,14 @@ pub fn clean_model_download_artifacts(target: &SshTarget, dest: &str) -> MnResul
         ),
         30,
     )?;
-    Ok(out.trim().lines().last().unwrap_or("0").trim().parse().unwrap_or(0))
+    Ok(out
+        .trim()
+        .lines()
+        .last()
+        .unwrap_or("0")
+        .trim()
+        .parse()
+        .unwrap_or(0))
 }
 
 /// 查询远端 GPU 总显存和当前空闲显存（字节）。
@@ -2162,7 +2204,6 @@ pub fn remote_file_gguf_architecture(target: &SshTarget, path: &str) -> MnResult
     }
 }
 
-
 /// 通用远端进程启动（Env 密钥模式引擎用，如 Strata）。
 ///
 /// 与 llama.cpp 的 [`start_llama_server_with_key`] 不同：
@@ -2183,7 +2224,7 @@ pub fn stop_engine_process(
     let pid_main = format!("{wd}/{pid_name}.pid");
     let pid_candidates = match extra_pid_file {
         Some(p) => format!("{pid_main} {p}"),
-        None => pid_main.clone(),
+        None => pid_main,
     };
     let script = format!(
         "PIDS=''; \
@@ -2210,7 +2251,6 @@ pub fn stop_engine_process(
 }
 
 /// 通用判据：`{pid_name}` 进程是否在指定端口上运行。
-
 
 /// 最小 shell 单引号转义（防注入）。
 fn shell_quote(s: &str) -> String {
@@ -2297,7 +2337,6 @@ pub fn engine_process_running_on_port(
     Ok(out.trim() == "yes")
 }
 
-
 /// 端口监听探测片段。
 ///
 /// 远端不一定装了 `ss`/`netstat`：都没有时退化为「只要进程还活着就算启动
@@ -2352,7 +2391,7 @@ mod ssh_e2e_tests {
         let key_target = SshTarget {
             host: password_target.host.clone(),
             port: password_target.port,
-            user: password_target.user.clone(),
+            user: password_target.user,
             password: None,
             identity_file: Some(key),
         };
@@ -2464,7 +2503,6 @@ mod stop_script_tests {
 
 #[cfg(test)]
 mod download_retry_tests {
-    use super::*;
 
     /// 停滞次数上限必须是 3，且必须真的被判定逻辑引用。
     ///

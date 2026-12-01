@@ -57,7 +57,11 @@ impl Orchestrator {
                 plan.engine.engine.display_name()
             )));
         };
-        let config = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let config = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let bind_host = config.cloud.bind_host.as_str();
         if bind_host != "127.0.0.1" && bind_host != "localhost" {
             eprintln!(
@@ -369,8 +373,7 @@ impl Orchestrator {
         // 「是不是厂商实例」只看 provider + instance_id 是否都有值：
         // `device_id` 只表示用户给这台机器起过名字，与托管归属无关。
         // 详见 `rollback_failed_cloud` 里的同一判据说明。
-        let vendor_managed =
-            !provider.trim().is_empty() && !instance_id.trim().is_empty();
+        let vendor_managed = !provider.trim().is_empty() && !instance_id.trim().is_empty();
         // 共享节点保护：用户复用的实例、或同机多模型的自建设备上，
         // 其它模型的推理可能正在运行。此时绝不能 stop_service（会停掉
         // 整机全部 llama-server 并关机），只能保留实例运行状态。
@@ -463,7 +466,14 @@ impl Orchestrator {
         // 六元组：(path, url, bytes, sha256, required, kind)。
         // required=true 的分片（如 flash-next 的 00002）下载失败必须阻断部署，
         // required=false 的可选辅助（mmproj/MTP）失败跳过不阻断。
-        let mut manifest: Vec<(String, Option<String>, Option<u64>, Option<String>, bool, String)> = vec![(
+        let mut manifest: Vec<(
+            String,
+            Option<String>,
+            Option<u64>,
+            Option<String>,
+            bool,
+            String,
+        )> = vec![(
             cloud_plan.model_path.clone(),
             cloud_plan.download_url.clone(),
             cloud_plan.download_bytes,
@@ -508,7 +518,7 @@ impl Orchestrator {
             // sha256 来自 manifest 五元组：主模型用 cloud_plan.download_sha256，
             // aux 文件用 aux.sha256（2026-11-23 修复：aux 之前 None 跳过校验）。
             // aux 仍跳过 GGUF 魔数校验（is_aux=true，mmproj 非 GGUF）。
-            let is_aux = path != main_model_path;
+            let _is_aux = path != main_model_path;
             let file_plan = mangosteen_core::plan::CloudPlan {
                 model_path: path.clone(),
                 download_url: url,
@@ -562,8 +572,8 @@ impl Orchestrator {
                 let pct = done.saturating_mul(100) / grand;
                 let bucket = pct / 5 * 5;
                 let prev = seen_pct.load(std::sync::atomic::Ordering::Relaxed);
-                if bucket > prev && bucket <= 100 {
-                    if seen_pct
+                if bucket > prev && bucket <= 100
+                    && seen_pct
                         .compare_exchange(
                             prev,
                             bucket,
@@ -584,7 +594,6 @@ impl Orchestrator {
                             ),
                         );
                     }
-                }
             };
             // 下载/加密的真实结果路径（P2：加密成功时为 .enc）。
             // 辅助模型（mmproj/MTP 等）下载失败不阻断部署：多模态投影与
@@ -594,7 +603,7 @@ impl Orchestrator {
             // 部署失败；修复后辅助文件缺失不再卡死部署）。
             let is_aux = path != main_model_path;
             let downloaded = match mangosteen_provider::orchestrator::download_model_node_inner(
-                &ssh,
+                ssh,
                 &file_plan,
                 hf_token.as_deref(),
                 Some(&staged),
@@ -702,16 +711,8 @@ impl Orchestrator {
             .clone()
             .ok_or_else(|| MnError::bad_request("部署方案缺少云端参数".to_string()))?;
 
-        // 自定义节点远端端口按节点维度分配：device_id 已确定，
-        // 不同节点可共享 8080，同节点必须递增。
-        let node_key = format!("device:{}", device.device.id);
-        cloud_plan.engine_port = self.allocate_remote_engine_port_for_node(&node_key);
-        cloud_plan.engine.port = cloud_plan.engine_port;
-        if let Some(c) = plan.cloud.as_mut() {
-            c.engine_port = cloud_plan.engine_port;
-            c.engine.port = cloud_plan.engine_port;
-        }
-
+        // 端口对已在 prepare_inner 统一分配（local_port + engine_port 绑定），
+        // 此处不再重新分配，直接使用 cloud_plan 中的值。
         sink(
             crate::progress::DeployStage::Selecting,
             crate::progress::StageOutcome::Done,
@@ -761,32 +762,15 @@ impl Orchestrator {
         // 保证下载进度可见、断点续传可控（2026-11-22 用户裁决）。
         self.download_all_node_models(&ssh, &mut cloud_plan, progress, sink)?;
 
-        // 本地端口严格以台账为准：若 cloud_plan.local_port 已被 deploy 层设置（历史复用），
-        // 直接复用，绝不再调用 allocate_local_port() 导致端口跳变；
-        // 否则才首次分配，并预留其它活跃记录端口避免撞车。
-        let local_port = if cloud_plan.local_port != 0 {
-            cloud_plan.local_port
-        } else {
-            // 先从台账读取其它活跃部署的本地端口，避免新部署撞端口
-            if let Ok(records) = self.state.list() {
-                for rec in &records {
-                    if rec.status.is_active() {
-                        if let Some(port) = rec.plan.local_access_port() {
-                            if port != 0 {
-                                self.scheduler().reserve_port(port);
-                            }
-                        }
-                    }
-                }
-            }
-            self.scheduler().allocate_local_port()
-        };
+        // 端口对已在 prepare_inner 统一分配（local_port + engine_port 绑定），
+        // 此处不再重新分配，直接使用 cloud_plan 中的值。
+        let local_port = cloud_plan.local_port;
         // 只回写端口到台账，不建隧道。隧道由 commit_cloud 在引擎启动后统一建立。
         if let Some(c) = plan.cloud.as_mut() {
             c.local_port = local_port;
             c.model_path = cloud_plan.model_path.clone();
         }
-        self.state.update_plan(&id, plan.clone())?;
+        self.state.update_plan(id, plan.clone())?;
 
         Ok(PreparedCloud {
             id: id.to_string(),
@@ -847,27 +831,15 @@ impl Orchestrator {
         ));
         let mut cloud = self.cloud();
         let orchestrator = cloud.as_mut().expect("checked above");
-        // 本地端口严格以台账为准：若 cloud_plan.local_port 已被 deploy 层设置（历史复用），
-        // 直接复用，绝不再调用 allocate_local_port() 导致端口跳变；
-        // 否则才首次分配，并预留其它活跃记录端口避免撞车。
-        let local_port = if cloud_plan.local_port != 0 {
-            cloud_plan.local_port
-        } else {
-            // 先从台账读取其它活跃部署的本地端口，避免新部署撞端口
-            if let Ok(records) = self.state.list() {
-                for rec in &records {
-                    if rec.status.is_active() {
-                        if let Some(port) = rec.plan.local_access_port() {
-                            if port != 0 {
-                                self.scheduler().reserve_port(port);
-                            }
-                        }
-                    }
-                }
-            }
-            self.scheduler().allocate_local_port()
-        };
-        let p = orchestrator.provision_resources(&constraints, &cloud_plan, Some(progress), local_port)?;
+        // 端口对已在 prepare_inner 统一分配（local_port + engine_port 绑定），
+        // 此处直接使用 cloud_plan 中的值，不再重新分配。
+        let local_port = cloud_plan.local_port;
+        let p = orchestrator.provision_resources(
+            &constraints,
+            &cloud_plan,
+            Some(progress),
+            local_port,
+        )?;
         let instance = p
             .instance
             .clone()
@@ -878,7 +850,10 @@ impl Orchestrator {
             .clone()
             .unwrap_or_else(|| "未知 IP".to_string());
         let node_ssh_port = instance.network.ssh_port.unwrap_or(22);
-        perf.note(&format!("实例已 Running: {}:{} · {}", node_ip, node_ssh_port, instance.id));
+        perf.note(&format!(
+            "实例已 Running: {}:{} · {}",
+            node_ip, node_ssh_port, instance.id
+        ));
         perf.leave("实例创建完成");
         perf.enter("节点配置(依赖安装+引擎准备)");
         let instance = p
@@ -921,11 +896,8 @@ impl Orchestrator {
             c.node_ip = instance.network.ssh_host.clone();
             c.node_ssh_port = instance.network.ssh_port;
             c.node_ssh_user = Some("root".to_string());
-            // 远端端口按节点维度分配：实例已确定 node_ip/instance_id，
-            // 此时才能准确判定「同节点已占用端口」。不同节点可共享 8080。
-            let node_key = format!("cloud:{}:{}", instance.provider, instance.id);
-            cloud_plan.engine_port = self.allocate_remote_engine_port_for_node(&node_key);
-            cloud_plan.engine.port = cloud_plan.engine_port;
+            // 端口对已在 prepare_inner 统一分配（local_port + engine_port 绑定），
+            // 此处不再重新分配，直接使用 cloud_plan 中的值。
             c.engine_port = cloud_plan.engine_port;
             c.engine.port = cloud_plan.engine_port;
         }
@@ -933,7 +905,7 @@ impl Orchestrator {
             provider: instance.provider.clone(),
             instance_id: instance.id.clone(),
         };
-        self.state.update_plan(&id, plan.clone())?;
+        self.state.update_plan(id, plan.clone())?;
         sink(
             crate::progress::DeployStage::Selecting,
             crate::progress::StageOutcome::Done,
@@ -1025,7 +997,11 @@ impl Orchestrator {
         // plan.cloud 的修改（local_port、engine_port、node_ip 等）
         // 需要同步到 cloud_plan，否则会被下面的赋值覆盖回旧值。
         cloud_plan.local_port = p.local_port;
-        cloud_plan.engine_port = plan.cloud.as_ref().map(|c| c.engine_port).unwrap_or(cloud_plan.engine_port);
+        cloud_plan.engine_port = plan
+            .cloud
+            .as_ref()
+            .map(|c| c.engine_port)
+            .unwrap_or(cloud_plan.engine_port);
         cloud_plan.engine.port = cloud_plan.engine_port;
         cloud_plan.node_ip = plan.cloud.as_ref().and_then(|c| c.node_ip.clone());
         cloud_plan.node_ssh_port = plan.cloud.as_ref().and_then(|c| c.node_ssh_port);
@@ -1093,15 +1069,17 @@ impl Orchestrator {
         //（2026-11-22 用户裁决：预下载 + Strata 复用，不重复下载）。
         // 2026-11-23 用户裁决：通过 EnginePlugin 多态方法 adapt_launch_args
         // 统一处理，引擎自管存储（Strata）覆写；llama.cpp 默认不动。
-        let engine_plugin = mangosteen_engine::plugin::plugin_for(
-            cloud_plan.engine.engine,
-        );
+        let engine_plugin = mangosteen_engine::plugin::plugin_for(cloud_plan.engine.engine);
         if !cloud_plan.engine.engine.capabilities().supports_model_path {
-            let model_size = mangosteen_engine::remote::remote_file_size(&ssh, &cloud_plan.engine.model_path)
-                .unwrap_or(0);
+            let model_size =
+                mangosteen_engine::remote::remote_file_size(&ssh, &cloud_plan.engine.model_path)
+                    .unwrap_or(0);
             if model_size > 0 {
                 if let Some(p) = engine_plugin {
-                    p.adapt_launch_args(&mut cloud_plan.engine.extra_args, &cloud_plan.engine.model_path);
+                    p.adapt_launch_args(
+                        &mut cloud_plan.engine.extra_args,
+                        &cloud_plan.engine.model_path,
+                    );
                 }
                 sink(
                     crate::progress::DeployStage::Launching,
@@ -1179,7 +1157,10 @@ impl Orchestrator {
                 return Err(e);
             }
         }
-        perf.enter(format!("拉起{}进程", cloud_plan.engine.engine.display_name()));
+        perf.enter(format!(
+            "拉起{}进程",
+            cloud_plan.engine.engine.display_name()
+        ));
         // TLS 探测（P1）：引导链已生成证书则启动参数含 --ssl-*（start_node_
         // engine 内部自动追加），这里探测证书存在性写台账——后续探活/relay
         // 按此走 https。探测失败按 false（明文）处理，不阻断部署。
@@ -1199,12 +1180,19 @@ impl Orchestrator {
                 }
             }
         }
-        let started =
-            mangosteen_provider::orchestrator::start_node_engine(&ssh, &workdir, &launch_config, cloud_plan.engine.engine);
+        let started = mangosteen_provider::orchestrator::start_node_engine(
+            &ssh,
+            &workdir,
+            &launch_config,
+            cloud_plan.engine.engine,
+        );
         // 日志语义修正（2026-11-23 用户裁决）：start_node_engine 只代表
         // 「启动命令已下发」，不代表引擎就绪。真正的「引擎启动完成」在
         // 下方远端就绪轮询通过后才输出。
-        perf.leave(&format!("{}启动命令已下发", cloud_plan.engine.engine.display_name()));
+        perf.leave(&format!(
+            "{}启动命令已下发",
+            cloud_plan.engine.engine.display_name()
+        ));
         if let Err(e) = started {
             self.rollback_failed_cloud(&id, &ssh, &workdir, &plan.origin, &e);
             return Err(e);
@@ -1230,8 +1218,9 @@ impl Orchestrator {
             // 远端就绪预算由引擎插件按模型规模差异化（小 1min / 中 3min / 大 5min）。
             // 远端文件大小若获取失败（SSH 通道受限等），按大模型（24 GiB，300s）保守估计，
             // 避免预算过短导致模型还在加载时被误判超时。
-            let model_size = mangosteen_engine::remote::remote_file_size(&ssh, &cloud_plan.model_path)
-                .unwrap_or(24 * 1024 * 1024 * 1024);
+            let model_size =
+                mangosteen_engine::remote::remote_file_size(&ssh, &cloud_plan.model_path)
+                    .unwrap_or(24 * 1024 * 1024 * 1024);
             // 就绪探测方案由引擎插件统一决定（命令模板 / 预算 / 是否需要 API Key），
             // provision 层只负责循环执行命令模板，直到 ready 或超时。
             // llama.cpp：HTTPS + API Key（自签证书 --insecure + --resolve）；
@@ -1251,7 +1240,8 @@ impl Orchestrator {
             let ready_cmd = probe.command_template.clone();
             // 部署去重（2026-11-25 用户要求）：启动前检查端口是否已监听，
             // 已监听则跳过启动（模型可能已部署）。
-            let model_name = cloud_plan.model_path
+            let model_name = cloud_plan
+                .model_path
                 .rsplit('/')
                 .next()
                 .unwrap_or(&cloud_plan.model_path);
@@ -1383,16 +1373,18 @@ impl Orchestrator {
         // 2026-11-23 实测：health_url(host=llama-server) 导致健康检查
         // 必然失败。网关转发层有自己的 host 逻辑（inference.rs 独立处理
         // llama-server 映射），此处只拼本地隧道 URL。
-        let engine_plugin = mangosteen_engine::plugin::plugin_for(
-            cloud_plan.engine.engine,
-        );
+        let engine_plugin = mangosteen_engine::plugin::plugin_for(cloud_plan.engine.engine);
         let tls_on = engine_plugin
             .map(|p| {
                 let ready = p.tls_ready(&ssh, &workdir);
                 p.tls_enabled(cloud_plan.tls && ready)
             })
             .unwrap_or(false);
-        let tls_cert_path = if tls_on { cloud_plan.tls_cert_path.clone() } else { None };
+        let tls_cert_path = if tls_on {
+            cloud_plan.tls_cert_path.clone()
+        } else {
+            None
+        };
         cloud_plan.tls = tls_on;
         cloud_plan.tls_cert_path = tls_cert_path;
         // 健康检查 URL：由引擎插件统一给出（scheme / 按 TLS 协商结果），
@@ -1420,7 +1412,7 @@ impl Orchestrator {
             });
         let health = probe.url;
         let _ = engine_plugin; // 插件已用于 TLS 协商与健康检查方案
-        // 健康检查超时由引擎插件按模型规模给出（替代固定 180s）。
+                               // 健康检查超时由引擎插件按模型规模给出（替代固定 180s）。
         let timeout = Duration::from_secs(probe.ready_budget_secs);
         perf.enter("健康检查就绪");
         let health_result = mangosteen_engine::remote::wait_http_ready_with_key(
@@ -1438,8 +1430,11 @@ impl Orchestrator {
                 Some(p) => p
                     .start_diagnostics(&ssh, &workdir, cloud_plan.engine_port)
                     .unwrap_or_else(|diag_err| format!("远端诊断获取失败：{diag_err}")),
-                None => format!("引擎 {} 未就绪（端口 {}）", 
-                    cloud_plan.engine.engine.display_name(), cloud_plan.engine_port),
+                None => format!(
+                    "引擎 {} 未就绪（端口 {}）",
+                    cloud_plan.engine.engine.display_name(),
+                    cloud_plan.engine_port
+                ),
             };
             let e = MnError::Network {
                 stage: "等待云端推理服务".to_string(),
@@ -1472,7 +1467,8 @@ impl Orchestrator {
             format!(
                 "推理进程已就绪（{} 通过）· 节点 {}@{}",
                 cloud_plan.engine.engine.capabilities().health_path,
-                ssh.user, ssh.host
+                ssh.user,
+                ssh.host
             ),
         );
         // 启动阶段通过引导隧道完成健康检查；此处确认同一条本地网关到
@@ -1504,7 +1500,7 @@ impl Orchestrator {
             if let Some(c) = rec.plan.cloud.as_mut() {
                 c.node_ip = Some(ssh.host.clone());
                 c.node_ssh_port = Some(ssh.port);
-                c.node_ssh_user = Some(ssh.user.clone());
+                c.node_ssh_user = Some(ssh.user);
                 c.local_port = local_port;
             }
             self.state.upsert(rec)?;
@@ -1532,25 +1528,25 @@ impl Orchestrator {
         err: &MnError,
     ) {
         // 本次部署自己的云端参数：engine_port 是「按端口停进程 / 关隧道」的依据。
-        let own = self
-            .state
-            .get(id)
-            .ok()
-            .flatten()
-            .and_then(|r| r.plan.cloud);
+        let own = self.state.get(id).ok().flatten().and_then(|r| r.plan.cloud);
 
         // 1. 只停**本次部署自己的**引擎进程。共享节点（用户复用的已有实例、
         //    或同机多模型的自建设备）上其它模型可能正在推理。停止判据
         //    按模型名（用户要求）：命令行 `--model <path>` 含本模型文件名
         //    才杀；台账缺模型路径时退回端口判据，绝不无差别全停。
         //    引擎感知（P0 修复，2026-11-25）：多态分发到引擎插件。
-        let engine = own.as_ref()
-            .map(|c| c.engine.engine)
-            .unwrap_or_default();
+        let engine = own.as_ref().map(|c| c.engine.engine).unwrap_or_default();
         let plugin = mangosteen_engine::builtin_plugin(engine);
         match own.as_ref().map(|c| {
             let p = c.model_path.rsplit('/').next().unwrap_or(&c.model_path);
-            (c.engine_port, if p.is_empty() { None } else { Some(p.to_string()) })
+            (
+                c.engine_port,
+                if p.is_empty() {
+                    None
+                } else {
+                    Some(p.to_string())
+                },
+            )
         }) {
             Some((_port, Some(m))) => {
                 let _ = plugin.map(|p| p.stop_by_model(ssh, workdir, &m));
@@ -1566,8 +1562,12 @@ impl Orchestrator {
         // 2. 只关本次部署自己的隧道，绝不能 close_all——那会把共享节点上
         //    其它模型的本地转发一起断掉。
         if let Some(c) = own.as_ref() {
-            let spec =
-                mangosteen_provider::orchestrator::tunnel_spec_for(ssh, c.engine_port, false, Some(c.engine_port));
+            let spec = mangosteen_provider::orchestrator::tunnel_spec_for(
+                ssh,
+                c.engine_port,
+                false,
+                Some(c.engine_port),
+            );
             if c.device_id.is_some() {
                 let _ = self.tunnels().close(&spec);
             } else if let Some(o) = self.cloud().as_mut() {
@@ -1592,8 +1592,7 @@ impl Orchestrator {
         // `provider` 与 `instance_id` 的组合语义：两者都非空 = 台账里记着
         // 厂商与实例号，可以调 API 关机。`device_id` 只是「用户给这台机器
         // 起了个名字」，与托管归属无关。
-        let vendor_managed =
-            !provider.trim().is_empty() && !instance_id.trim().is_empty();
+        let vendor_managed = !provider.trim().is_empty() && !instance_id.trim().is_empty();
         let shared_node = self
             .state
             .get(id)
@@ -1632,7 +1631,10 @@ pub(crate) fn generate_api_key_pub() -> String {
         f.read_exact(&mut buf).ok()?;
         Some(buf.iter().map(|b| format!("{b:02x}")).collect())
     }
-    if let Ok(out) = Command::new("openssl").args(["rand", "-hex", "32"]).output() {
+    if let Ok(out) = Command::new("openssl")
+        .args(["rand", "-hex", "32"])
+        .output()
+    {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -1657,7 +1659,7 @@ pub(crate) fn generate_api_key_pub() -> String {
 
 #[cfg(test)]
 mod safety_key_tests {
-    use super::*;
+    
 
     /// 纯函数版优先级解析（与 cloud_launch_config 内联逻辑同构）：
     /// config 配置 → 台账定钥 → 随机生成。

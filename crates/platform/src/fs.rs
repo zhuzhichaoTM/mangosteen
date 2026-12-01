@@ -77,8 +77,8 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> MnResult<()> {
     // 文件系统异常都可能让内容悄悄变形（例如截断在多字节字符中间）。
     // 配置文件与台账一旦损坏，症状会延后到下次启动才暴露，排查成本极高。
     // 这里多读一次（KB 级开销）换取确定性。
-    let actual = fs::read(path)
-        .map_err(|e| MnError::io(format!("回读 {} 校验", path.display()), &e))?;
+    let actual =
+        fs::read(path).map_err(|e| MnError::io(format!("回读 {} 校验", path.display()), &e))?;
     if actual != contents {
         return Err(MnError::io(
             format!("写入校验失败 {}", path.display()),
@@ -239,8 +239,7 @@ pub fn ensure_private_dir(path: &Path) -> MnResult<()> {
 /// 为什么在 platform：文件权限是平台差异，按基线必须收敛到本层，
 /// 上层（gateway/orchestration）不允许出现 `cfg(unix)`。
 pub fn write_private_file(path: &Path, content: &str) -> MnResult<()> {
-    fs::write(path, content)
-        .map_err(|e| MnError::io(format!("写入 {}", path.display()), &e))?;
+    fs::write(path, content).map_err(|e| MnError::io(format!("写入 {}", path.display()), &e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

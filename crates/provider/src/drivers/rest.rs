@@ -1098,7 +1098,7 @@ mod tests {
             name: "X-Api-Key".into(),
         };
         let d = RestDriver::new(
-            p.clone(),
+            p,
             Credentials::token("k"),
             MockTransport::always(200, "{}"),
         )

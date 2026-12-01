@@ -17,24 +17,16 @@ use mangosteen_core::config::SecretRef;
 use mangosteen_core::MnResult;
 
 use crate::cli::Args;
-use crate::commands::{build_gateway, load_config, reject_unknown_options};
+use crate::commands::{build_gateway, reject_unknown_options};
 use crate::output;
 
-use mangosteen_platform::paths;
 
 /// 允许的选项。
 ///
 /// 已移除的死选项（无任何执行分支，纯占位）：
 /// `--env`（环境变量读密码）、`--enable` / `--disable`（节点启停）。
 const ALLOWED: &[&str] = &[
-    "config",
-    "json",
-    "yes",
-    "quiet",
-    "user",
-    "workdir",
-    "password",
-    "name",
+    "config", "json", "yes", "quiet", "user", "workdir", "password", "name",
 ];
 
 /// 入口。
@@ -81,8 +73,7 @@ fn list(args: Args) -> MnResult<i32> {
             .collect();
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({"devices": arr}))
-                .unwrap_or_default()
+            serde_json::to_string_pretty(&serde_json::json!({"devices": arr})).unwrap_or_default()
         );
         return Ok(0);
     }
@@ -117,7 +108,12 @@ fn list(args: Args) -> MnResult<i32> {
                 d.port.to_string(),
                 d.user.clone(),
                 d.workdir.clone(),
-                if d.has_password() { "已配置" } else { "未配置" }.to_string(),
+                if d.has_password() {
+                    "已配置"
+                } else {
+                    "未配置"
+                }
+                .to_string(),
             ]
         })
         .collect();
@@ -145,13 +141,9 @@ fn add(args: Args) -> MnResult<i32> {
             "缺少端口号。用法：mangosteen device add <主机> <端口> [--user <用户>] [--workdir <目录>] [--password <密码>] [--name <名称>]",
         )
     })?;
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| {
-            mangosteen_core::MnError::bad_request(format!(
-                "端口号必须是数字，收到 `{port_str}`"
-            ))
-        })?;
+    let port: u16 = port_str.parse().map_err(|_| {
+        mangosteen_core::MnError::bad_request(format!("端口号必须是数字，收到 `{port_str}`"))
+    })?;
 
     let user = args
         .get("user")
@@ -179,12 +171,12 @@ fn add(args: Args) -> MnResult<i32> {
         } else {
             String::new()
         },
-        name: name.clone().unwrap_or_default(),
+        name: name.unwrap_or_default(),
         host: host.to_string(),
         port,
-        user: user.clone(),
+        user,
         password: SecretRef::None,
-        workdir: workdir.clone(),
+        workdir,
         created_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -221,7 +213,11 @@ fn add(args: Args) -> MnResult<i32> {
 
     output::print_success(&format!(
         "自定义节点已{} → {}",
-        if existing_index.is_some() { "更新" } else { "新增" },
+        if existing_index.is_some() {
+            "更新"
+        } else {
+            "新增"
+        },
         written.display()
     ));
     println!(
@@ -238,9 +234,7 @@ fn add(args: Args) -> MnResult<i32> {
 /// `device remove <id>` - 删除一个自定义节点。
 fn remove(args: Args) -> MnResult<i32> {
     let id = args.pos(2).ok_or_else(|| {
-        mangosteen_core::MnError::bad_request(
-            "缺少设备 ID。用法：mangosteen device remove <ID>",
-        )
+        mangosteen_core::MnError::bad_request("缺少设备 ID。用法：mangosteen device remove <ID>")
     })?;
 
     let gw = build_gateway(&args)?;
@@ -275,9 +269,7 @@ fn remove(args: Args) -> MnResult<i32> {
 /// `device test <id>` - 测试指定节点的 SSH 连通性。
 fn test(args: Args) -> MnResult<i32> {
     let id = args.pos(2).ok_or_else(|| {
-        mangosteen_core::MnError::bad_request(
-            "缺少设备 ID。用法：mangosteen device test <ID>",
-        )
+        mangosteen_core::MnError::bad_request("缺少设备 ID。用法：mangosteen device test <ID>")
     })?;
 
     let gw = build_gateway(&args)?;
@@ -315,21 +307,33 @@ fn print_device_help() {
     println!("自定义节点是用户自己的机器，部署时优先复用，不走云厂商创建。");
     println!();
     println!("{}", output::bold("子命令"));
-    println!("  {:<w$}  {}", "list", "列出所有自定义节点", w = 18);
-    println!("  {:<w$}  {}", "add", "新增一个自定义节点", w = 18);
-    println!("  {:<w$}  {}", "remove", "删除一个自定义节点", w = 18);
-    println!("  {:<w$}  {}", "test", "测试指定节点的 SSH 连通性", w = 18);
+    println!("  {:<w$}  列出所有自定义节点", "list", w = 18);
+    println!("  {:<w$}  新增一个自定义节点", "add", w = 18);
+    println!("  {:<w$}  删除一个自定义节点", "remove", w = 18);
+    println!("  {:<w$}  测试指定节点的 SSH 连通性", "test", w = 18);
     println!();
     println!("{}", output::bold("全局选项"));
-    println!("  {:<w$}  {}", "--config <path>", "指定配置文件", w = 22);
-    println!("  {:<w$}  {}", "--json", "以 JSON 输出（便于脚本处理）", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
+    println!("  {:<w$}  指定配置文件", "--config <path>", w = 22);
+    println!(
+        "  {:<w$}  以 JSON 输出（便于脚本处理）",
+        "--json",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("device add 选项"));
-    println!("  {:<w$}  {}", "--user <用户>", "SSH 登录用户名（默认 root）", w = 22);
-    println!("  {:<w$}  {}", "--workdir <目录>", "远端工作目录（默认 /home/deploy/mangosteen）", w = 22);
-    println!("  {:<w$}  {}", "--password <密码>", "SSH 登录密码", w = 22);
-    println!("  {:<w$}  {}", "--name <名称>", "节点显示名称", w = 22);
+    println!(
+        "  {:<w$}  SSH 登录用户名（默认 root）",
+        "--user <用户>",
+        w = 22
+    );
+    println!(
+        "  {:<w$}  远端工作目录（默认 /home/deploy/mangosteen）",
+        "--workdir <目录>",
+        w = 22
+    );
+    println!("  {:<w$}  SSH 登录密码", "--password <密码>", w = 22);
+    println!("  {:<w$}  节点显示名称", "--name <名称>", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen device list");
@@ -342,7 +346,7 @@ fn print_device_help() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    
 
     #[test]
     fn device_derive_id_is_stable() {

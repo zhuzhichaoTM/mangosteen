@@ -381,9 +381,7 @@ pub fn parse_openai_to_anthropic_response(
     status: u16,
     model_id: &str,
 ) -> MnResult<mangosteen_core::anthropic::MessagesResponse> {
-    use mangosteen_core::anthropic::{
-        ContentBlock, MessagesResponse, Usage,
-    };
+    use mangosteen_core::anthropic::{ContentBlock, MessagesResponse, Usage};
 
     if !(200..300).contains(&status) {
         return Err(upstream_error(body, status));
@@ -422,12 +420,10 @@ pub fn parse_openai_to_anthropic_response(
         .and_then(|arr| arr.first())
         .and_then(|c| c.get("finish_reason"))
         .and_then(|f| f.as_str())
-        .map(|s| {
-            match s {
-                "stop" => "end_turn".to_string(),
-                "length" => "max_tokens".to_string(),
-                _ => s.to_string(),
-            }
+        .map(|s| match s {
+            "stop" => "end_turn".to_string(),
+            "length" => "max_tokens".to_string(),
+            _ => s.to_string(),
         });
 
     Ok(MessagesResponse {
@@ -449,12 +445,9 @@ pub fn parse_openai_to_anthropic_response(
 /// 将 OpenAI 流式 chunk 转换为 Anthropic 流式事件。
 ///
 /// 返回 (event_type, data_json)，用于构造 SSE 响应。
-pub fn parse_openai_stream_to_anthropic(
-    chunk: &str,
-    model_id: &str,
-) -> Vec<(String, String)> {
+pub fn parse_openai_stream_to_anthropic(chunk: &str, _model_id: &str) -> Vec<(String, String)> {
     use mangosteen_core::anthropic::{
-        ContentBlock, Delta, MessageDelta, MessageStreamEvent, Usage,
+        Delta, MessageDelta, MessageStreamEvent, Usage,
     };
 
     let mut events = Vec::new();
@@ -537,9 +530,7 @@ pub fn parse_openai_stream_to_anthropic(
 
 /// 构造 Anthropic 流式响应的初始事件。
 pub fn build_anthropic_stream_start(model_id: &str) -> Vec<(String, String)> {
-    use mangosteen_core::anthropic::{
-        ContentBlock, MessagesResponse, MessageStreamEvent, Usage,
-    };
+    use mangosteen_core::anthropic::{ContentBlock, MessageStreamEvent, MessagesResponse, Usage};
 
     let mut events = Vec::new();
 

@@ -745,7 +745,7 @@ mod tests {
         };
         assert!(mk(Some(5)).is_in_stock());
         assert!(!mk(Some(0)).is_in_stock());
-        assert!(!mk(None).is_in_stock());  // 厂商不提供库存字段时视为无库存
+        assert!(!mk(None).is_in_stock()); // 厂商不提供库存字段时视为无库存
     }
 
     #[test]

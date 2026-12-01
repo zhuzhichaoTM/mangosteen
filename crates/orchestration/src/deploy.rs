@@ -173,9 +173,12 @@ impl Orchestrator {
         // 只停止该模型自己的进程、释放端口并移除台账；远端模型文件和实例
         // 保留，后续下载阶段会校验并复用资源。
         //
-        // 在 purge 前先保留同模型历史 local_port，部署时直接复用，
-        // 避免端口重新分配导致跳变（历史用 11435，新部署却分到 11436）。
-        let reuse_local_port = self.state.list()?.iter()
+        // 在 purge 前先保留同模型历史端口对，部署时直接复用，
+        // 避免端口重新分配导致跳变（历史用 11435/8080，新部署却分到 11436/8081）。
+        let reuse_port_pair = self
+            .state
+            .list()?
+            .iter()
             .find(|rec| {
                 let id = mangosteen_core::model::ModelEntry::derive_id(
                     &rec.plan.model.name,
@@ -184,7 +187,10 @@ impl Orchestrator {
                 );
                 id == wanted_id
             })
-            .and_then(|rec| rec.plan.local_access_port());
+            .and_then(|rec| {
+                let c = rec.plan.cloud.as_ref()?;
+                Some((c.local_port, c.engine_port))
+            });
         self.purge_model_deployments(&wanted_id)?;
 
         for rec in self.state.list()? {
@@ -260,16 +266,24 @@ impl Orchestrator {
                 return Err(e);
             }
         };
-        // 复用同模型历史 local_port（若有），部署时端口不跳变
-        if let Some(port) = reuse_local_port {
-            cloud_plan.local_port = port;
-        }
+
+        // ---- 端口对分配：local_port + engine_port 绑定 ----
+        //
+        // 优先复用台账中同模型的历史端口对（若有），保证端口不跳变；
+        // 否则分配新的 (local_port, engine_port) 对：
+        //   local_port = 11435 + N, engine_port = 8080 + N
+        let (local_port, engine_port) = if let Some((lp, ep)) = reuse_port_pair {
+            // 复用路径：台账已有完整端口对，直接复用
+            (lp, ep)
+        } else {
+            // 新模型：分配新的端口对
+            self.allocate_port_pair()
+        };
+        cloud_plan.local_port = local_port;
+        cloud_plan.engine_port = engine_port;
+        cloud_plan.engine.port = engine_port;
+
         let device = self.resolve_device(req);
-        // 远端端口不在此处预分配：节点标识（instance_id/node_ip）要等
-        // provision_resources 返回实例后才确定。此处 engine_port 保留
-        // build_cloud_plan 的默认值（引擎 capabilities.default_port），
-        // 由 prepare_vendor_node / prepare_device_node 在节点确定后
-        // 按节点维度重新分配（不同节点可共享 8080，同节点必须递增）。
         let why = self.scheduler().explain_local_failure(&evaluated);
         // 远端模型下载和节点配置由 prepare_cloud 按严格顺序执行：
         // 先等待实例创建并完成节点配置，再在节点侧下载模型。这里不能提前
@@ -277,37 +291,28 @@ impl Orchestrator {
         self.prepare_cloud(&evaluated, cloud_plan, trail, &why, device, sink)
     }
 
-    /// 为同一远端节点上的多个模型分配互不冲突的远端端口。
+    /// 为新部署分配 `(local_port, remote_port)` 端口对。
     ///
-    /// ## 为什么只看活跃部署
+    /// ## 映射规则
     ///
-    /// 只有 `ready` / `provisioning` 的记录才意味着「远端进程此刻真的占着
-    /// 这个端口」。把 `stopped` / `failed` 也算进来会让首台机器上的第一个
-    /// 模型莫名其妙从 8081 开始——那些历史记录早已不再监听。
+    /// `local_port = 11435 + N`，`remote_port = 8080 + N`，N 从 0 开始递增。
+    /// 端口对作为整体分配：本地端口唯一，远端端口跟随本地端口递增。
     ///
-    /// 历史记录里 `stopped` 的实例再次启动时会复用原有端口分配逻辑
-    /// （复用路径不经过这里），因此不会与这里的分配冲突。
-    pub(crate) fn allocate_remote_engine_port(&self) -> u16 {
-        let used: std::collections::BTreeSet<u16> = self
-            .state
-            .list()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|r| r.status.is_active())
-            .filter_map(|r| r.plan.cloud.map(|c| c.engine_port))
-            .collect();
-        (mangosteen_engine::remote::LLAMA_CPP_PORT..=8191u16)
-            .find(|port| !used.contains(port))
-            .unwrap_or(mangosteen_engine::remote::LLAMA_CPP_PORT)
-    }
+    /// ## 分配策略
+    ///
+    /// 1. 扫描台账中所有活跃部署的 `(local_port, engine_port)` 对；
+    /// 2. 找最小未被占用的偏移量 N；
+    /// 3. 返回 `(11435+N, 8080+N)`。
+    ///
+    /// 只有 `ready` / `provisioning` 的记录才算占用——`stopped` / `failed`
+    /// 的记录已释放端口，不阻塞新分配。
+    pub(crate) fn allocate_port_pair(&self) -> (u16, u16) {
+        const LOCAL_BASE: u16 = 11435;
+        const REMOTE_BASE: u16 = 8080;
+        const MAX_PORTS: u32 = 565; // 11435..=11999 对应 8080..=8644
 
-    /// 按节点维度分配远端端口：不同节点可重复使用 8080，同节点必须递增。
-    ///
-    /// `node_key` 是调用方确定的节点标识（如 `cloud:compshare:uhost-xxx`
-    /// 或 `device:dev-xxx`），在实例创建/设备确认后调用。
-    pub(crate) fn allocate_remote_engine_port_for_node(&self, node_key: &str) -> u16 {
-        // 收集同节点活跃部署已占用的端口
-        let used: std::collections::BTreeSet<u16> = self
+        // 收集活跃部署已占用的 (local_port, engine_port) 对
+        let used_pairs: std::collections::BTreeSet<(u16, u16)> = self
             .state
             .list()
             .unwrap_or_default()
@@ -315,34 +320,21 @@ impl Orchestrator {
             .filter(|r| r.status.is_active())
             .filter_map(|r| {
                 let c = r.plan.cloud?;
-                let other_key = Self::node_key_of(&c);
-                if other_key == node_key {
-                    Some(c.engine_port)
-                } else {
-                    None
-                }
+                Some((c.local_port, c.engine_port))
             })
             .collect();
 
-        (mangosteen_engine::remote::LLAMA_CPP_PORT..=8191u16)
-            .find(|port| !used.contains(port))
-            .unwrap_or(mangosteen_engine::remote::LLAMA_CPP_PORT)
-    }
-
-    /// 从 CloudPlan 提取节点标识（用于端口分配与冲突检查）。
-    ///
-    /// 优先级：reuse_instance_id+reuse_provider > node_ip > device_id。
-    /// 复用实例开机后 node_ip 才回填，故必须用复用标识做预分配。
-    fn node_key_of(c: &mangosteen_core::plan::CloudPlan) -> String {
-        if let (Some(inst), Some(prov)) = (&c.reuse_instance_id, &c.reuse_provider) {
-            format!("reuse:{prov}:{inst}")
-        } else if let Some(ip) = &c.node_ip {
-            format!("node:{ip}")
-        } else if let Some(dev) = &c.device_id {
-            format!("device:{dev}")
-        } else {
-            String::new()
+        // 找最小未占用的偏移量 N
+        for n in 0..MAX_PORTS {
+            let local = LOCAL_BASE + n as u16;
+            let remote = REMOTE_BASE + n as u16;
+            if !used_pairs.contains(&(local, remote)) {
+                return (local, remote);
+            }
         }
+
+        // 端口耗尽时退回基准（让启动阶段报错而非分配阶段）
+        (LOCAL_BASE, REMOTE_BASE)
     }
 
     /// 生成部署 ID。

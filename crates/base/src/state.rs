@@ -320,10 +320,7 @@ impl StateStore {
         );
         match self.save(&state) {
             Ok(()) => {
-                eprintln!(
-                    "[state] upsert: saved OK id={} path={:?}",
-                    id, self.path
-                );
+                eprintln!("[state] upsert: saved OK id={} path={:?}", id, self.path);
                 Ok(())
             }
             Err(e) => {
@@ -357,10 +354,7 @@ impl StateStore {
         }
         rec.plan = plan;
         rec.updated_at = mangosteen_core::time::now_unix();
-        eprintln!(
-            "[state] update_plan: id={} path={:?}",
-            id, self.path
-        );
+        eprintln!("[state] update_plan: id={} path={:?}", id, self.path);
         match self.save(&state) {
             Ok(()) => {
                 eprintln!(
@@ -507,19 +501,31 @@ impl StateStore {
         let removed_records: Vec<_> = state
             .deployments
             .iter()
-            .filter(|r| matches!(r.status, DeploymentStatus::Destroyed | DeploymentStatus::Failed))
-            .map(|r| (r.plan.id.clone(), r.status.as_str().to_string(), r.plan.model.name.clone()))
+            .filter(|r| {
+                matches!(
+                    r.status,
+                    DeploymentStatus::Destroyed | DeploymentStatus::Failed
+                )
+            })
+            .map(|r| {
+                (
+                    r.plan.id.clone(),
+                    r.status.as_str().to_string(),
+                    r.plan.model.name.clone(),
+                )
+            })
             .collect();
-        state
-            .deployments
-            .retain(|r| !matches!(r.status, DeploymentStatus::Destroyed | DeploymentStatus::Failed));
+        state.deployments.retain(|r| {
+            !matches!(
+                r.status,
+                DeploymentStatus::Destroyed | DeploymentStatus::Failed
+            )
+        });
         let removed = before - state.deployments.len();
         if removed > 0 {
             eprintln!(
                 "[state] prune_terminal: removed {} records: {:?} path={:?}",
-                removed,
-                removed_records,
-                self.path
+                removed, removed_records, self.path
             );
             self.save(&state)?;
         }
@@ -535,9 +541,12 @@ impl StateStore {
     pub fn prune_inactive(&self) -> MnResult<usize> {
         let mut state = self.load()?;
         let before = state.deployments.len();
-        state
-            .deployments
-            .retain(|r| matches!(r.status, DeploymentStatus::Ready | DeploymentStatus::Provisioning));
+        state.deployments.retain(|r| {
+            matches!(
+                r.status,
+                DeploymentStatus::Ready | DeploymentStatus::Provisioning
+            )
+        });
         let removed = before - state.deployments.len();
         if removed > 0 {
             self.save(&state)?;
@@ -868,12 +877,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(s.prune_terminal().unwrap(), 2);
-        let left: Vec<String> = s
-            .list()
-            .unwrap()
-            .into_iter()
-            .map(|r| r.plan.id)
-            .collect();
+        let left: Vec<String> = s.list().unwrap().into_iter().map(|r| r.plan.id).collect();
         assert!(left.contains(&"ok".to_string()));
         assert!(left.contains(&"stopped".to_string()));
         assert!(!left.contains(&"dead".to_string()));

@@ -14,8 +14,8 @@
 //! | `cheapest` | 最便宜优先（纯价格序） |
 //! | `providers` | 列出云服务商及其启用状态 |
 
-use mangosteen_core::MnResult;
 use mangosteen_core::policy::SelectionConstraints;
+use mangosteen_core::MnResult;
 
 use crate::cli::Args;
 use crate::commands::{build_gateway, reject_unknown_options};
@@ -166,7 +166,15 @@ fn instances_list(args: Args) -> MnResult<i32> {
         })
         .collect();
     output::print_table(
-        &["实例ID", "GPU型号", "GPU数量", "显存", "状态", "价格", "已部署模型"],
+        &[
+            "实例ID",
+            "GPU型号",
+            "GPU数量",
+            "显存",
+            "状态",
+            "价格",
+            "已部署模型",
+        ],
         &rows,
     );
     println!();
@@ -317,15 +325,12 @@ fn key(args: Args) -> MnResult<i32> {
     let available_providers: Vec<String> = cfg.providers.keys().cloned().collect();
 
     // 查找提供商配置
-    let provider_cfg = cfg
-        .providers
-        .get_mut(provider)
-        .ok_or_else(|| {
-            mangosteen_core::MnError::bad_request(format!(
-                "未找到厂商 `{provider}`。可用厂商：{}",
-                available_providers.join(", ")
-            ))
-        })?;
+    let provider_cfg = cfg.providers.get_mut(provider).ok_or_else(|| {
+        mangosteen_core::MnError::bad_request(format!(
+            "未找到厂商 `{provider}`。可用厂商：{}",
+            available_providers.join(", ")
+        ))
+    })?;
 
     // 处理 --enable / --disable
     if args.has("enable") {
@@ -356,7 +361,9 @@ fn key(args: Args) -> MnResult<i32> {
         if public_key.is_empty() {
             return Err(mangosteen_core::MnError::bad_request("公钥不能为空"));
         }
-        provider_cfg.options.insert("public_key".to_string(), public_key.to_string());
+        provider_cfg
+            .options
+            .insert("public_key".to_string(), public_key.to_string());
     }
 
     // 写入了私钥且未显式 --disable：自动启用该厂商。
@@ -371,7 +378,10 @@ fn key(args: Args) -> MnResult<i32> {
     gw.replace_config(cfg);
     gw.reload_cloud_drivers();
 
-    output::print_success(&format!("厂商 {provider} 配置已更新 → {}", written.display()));
+    output::print_success(&format!(
+        "厂商 {provider} 配置已更新 → {}",
+        written.display()
+    ));
     Ok(0)
 }
 
@@ -426,13 +436,17 @@ fn pick(args: Args) -> MnResult<i32> {
         let best = &ranked[0];
         println!(
             "  {}",
-            output::paint(&format!("最优：{}/{} [{}] ¥{:.3}/h · {:.1}GiB",
-                best.provider,
-                best.gpu_model,
-                best.region,
-                best.price_per_hour,
-                best.vram_bytes as f64 / (1u64 << 30) as f64
-            ), output::Color::Cyan)
+            output::paint(
+                &format!(
+                    "最优：{}/{} [{}] ¥{:.3}/h · {:.1}GiB",
+                    best.provider,
+                    best.gpu_model,
+                    best.region,
+                    best.price_per_hour,
+                    best.vram_bytes as f64 / (1u64 << 30) as f64
+                ),
+                output::Color::Cyan
+            )
         );
         println!();
         println!("{}", output::dim("打分明细："));
@@ -459,13 +473,16 @@ fn pick(args: Args) -> MnResult<i32> {
         .collect();
     for (i, c) in filtered.iter().enumerate() {
         let price_str = format!("¥{:.3}/h", c.price_per_hour);
-        let mem_str = c.memory_bytes
+        let mem_str = c
+            .memory_bytes
             .map(|b| format!("{:.1}GiB", b as f64 / (1u64 << 30) as f64))
             .unwrap_or_else(|| "--".to_string());
-        let cpu_str = c.cpu_cores
+        let cpu_str = c
+            .cpu_cores
             .map(|n| format!("{}核", n))
             .unwrap_or_else(|| "--".to_string());
-        let disk_str = c.disk_bytes
+        let disk_str = c
+            .disk_bytes
             .map(|b| format!("{:.0}GiB", b as f64 / (1u64 << 30) as f64))
             .unwrap_or_else(|| "--".to_string());
         println!(
@@ -558,10 +575,19 @@ fn cheapest(args: Args) -> MnResult<i32> {
                 provider.clone(),
                 spec.spec.gpu.model.clone(),
                 format!("{}x", spec.spec.gpu.count),
-                format!("{:.1} GiB", spec.spec.gpu.total_vram_bytes() as f64 / (1u64 << 30) as f64),
-                format!("{:.1} GiB", spec.spec.memory_bytes as f64 / (1u64 << 30) as f64),
+                format!(
+                    "{:.1} GiB",
+                    spec.spec.gpu.total_vram_bytes() as f64 / (1u64 << 30) as f64
+                ),
+                format!(
+                    "{:.1} GiB",
+                    spec.spec.memory_bytes as f64 / (1u64 << 30) as f64
+                ),
                 format!("{}核", spec.spec.cpu_cores),
-                format!("{:.0} GiB", spec.spec.disk_bytes as f64 / (1u64 << 30) as f64),
+                format!(
+                    "{:.0} GiB",
+                    spec.spec.disk_bytes as f64 / (1u64 << 30) as f64
+                ),
                 price_str,
                 spec.region.clone(),
             ]
@@ -569,7 +595,17 @@ fn cheapest(args: Args) -> MnResult<i32> {
         .collect();
 
     output::print_table(
-        &["服务商", "GPU型号", "数量", "显存", "内存", "CPU", "磁盘", "价格", "地域"],
+        &[
+            "服务商",
+            "GPU型号",
+            "数量",
+            "显存",
+            "内存",
+            "CPU",
+            "磁盘",
+            "价格",
+            "地域",
+        ],
         &rows,
     );
 
@@ -639,16 +675,17 @@ fn providers(args: Args) -> MnResult<i32> {
                 name.clone(),
                 display_name.clone(),
                 driver.clone(),
-                if *enabled { "启用".to_string() } else { "禁用".to_string() },
+                if *enabled {
+                    "启用".to_string()
+                } else {
+                    "禁用".to_string()
+                },
                 format!("{:.1}", priority),
             ]
         })
         .collect();
 
-    output::print_table(
-        &["名称", "显示名", "驱动", "状态", "权重"],
-        &rows,
-    );
+    output::print_table(&["名称", "显示名", "驱动", "状态", "权重"], &rows);
     println!();
     println!(
         "  {}",
@@ -656,7 +693,9 @@ fn providers(args: Args) -> MnResult<i32> {
     );
     println!(
         "  {}",
-        output::dim("用 `mangosteen cloud key <厂商> --secret <密钥> --public-key <公钥>` 更新密钥")
+        output::dim(
+            "用 `mangosteen cloud key <厂商> --secret <密钥> --public-key <公钥>` 更新密钥"
+        )
     );
 
     Ok(0)
@@ -669,16 +708,20 @@ fn print_cloud_help() {
     println!("云端算力管理。");
     println!();
     println!("{}", output::bold("子命令"));
-    println!("  {:<w$}  {}", "instances", "云端实例管理", w = 18);
-    println!("  {:<w$}  {}", "key", "云厂商密钥管理", w = 18);
-    println!("  {:<w$}  {}", "pick", "智能选点", w = 18);
-    println!("  {:<w$}  {}", "cheapest", "最便宜优先", w = 18);
-    println!("  {:<w$}  {}", "providers", "云服务商管理", w = 18);
+    println!("  {:<w$}  云端实例管理", "instances", w = 18);
+    println!("  {:<w$}  云厂商密钥管理", "key", w = 18);
+    println!("  {:<w$}  智能选点", "pick", w = 18);
+    println!("  {:<w$}  最便宜优先", "cheapest", w = 18);
+    println!("  {:<w$}  云服务商管理", "providers", w = 18);
     println!();
     println!("{}", output::bold("全局选项"));
-    println!("  {:<w$}  {}", "--config <path>", "指定配置文件", w = 22);
-    println!("  {:<w$}  {}", "--json", "以 JSON 输出（便于脚本处理）", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
+    println!("  {:<w$}  指定配置文件", "--config <path>", w = 22);
+    println!(
+        "  {:<w$}  以 JSON 输出（便于脚本处理）",
+        "--json",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen cloud instances list");
@@ -698,10 +741,14 @@ fn print_cloud_instances_help() {
     println!("云端实例管理。");
     println!();
     println!("{}", output::bold("子命令"));
-    println!("  {:<w$}  {}", "list", "列出云端实例（含已关机）", w = 18);
-    println!("  {:<w$}  {}", "start", "启动实例", w = 18);
-    println!("  {:<w$}  {}", "stop", "关闭实例", w = 18);
-    println!("  {:<w$}  {}", "destroy", "删除实例（需 --yes 确认）", w = 18);
+    println!("  {:<w$}  列出云端实例（含已关机）", "list", w = 18);
+    println!("  {:<w$}  启动实例", "start", w = 18);
+    println!("  {:<w$}  关闭实例", "stop", w = 18);
+    println!(
+        "  {:<w$}  删除实例（需 --yes 确认）",
+        "destroy",
+        w = 18
+    );
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen cloud instances list");
@@ -719,8 +766,12 @@ fn print_cloud_instances_list_help() {
     println!("列出云端实例（含已关机）。");
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--json", "以 JSON 输出（便于脚本处理）", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
+    println!(
+        "  {:<w$}  以 JSON 输出（便于脚本处理）",
+        "--json",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen cloud instances list");
@@ -736,12 +787,20 @@ fn print_cloud_instances_start_help() {
     println!("启动实例（开机）。");
     println!();
     println!("{}", output::bold("位置参数"));
-    println!("  {:<w$}  {}", "<厂商>/<实例ID>", "实例标识，如 compshare/uhost-xxx", w = 22);
+    println!(
+        "  {:<w$}  实例标识，如 compshare/uhost-xxx",
+        "<厂商>/<实例ID>",
+        w = 22
+    );
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--config <path>", "指定配置文件", w = 22);
-    println!("  {:<w$}  {}", "--json", "以 JSON 输出（便于脚本处理）", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
+    println!("  {:<w$}  指定配置文件", "--config <path>", w = 22);
+    println!(
+        "  {:<w$}  以 JSON 输出（便于脚本处理）",
+        "--json",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen cloud instances start compshare/uhost-1xkb7e7x9c28");
@@ -756,12 +815,20 @@ fn print_cloud_instances_stop_help() {
     println!("关闭实例（停止 GPU 计费，实例与磁盘保留）。");
     println!();
     println!("{}", output::bold("位置参数"));
-    println!("  {:<w$}  {}", "<厂商>/<实例ID>", "实例标识，如 compshare/uhost-xxx", w = 22);
+    println!(
+        "  {:<w$}  实例标识，如 compshare/uhost-xxx",
+        "<厂商>/<实例ID>",
+        w = 22
+    );
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--config <path>", "指定配置文件", w = 22);
-    println!("  {:<w$}  {}", "--json", "以 JSON 输出（便于脚本处理）", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
+    println!("  {:<w$}  指定配置文件", "--config <path>", w = 22);
+    println!(
+        "  {:<w$}  以 JSON 输出（便于脚本处理）",
+        "--json",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen cloud instances stop compshare/uhost-1xkb7e7x9c28");
@@ -776,13 +843,25 @@ fn print_cloud_instances_destroy_help() {
     println!("删除实例（销毁实例与磁盘，不可恢复）。");
     println!();
     println!("{}", output::bold("位置参数"));
-    println!("  {:<w$}  {}", "<厂商>/<实例ID>", "实例标识，如 compshare/uhost-xxx", w = 22);
+    println!(
+        "  {:<w$}  实例标识，如 compshare/uhost-xxx",
+        "<厂商>/<实例ID>",
+        w = 22
+    );
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--yes", "免确认直接执行（必须提供）", w = 22);
-    println!("  {:<w$}  {}", "--config <path>", "指定配置文件", w = 22);
-    println!("  {:<w$}  {}", "--json", "以 JSON 输出（便于脚本处理）", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
+    println!(
+        "  {:<w$}  免确认直接执行（必须提供）",
+        "--yes",
+        w = 22
+    );
+    println!("  {:<w$}  指定配置文件", "--config <path>", w = 22);
+    println!(
+        "  {:<w$}  以 JSON 输出（便于脚本处理）",
+        "--json",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen cloud instances destroy compshare/uhost-1xkb7e7x9c28 --yes");
@@ -798,16 +877,32 @@ fn print_cloud_key_help() {
     println!("管理云厂商密钥。");
     println!();
     println!("{}", output::bold("位置参数"));
-    println!("  {:<w$}  {}", "<厂商>", "云服务商名称（如 compshare、aliyun、autodl）", w = 22);
+    println!(
+        "  {:<w$}  云服务商名称（如 compshare、aliyun、autodl）",
+        "<厂商>",
+        w = 22
+    );
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--secret <密钥>", "更新厂商私钥（Secret Key，存储为加密文件）", w = 22);
-    println!("  {:<w$}  {}", "--public-key <公钥>", "更新厂商公钥（AccessKey ID，存储在 options 中）", w = 22);
-    println!("  {:<w$}  {}", "--enable", "启用该厂商", w = 22);
-    println!("  {:<w$}  {}", "--disable", "禁用该厂商", w = 22);
-    println!("  {:<w$}  {}", "--config <path>", "指定配置文件", w = 22);
-    println!("  {:<w$}  {}", "--json", "以 JSON 输出（便于脚本处理）", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
+    println!(
+        "  {:<w$}  更新厂商私钥（Secret Key，存储为加密文件）",
+        "--secret <密钥>",
+        w = 22
+    );
+    println!(
+        "  {:<w$}  更新厂商公钥（AccessKey ID，存储在 options 中）",
+        "--public-key <公钥>",
+        w = 22
+    );
+    println!("  {:<w$}  启用该厂商", "--enable", w = 22);
+    println!("  {:<w$}  禁用该厂商", "--disable", w = 22);
+    println!("  {:<w$}  指定配置文件", "--config <path>", w = 22);
+    println!(
+        "  {:<w$}  以 JSON 输出（便于脚本处理）",
+        "--json",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen cloud key compshare --secret <密钥> --public-key <公钥>");
@@ -824,13 +919,25 @@ fn print_cloud_pick_help() {
     println!("智能选点（四维打分：价格、延迟、可用性、硬件）。");
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--min-vram <GB>", "最小显存要求（GB）", w = 22);
-    println!("  {:<w$}  {}", "--max-price <元/小时>", "最高价格上限（元/小时）", w = 22);
-    println!("  {:<w$}  {}", "--explain", "显示打分明细", w = 22);
-    println!("  {:<w$}  {}", "--json", "以 JSON 输出（便于脚本处理）", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
-    println!("  {:<w$}  {}", "--require-stock", "要求库存充足", w = 22);
-    println!("  {:<w$}  {}", "--no-require-stock", "不要求库存", w = 22);
+    println!(
+        "  {:<w$}  最小显存要求（GB）",
+        "--min-vram <GB>",
+        w = 22
+    );
+    println!(
+        "  {:<w$}  最高价格上限（元/小时）",
+        "--max-price <元/小时>",
+        w = 22
+    );
+    println!("  {:<w$}  显示打分明细", "--explain", w = 22);
+    println!(
+        "  {:<w$}  以 JSON 输出（便于脚本处理）",
+        "--json",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
+    println!("  {:<w$}  要求库存充足", "--require-stock", w = 22);
+    println!("  {:<w$}  不要求库存", "--no-require-stock", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen cloud pick --max-price 1.5 --explain");
@@ -846,11 +953,19 @@ fn print_cloud_cheapest_help() {
     println!("最便宜优先（纯价格序）。");
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--min-vram <GB>", "最小显存要求（GB）", w = 22);
-    println!("  {:<w$}  {}", "--json", "以 JSON 输出（便于脚本处理）", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
-    println!("  {:<w$}  {}", "--require-stock", "要求库存充足", w = 22);
-    println!("  {:<w$}  {}", "--no-require-stock", "不要求库存", w = 22);
+    println!(
+        "  {:<w$}  最小显存要求（GB）",
+        "--min-vram <GB>",
+        w = 22
+    );
+    println!(
+        "  {:<w$}  以 JSON 输出（便于脚本处理）",
+        "--json",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
+    println!("  {:<w$}  要求库存充足", "--require-stock", w = 22);
+    println!("  {:<w$}  不要求库存", "--no-require-stock", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen cloud cheapest --min-vram 1");
@@ -866,8 +981,12 @@ fn print_cloud_providers_help() {
     println!("列出云服务商及其启用状态。");
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--json", "以 JSON 输出（便于脚本处理）", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
+    println!(
+        "  {:<w$}  以 JSON 输出（便于脚本处理）",
+        "--json",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen cloud providers");

@@ -162,8 +162,7 @@ impl Orchestrator {
         state: StateStore,
         models: ModelStore,
     ) -> MnResult<Self> {
-        let scheduler =
-            Scheduler::new(assessor.clone_for_scheduler(), config.scheduler.clone());
+        let scheduler = Scheduler::new(assessor.clone_for_scheduler(), config.scheduler.clone());
         scheduler.set_port_range(config.local.port_range_start, config.local.port_range_end)?;
         // 远端工作目录注入（模型/引擎路径拼接跟随 [cloud] remote_workdir）
         scheduler.set_remote_workdir(config.cloud.remote_workdir.clone());
@@ -254,7 +253,10 @@ impl Orchestrator {
 
     /// 配置快照（Arc 共享，读侧零阻塞）。
     pub fn config(&self) -> std::sync::Arc<Config> {
-        self.config.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 取调度器读锁。
@@ -306,7 +308,10 @@ impl Orchestrator {
                 ))
             })?;
 
-        let target = crate::deployment::DeviceTarget::from_config(&device, &self.config().cloud.remote_workdir);
+        let target = crate::deployment::DeviceTarget::from_config(
+            &device,
+            &self.config().cloud.remote_workdir,
+        );
         mangosteen_engine::remote::ssh_exec(&target.ssh, "true", 30)?;
         Ok(())
     }
@@ -322,9 +327,7 @@ impl Orchestrator {
     /// 细粒度锁的**唯一入口**：部署长操作（创建实例、等开机、下载权重）
     /// 只在真正操作隧道时短暂持有，绝不在整个部署期间占着不放，
     /// 否则管理 API 会被拖成「一直转圈」。
-    pub(crate) fn tunnels(
-        &self,
-    ) -> std::sync::MutexGuard<'_, TunnelManager> {
+    pub(crate) fn tunnels(&self) -> std::sync::MutexGuard<'_, TunnelManager> {
         // 锁中毒说明此前有线程在持锁期间 panic。隧道表本身只是一张
         // 「远端端口 → 本地转发」的映射，中毒后继续用它比直接崩掉整条
         // 部署链路代价小得多：`into_inner` 取出残余数据继续服务。
@@ -334,9 +337,7 @@ impl Orchestrator {
     }
 
     /// 取云端编排器锁（细粒度内部锁，见字段注释）。
-    pub(crate) fn cloud(
-        &self,
-    ) -> std::sync::MutexGuard<'_, Option<CloudOrchestrator>> {
+    pub(crate) fn cloud(&self) -> std::sync::MutexGuard<'_, Option<CloudOrchestrator>> {
         self.cloud.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -360,8 +361,7 @@ impl Orchestrator {
     pub fn replace_config(&self, cfg: Config) {
         {
             let mut sched = self.scheduler.write().unwrap_or_else(|e| e.into_inner());
-            *sched =
-                Scheduler::new(self.assessor.clone_for_scheduler(), cfg.scheduler.clone());
+            *sched = Scheduler::new(self.assessor.clone_for_scheduler(), cfg.scheduler.clone());
             // 端口区间可能被改过，重新设置（失败则保留旧值，不因设置页写错而崩溃）
             let _ = sched.set_port_range(cfg.local.port_range_start, cfg.local.port_range_end);
         }

@@ -19,8 +19,8 @@
 
 pub mod attachments;
 pub mod deployment;
-pub mod model_templates;
 pub mod inference;
+pub mod model_templates;
 pub mod models;
 pub mod pull;
 pub mod sessions;
@@ -61,7 +61,13 @@ fn remove_remote_paths(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '/' && (out.ends_with(' ') || out.ends_with('"') || out.ends_with('\'') || out.is_empty() || out.ends_with('(')) {
+        if c == '/'
+            && (out.ends_with(' ')
+                || out.ends_with('"')
+                || out.ends_with('\'')
+                || out.is_empty()
+                || out.ends_with('('))
+        {
             // 可能是路径开头，尝试匹配 /home/ /root/ /tmp/ /var/ 等
             let rest: String = chars.clone().take(30).collect();
             if rest.starts_with("home/")

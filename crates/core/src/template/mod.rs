@@ -33,7 +33,6 @@ use std::collections::BTreeMap;
 
 use crate::MnResult;
 
-
 /// 一层嵌套结构：父键 → 子键值对。
 pub type Nested = BTreeMap<String, BTreeMap<String, String>>;
 
@@ -155,11 +154,7 @@ pub fn parse_raw(text: &str) -> MnResult<RawTemplate> {
             // 2026-11-23 用户裁决：分片（如 IQ2_XS 的 00001/00002）也是
             // 主模型的一部分，全部填在 model 字段，不再挪 auxiliary_models。
             // 多个值统一以 `,` 连接存储，解析层 split 成 Vec。
-            if key == "model" && value.contains(',') {
-                out.scalars.insert(key, value);
-            } else {
-                out.scalars.insert(key, value);
-            }
+            out.scalars.insert(key, value);
             continue;
         }
 
@@ -343,7 +338,10 @@ pub trait ModelTemplateSchema: Send + Sync {
 ///   其余 → SimpleGgufSchema），兼容旧模板/测试
 ///
 /// 新增模型 = 新建 `template/<model>.rs`（模板正文声明 engine/framework）→ 自动选对 schema。
-pub fn schema_for_text_with_model(model: &str, text: &str) -> Option<&'static dyn ModelTemplateSchema> {
+pub fn schema_for_text_with_model(
+    model: &str,
+    text: &str,
+) -> Option<&'static dyn ModelTemplateSchema> {
     let raw = parse_raw(text).ok()?;
     let engine = raw.get("engine").unwrap_or("").trim().to_lowercase();
     if engine == "strata" {
@@ -356,7 +354,10 @@ pub fn schema_for_text_with_model(model: &str, text: &str) -> Option<&'static dy
     // 无 engine/framework 声明时：按 model_id + 传入的 model 名推断（兼容旧模板/测试）
     let model_id = raw.get("model_id").unwrap_or("").trim().to_lowercase();
     let combined = format!("{model_id} {model} {text}").to_lowercase();
-    if combined.contains("qwen3.8-27b") || combined.contains("uncensored") || text.contains("parallel:") {
+    if combined.contains("qwen3.8-27b")
+        || combined.contains("uncensored")
+        || text.contains("parallel:")
+    {
         return Some(&Qwen38Schema);
     }
     Some(&SimpleGgufSchema)
@@ -375,27 +376,19 @@ pub fn schema_for(model: &str) -> Option<&'static dyn ModelTemplateSchema> {
 }
 
 /// 全部已注册 schema（供测试与兼容）。
-static SCHEMAS: &[&dyn ModelTemplateSchema] = &[
-    &SimpleGgufSchema,
-    &Qwen38Schema,
-    &QwenFlashNextSchema,
-];
+#[allow(dead_code)]
+static SCHEMAS: &[&dyn ModelTemplateSchema] =
+    &[&SimpleGgufSchema, &Qwen38Schema, &QwenFlashNextSchema];
 
 /// 当前支持的模型清单（从 BUILTIN_TEMPLATES 提取，供 CLI/UI 展示与校验）。
 ///
 /// 不再依赖静态 SCHEMAS 数组——模型清单由 template/ 目录下的文件自动决定。
-/// 去重（qwen3.8-27b 有 default/uncensored 两个槽位）。
+/// 去重（同一模型只保留一个 `default` 槽位；变体作为独立 model_id 注册）。
 pub fn supported_models() -> Vec<&'static str> {
     let mut seen = std::collections::HashSet::new();
     BUILTIN_TEMPLATES
         .iter()
-        .filter_map(|(m, _, _, _)| {
-            if seen.insert(*m) {
-                Some(*m)
-            } else {
-                None
-            }
-        })
+        .filter_map(|(m, _, _, _)| if seen.insert(*m) { Some(*m) } else { None })
         .collect()
 }
 
@@ -403,7 +396,6 @@ pub fn supported_models() -> Vec<&'static str> {
 ///
 /// ## 为什么内置模板也放这里
 ///
-
 
 /* ------------------------------------------------------------ 通用单文件模型 */
 
@@ -590,11 +582,7 @@ impl ModelTemplateSchema for Qwen38Schema {
         // 进程命令行毫无变化，实测最终启动命令里根本没有 `--ubatch-size`。
         // 现在把它接进 extra_args，模板写什么就下发什么。
         let mut extra_args = Vec::new();
-        for key in [
-            "parallel",
-            "image_max_tokens",
-            "mtmd_batch_max_tokens",
-        ] {
+        for key in ["parallel", "image_max_tokens", "mtmd_batch_max_tokens"] {
             if let Some(v) = raw.get(key) {
                 extra_args.push(format!("--{}", key.replace('_', "-")));
                 extra_args.push(v.to_string());
@@ -682,7 +670,7 @@ pub struct QwenFlashNextSchema;
 
 impl ModelTemplateSchema for QwenFlashNextSchema {
     fn model_names(&self) -> &'static [&'static str] {
-        &["qwen3.8-flash-next-125b-iq2xs", "qwen3.6-35b-a3b"]
+        &["qwen3.8-flash-next-125b", "qwen3.6-35b-a3b"]
     }
 
     fn parse(&self, raw: &RawTemplate) -> MnResult<ModelDeploySpec> {
@@ -950,9 +938,9 @@ mod tests {
     fn uncensored() -> &'static str {
         BUILTIN_TEMPLATES
             .iter()
-            .find(|(m, s, _, _)| *m == "qwen3.8-27b" && *s == "uncensored")
+            .find(|(m, s, _, _)| *m == "qwen3.8-27b-uncensored" && *s == "default")
             .map(|(_, _, _, t)| *t)
-            .expect("内置模板必须包含 qwen3.8-27b/uncensored")
+            .expect("内置模板必须包含 qwen3.8-27b-uncensored/default")
     }
 
     /// 一段**专供解析器语法测试**的合成正文：带嵌套与列表，不参与业务断言。
@@ -972,20 +960,6 @@ speculative:
   draft_n_max: 2
 multimodal:
   mmproj: mmproj-synthetic-F16.gguf"#;
-
-    const DEFAULT_05B: &str = r#"template: default
-model_id: qwen2.5-0.5b
-quantization: 4-bit (Q4_K_M)
-source: https://hf-mirror.com/Qwen/Qwen2.5-0.5B-Instruct-GGUF
-framework: llama.cpp
-binary: llama-server
-model: qwen2.5-0.5b-instruct-q4_k_m.gguf
-context: 8192
-gpu_layers: 99
-batch: 512
-ubatch: 128
-cache_k: q4_0
-cache_v: q4_0"#;
 
     /* ---- 语法层 ---- */
 
@@ -1014,12 +988,9 @@ cache_v: q4_0"#;
 
     #[test]
     fn qwen38_schema_extracts_multimodal_and_draft() {
-        let spec = resolve("qwen3.8-27b", uncensored()).unwrap();
-        assert_eq!(spec.template_name, "Uncensored");
-        assert_eq!(
-            spec.model_file,
-            "Qwen3.8-27B-Uncensored-Q4_K_M.gguf"
-        );
+        let spec = resolve("qwen3.8-27b-uncensored", uncensored()).unwrap();
+        assert_eq!(spec.template_name, "default");
+        assert_eq!(spec.model_file, "Qwen3.8-27B-Uncensored-Q4_K_M.gguf");
         // 下载地址必须来自模板 repository，而不是硬编码
         assert!(
             spec.download_url
@@ -1027,7 +998,10 @@ cache_v: q4_0"#;
             "下载地址应来自模板 repository：{}",
             spec.download_url
         );
-        assert!(!spec.download_url.contains("unsloth"), "绝不能回落到默认仓库");
+        assert!(
+            !spec.download_url.contains("unsloth"),
+            "绝不能回落到默认仓库"
+        );
         // 融合版主权重已内嵌 MTP，模板只声明投影器一个辅助文件
         assert_eq!(spec.aux_files.len(), 1);
         assert_eq!(
@@ -1056,7 +1030,7 @@ cache_v: q4_0"#;
     /// 同一个模型换模板正文，产出完全不同的部署规格——这正是用户要的能力。
     #[test]
     fn same_model_different_template_yields_different_spec() {
-        let a = resolve("qwen3.8-27b", uncensored()).unwrap();
+        let a = resolve("qwen3.8-27b-uncensored", uncensored()).unwrap();
         let b = resolve(
             "qwen3.8-27b",
             "template: default\nsource: https://hf-mirror.com/\n\
@@ -1069,6 +1043,16 @@ cache_v: q4_0"#;
         assert_ne!(a.context, b.context);
     }
 
+    /// uncensored 是独立 model_id（`qwen3.8-27b-uncensored`），与
+    /// `qwen3.8-27b` 是两个不同模型；测试改用真实的 model_id 调用 resolve，
+    /// 验证「独立模型 + default 槽位」这条路径也能产出正确规格。
+    #[test]
+    fn uncensored_independent_model_id() {
+        let spec = resolve("qwen3.8-27b-uncensored", uncensored()).unwrap();
+        assert_eq!(spec.model_file, "Qwen3.8-27B-Uncensored-Q4_K_M.gguf");
+        assert_eq!(spec.template_name, "default");
+    }
+
     #[test]
     fn unknown_model_is_rejected_explicitly() {
         // resolve 现在基于模板正文的 engine/framework 字段选 schema，
@@ -1076,7 +1060,10 @@ cache_v: q4_0"#;
         // engine/framework 声明的正文（无法匹配任何 schema）来测「暂不支持」。
         let e = resolve("llama-99", "template: X\ncontext: 8192\n").unwrap_err();
         let msg = e.to_string();
-        assert!(msg.contains("暂不支持") || msg.contains("config_template"), "{msg}");
+        assert!(
+            msg.contains("暂不支持") || msg.contains("config_template"),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -1093,7 +1080,7 @@ cache_v: q4_0"#;
 
     #[test]
     fn aux_url_points_to_same_repo() {
-        let spec = resolve("qwen3.8-27b", uncensored()).unwrap();
+        let spec = resolve("qwen3.8-27b-uncensored", uncensored()).unwrap();
         let url = spec
             .aux_url("mmproj-Qwen3.8-27B-Uncensored-F16.gguf")
             .expect("投影器必须在辅助清单里");
@@ -1113,7 +1100,7 @@ cache_v: q4_0"#;
     /// 现在断言直接从 `BUILTIN_TEMPLATES` 取正文，任何字段漂移都会红。
     #[test]
     fn builtin_uncensored_points_at_current_repo() {
-        let spec = resolve("qwen3.8-27b", uncensored()).unwrap();
+        let spec = resolve("qwen3.8-27b-uncensored", uncensored()).unwrap();
         assert_eq!(spec.model_file, "Qwen3.8-27B-Uncensored-Q4_K_M.gguf");
         assert!(
             spec.download_url.contains("JonathanColetti"),
@@ -1131,7 +1118,10 @@ cache_v: q4_0"#;
     fn all_registered_schemas_have_unique_model_names() {
         let mut seen = std::collections::HashSet::new();
         for name in supported_models() {
-            assert!(seen.insert(name.to_ascii_lowercase()), "模型名重复注册：{name}");
+            assert!(
+                seen.insert(name.to_ascii_lowercase()),
+                "模型名重复注册：{name}"
+            );
         }
     }
 
@@ -1141,7 +1131,7 @@ cache_v: q4_0"#;
     #[test]
     fn strata_template_parses_sha256() {
         const STRATA_TEMPLATE: &str = r#"template: default
-model_id: qwen3.8-flash-next-125b-iq2xs
+model_id: qwen3.8-flash-next-125b
 engine: strata
 source: https://hf-mirror.com/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
 framework: strata
@@ -1151,7 +1141,7 @@ sha256: d1a8e2ca57f818f5e9523badb73242e8c4444e27860931d0a391fcbb83e9f195
 family: qwen
 model_quant: iq2_xs
 context: 65536"#;
-        let spec = resolve("qwen3.8-flash-next-125b-iq2xs", STRATA_TEMPLATE).unwrap();
+        let spec = resolve("qwen3.8-flash-next-125b", STRATA_TEMPLATE).unwrap();
         assert_eq!(
             spec.sha256.as_deref(),
             Some("d1a8e2ca57f818f5e9523badb73242e8c4444e27860931d0a391fcbb83e9f195"),
@@ -1164,7 +1154,7 @@ context: 65536"#;
     #[test]
     fn strata_template_sha256_optional() {
         const STRATA_TEMPLATE: &str = r#"template: default
-model_id: qwen3.8-flash-next-125b-iq2xs
+model_id: qwen3.8-flash-next-125b
 engine: strata
 source: https://hf-mirror.com/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
 framework: strata
@@ -1173,8 +1163,12 @@ model: IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf
 family: qwen
 model_quant: iq2_xs
 context: 65536"#;
-        let spec = resolve("qwen3.8-flash-next-125b-iq2xs", STRATA_TEMPLATE).unwrap();
-        assert!(spec.sha256.is_none(), "未配置 sha256 时应为 None：{:?}", spec.sha256);
+        let spec = resolve("qwen3.8-flash-next-125b", STRATA_TEMPLATE).unwrap();
+        assert!(
+            spec.sha256.is_none(),
+            "未配置 sha256 时应为 None：{:?}",
+            spec.sha256
+        );
     }
 
     /* ---- 任务 2：Strata CLI 参数对齐 ---- */
@@ -1188,7 +1182,7 @@ context: 65536"#;
     #[test]
     fn strata_template_extra_args_only_valid_flags() {
         const STRATA_TEMPLATE: &str = r#"template: default
-model_id: qwen3.8-flash-next-125b-iq2xs
+model_id: qwen3.8-flash-next-125b
 engine: strata
 source: https://hf-mirror.com/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
 framework: strata
@@ -1201,20 +1195,54 @@ vision: on
 kv: int8
 mtp: on
 parallel: 2"#;
-        let spec = resolve("qwen3.8-flash-next-125b-iq2xs", STRATA_TEMPLATE).unwrap();
+        let spec = resolve("qwen3.8-flash-next-125b", STRATA_TEMPLATE).unwrap();
 
         // 必须包含合法 flag
-        assert!(spec.extra_args.contains(&"--family".to_string()), "必须包含 --family：{:?}", spec.extra_args);
-        assert!(spec.extra_args.contains(&"--model".to_string()), "必须包含 --model：{:?}", spec.extra_args);
-        assert!(spec.extra_args.contains(&"--context".to_string()), "必须包含 --context：{:?}", spec.extra_args);
-        assert!(spec.extra_args.contains(&"--vision".to_string()), "必须包含 --vision：{:?}", spec.extra_args);
+        assert!(
+            spec.extra_args.contains(&"--family".to_string()),
+            "必须包含 --family：{:?}",
+            spec.extra_args
+        );
+        assert!(
+            spec.extra_args.contains(&"--model".to_string()),
+            "必须包含 --model：{:?}",
+            spec.extra_args
+        );
+        assert!(
+            spec.extra_args.contains(&"--context".to_string()),
+            "必须包含 --context：{:?}",
+            spec.extra_args
+        );
+        assert!(
+            spec.extra_args.contains(&"--vision".to_string()),
+            "必须包含 --vision：{:?}",
+            spec.extra_args
+        );
         // 本轮新增：--kv / --mtp / --parallel 必须被映射
-        assert!(spec.extra_args.contains(&"--kv".to_string()), "必须包含 --kv：{:?}", spec.extra_args);
-        assert!(spec.extra_args.contains(&"--mtp".to_string()), "必须包含 --mtp：{:?}", spec.extra_args);
-        assert!(spec.extra_args.contains(&"--parallel".to_string()), "必须包含 --parallel：{:?}", spec.extra_args);
+        assert!(
+            spec.extra_args.contains(&"--kv".to_string()),
+            "必须包含 --kv：{:?}",
+            spec.extra_args
+        );
+        assert!(
+            spec.extra_args.contains(&"--mtp".to_string()),
+            "必须包含 --mtp：{:?}",
+            spec.extra_args
+        );
+        assert!(
+            spec.extra_args.contains(&"--parallel".to_string()),
+            "必须包含 --parallel：{:?}",
+            spec.extra_args
+        );
 
         // 绝不能包含 llama.cpp 专属 flag
-        for bad in ["--flash-attn", "--flash_attn", "--batch", "--ubatch", "--gpu-layers"] {
+        for bad in [
+            "--flash-attn",
+            "--flash_attn",
+            "--batch",
+            "--ubatch",
+            "--gpu-layers",
+        ] {
             assert!(
                 !spec.extra_args.iter().any(|a| a == bad),
                 "Strata extra_args 不得包含 {bad}：{:?}",
@@ -1227,14 +1255,19 @@ parallel: 2"#;
     #[test]
     fn strata_template_extra_args_empty_ok() {
         const STRATA_TEMPLATE: &str = r#"template: default
-model_id: qwen3.8-flash-next-125b-iq2xs
+model_id: qwen3.8-flash-next-125b
 engine: strata
 source: https://hf-mirror.com/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
 framework: strata
 binary: strata
 model: IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf"#;
-        let spec = resolve("qwen3.8-flash-next-125b-iq2xs", STRATA_TEMPLATE).unwrap();
-        assert_eq!(spec.extra_args.len(), 0, "无额外参数时应为空：{:?}", spec.extra_args);
+        let spec = resolve("qwen3.8-flash-next-125b", STRATA_TEMPLATE).unwrap();
+        assert_eq!(
+            spec.extra_args.len(),
+            0,
+            "无额外参数时应为空：{:?}",
+            spec.extra_args
+        );
         assert_eq!(spec.engine.as_deref(), Some("strata"));
     }
 
@@ -1245,8 +1278,8 @@ model: IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf"#;
     fn strata_model_is_registered() {
         let names = supported_models();
         assert!(
-            names.iter().any(|n| n == &"qwen3.8-flash-next-125b-iq2xs"),
-            "qwen3.8-flash-next-125b-iq2xs 必须在支持模型列表里：{names:?}"
+            names.iter().any(|n| n == &"qwen3.8-flash-next-125b"),
+            "qwen3.8-flash-next-125b 必须在支持模型列表里：{names:?}"
         );
     }
 }

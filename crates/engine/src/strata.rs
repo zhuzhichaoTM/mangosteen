@@ -32,7 +32,6 @@
 //! 传给 strata。Strata 侧在其数据目录发现同量化文件时直接复用，
 //! 未命中则由它自行下载（此时下载阶段已把网络与磁盘准备好）。
 
-use std::time::Duration;
 
 use mangosteen_core::config::{ApiKeyMode, InferenceEngine};
 use mangosteen_core::plan::{EngineLaunchConfig, LocalPlan};
@@ -206,14 +205,14 @@ impl EnginePlugin for StrataEngine {
             return Ok(Some(probe.to_string()));
         }
         // 远端没有：用官方安装脚本安装到 workdir（幂等）
-        let install_url = url
-            .filter(|u| !u.trim().is_empty())
-            .ok_or_else(|| MnError::EngineLaunch {
-                binary: "strata".into(),
-                reason: "远端未安装 strata，且配置未提供 cloud.strata_install_url。\
+        let install_url =
+            url.filter(|u| !u.trim().is_empty())
+                .ok_or_else(|| MnError::EngineLaunch {
+                    binary: "strata".into(),
+                    reason: "远端未安装 strata，且配置未提供 cloud.strata_install_url。\
                          请设置该字段（官方 install.sh 地址）或在镜像中预装 strata。"
-                    .into(),
-            })?;
+                        .into(),
+                })?;
         remote::ssh_exec(
             target,
             &format!(
@@ -244,21 +243,25 @@ impl EnginePlugin for StrataEngine {
         // 便于确认调用的引擎与参数是否符合预期。
         eprintln!(
             "[strata-start] 节点: {}:{}, workdir: {}, 参数: {}",
-            target.host, target.port, workdir,
+            target.host,
+            target.port,
+            workdir,
             launch.args.join(" ")
         );
         let wd = workdir.trim_end_matches('/');
         // Strata 支持 --port N（2026-11-25 用户确认）：从 args 中提取 --port 值
-        let port = launch.args.iter()
+        let port = launch
+            .args
+            .iter()
             .position(|a| a == "--port")
             .and_then(|i| launch.args.get(i + 1))
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(8080);
         let args = &launch.args;
         let _ = port; // port 已在 strata_args 中追加到 args
-        // 不用 shell_quote：它是给 ssh 转义的，会把 "--vision" 转成 "'--vision'"，
-        // Strata CLI 会把引号当参数的一部分，导致解析错误。
-        // Strata 参数都是标准 flag + 值，不需要 shell 转义，直接 join 即可。
+                      // 不用 shell_quote：它是给 ssh 转义的，会把 "--vision" 转成 "'--vision'"，
+                      // Strata CLI 会把引号当参数的一部分，导致解析错误。
+                      // Strata 参数都是标准 flag + 值，不需要 shell 转义，直接 join 即可。
         let quoted: Vec<String> = args.to_vec();
         // Strata 鉴权走 --api-key 参数（不是 API_KEY 环境变量）。
         // --api-key-env NAME 从环境变量读密钥，不进 argv。
@@ -312,7 +315,11 @@ impl EnginePlugin for StrataEngine {
             }
         }
         // --api-key-env STRATA_API_KEY：密钥从环境变量读，不进 argv
-        if launch.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+        if launch
+            .api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+        {
             launch_args.push("--api-key-env".into());
             launch_args.push("STRATA_API_KEY".into());
         }
@@ -373,7 +380,13 @@ impl EnginePlugin for StrataEngine {
         eprintln!("[strata-start] 远端脚本已写入: {script_path}");
         let script = format!("bash {script_path}");
         eprintln!("[strata-start] 远端执行脚本: {script}");
-        eprintln!("[strata-start] 节点: {}:{}, workdir: {}, 参数: {}", target.host, target.port, workdir, launch.args.join(" "));
+        eprintln!(
+            "[strata-start] 节点: {}:{}, workdir: {}, 参数: {}",
+            target.host,
+            target.port,
+            workdir,
+            launch.args.join(" ")
+        );
         eprintln!("[strata-start] 远端执行指令: {strata_bin} {args_str}");
         let out = match remote::ssh_exec(target, &script, 240) {
             Ok(out) => {
@@ -405,10 +418,10 @@ impl EnginePlugin for StrataEngine {
         {
             return Ok(());
         }
-        return Err(MnError::EngineLaunch {
+        Err(MnError::EngineLaunch {
             binary: "strata".into(),
             reason: format!("远端启动 strata 失败：{out}"),
-        });
+        })
     }
 
     /// 停止：`strata launch --stop`，失败回落进程名/pid 清理。
@@ -427,12 +440,7 @@ impl EnginePlugin for StrataEngine {
         remote::stop_engine_process(target, wd, "strata", Some(&format!("{wd}/strata.pid")))
     }
 
-    fn is_running(
-        &self,
-        target: &SshTarget,
-        workdir: &str,
-        port: u16,
-    ) -> MnResult<bool> {
+    fn is_running(&self, target: &SshTarget, workdir: &str, port: u16) -> MnResult<bool> {
         let wd = workdir.trim_end_matches('/');
         remote::engine_process_running_on_port(target, wd, "strata", port)
             .or_else(|_| remote::engine_process_running_on_port(target, wd, "strata", 8080))
@@ -490,7 +498,10 @@ impl EnginePlugin for StrataEngine {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        let is_quant_dir = dir_name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') && !dir_name.is_empty();
+        let is_quant_dir = dir_name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            && !dir_name.is_empty();
         let dir = if is_quant_dir {
             std::path::Path::new(&dir)
                 .parent()
@@ -539,6 +550,14 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// 供外部读取引擎的密钥注入方式（编排层构造 env 时用）。
+pub fn strata_api_key_env(key: &str) -> (String, String) {
+    ("API_KEY".to_string(), key.to_string())
+}
+
+/// Strata 密钥模式断言（编译期文档）：Env。
+pub const STRATA_KEY_MODE: ApiKeyMode = ApiKeyMode::Env;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,6 +580,11 @@ mod tests {
             engine: InferenceEngine::Strata,
             mmproj_path: None,
             draft_model_path: None,
+            draft_cache_type_k: None,
+            draft_cache_type_v: None,
+            spec_type: None,
+            model_alias: None,
+            resolved_args: Vec::new(),
             auxiliary_downloads: Vec::new(),
             extra_args,
             api_key: None,
@@ -577,7 +601,12 @@ mod tests {
     #[test]
     fn launch_config_includes_family_host_port() {
         let engine = StrataEngine::new();
-        let plan = test_plan(vec!["--family".into(), "qwen".into(), "--model".into(), "IQ3_S".into()]);
+        let plan = test_plan(vec![
+            "--family".into(),
+            "qwen".into(),
+            "--model".into(),
+            "IQ3_S".into(),
+        ]);
         let cfg = engine.launch_config(&plan, "127.0.0.1", 8080);
 
         assert!(
@@ -642,11 +671,3 @@ mod tests {
         assert_eq!(caps.pid_name, "strata");
     }
 }
-
-/// 供外部读取引擎的密钥注入方式（编排层构造 env 时用）。
-pub fn strata_api_key_env(key: &str) -> (String, String) {
-    ("API_KEY".to_string(), key.to_string())
-}
-
-/// Strata 密钥模式断言（编译期文档）：Env。
-pub const STRATA_KEY_MODE: ApiKeyMode = ApiKeyMode::Env;

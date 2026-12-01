@@ -572,7 +572,7 @@ impl CloudOrchestrator {
                                     "226601" |  // 欠费
                                     "226602" |  // 过期
                                     "226606" |  // 未实名
-                                    "8919"     // 未支付订单
+                                    "8919" // 未支付订单
                                 );
                                 if non_retryable {
                                     return Err(MnError::Provider {
@@ -723,9 +723,8 @@ impl CloudOrchestrator {
                             }
                         }
                         if let Some(e) = last {
-                            errors.push(format!(
-                                "销毁实例 {instance_id} 失败（可能仍在计费）：{e}"
-                            ));
+                            errors
+                                .push(format!("销毁实例 {instance_id} 失败（可能仍在计费）：{e}"));
                         }
                     }
                     // 查不到实例：可能已删除，视为幂等成功
@@ -834,13 +833,11 @@ impl CloudOrchestrator {
         match &result {
             Ok(()) => eprintln!(
                 "[cloud] ✓ 实例 {} 模型 {} 的推理进程已停止（不影响同节点其它模型）",
-                instance_id,
-                model_name
+                instance_id, model_name
             ),
             Err(e) => eprintln!(
                 "[cloud] ⚠ 实例 {} 模型 {} 停止服务失败：{e}",
-                instance_id,
-                model_name
+                instance_id, model_name
             ),
         }
         result
@@ -1068,14 +1065,6 @@ impl CloudOrchestrator {
         plan: &CloudPlan,
         local_port: Option<u16>,
     ) -> MnResult<TunnelSpec> {
-        let ssh_host = instance
-            .network
-            .ssh_host
-            .clone()
-            .ok_or_else(|| MnError::Network {
-                stage: "读取 SSH 信息".to_string(),
-                reason: format!("实例 {} 未返回 SSH 地址，无法建立隧道", instance.id),
-            })?;
         // 与部署路径统一：走 ensure_key_target（幂等装公钥 → 密钥认证）。
         // 历史上这里硬编码 identity_file: None + 密码，导致守护网关重建隧道
         // 只能走 askpass 密码认证，macOS 后台进程策略拦截（Brokered program
@@ -1175,12 +1164,15 @@ impl CloudOrchestrator {
     ) -> MnResult<(String, Instance)> {
         if let Some(name) = provider.map(str::trim).filter(|s| !s.is_empty()) {
             let d = self.registry.get(name)?;
-            return d.describe(instance_id).map(|inst| (name.to_string(), inst)).map_err(|e| {
-                MnError::bad_request(format!(
-                    "要复用的云实例 {instance_id} 不可用（{name}）：{e}。\
+            return d
+                .describe(instance_id)
+                .map(|inst| (name.to_string(), inst))
+                .map_err(|e| {
+                    MnError::bad_request(format!(
+                        "要复用的云实例 {instance_id} 不可用（{name}）：{e}。\
                      实例可能已被销毁，请重新选择 GPU 节点"
-                ))
-            });
+                    ))
+                });
         }
         for (name, result) in self.list_instances() {
             let Ok(list) = result else { continue };
@@ -1227,7 +1219,7 @@ impl CloudOrchestrator {
         let mut all_failed = true;
         let mut last_err = String::new();
         for (provider, result) in self.list_instances() {
-            let mut instances = match result {
+            let instances = match result {
                 Ok(v) => {
                     all_failed = false;
                     v
@@ -1246,7 +1238,7 @@ impl CloudOrchestrator {
                         let again = self
                             .list_instances()
                             .into_iter()
-                            .find(|(name, r)| *name == provider)
+                            .find(|(name, _)| *name == provider)
                             .map(|(_, r)| r);
                         match again {
                             Some(Ok(v)) => {
@@ -1457,15 +1449,21 @@ fn bootstrap_deploy_target(
         );
         if let Ok(out) = mangosteen_engine::remote::ssh_exec(&target, &model_key_cmd, 20) {
             if out.contains("model-key-ready") {
-                eprintln!("[cloud] ✓ 实例 {} 模型加密密钥已就绪（幂等补齐）", instance.id);
+                eprintln!(
+                    "[cloud] ✓ 实例 {} 模型加密密钥已就绪（幂等补齐）",
+                    instance.id
+                );
             }
         }
         // aria2c 检查（2026-11-25 用户裁决）：所有模型统一使用 aria2c
         // 提前预下载（Strata 后续直接使用），缺失警告保留。
         let aria_cmd = "command -v aria2c >/dev/null 2>&1 || echo aria2-missing";
-        if let Ok(out) = mangosteen_engine::remote::ssh_exec(&target, &aria_cmd, 15) {
+        if let Ok(out) = mangosteen_engine::remote::ssh_exec(&target, aria_cmd, 15) {
             if out.trim() != "aria2c" {
-                eprintln!("[cloud] ⚠ 实例 {} aria2c 缺失（模型/引擎下载将失败）", instance.id);
+                eprintln!(
+                    "[cloud] ⚠ 实例 {} aria2c 缺失（模型/引擎下载将失败）",
+                    instance.id
+                );
             }
         }
         // TLS 证书幂等生成（P1）：存量实例（引导早于证书逻辑）补齐；
@@ -1496,7 +1494,10 @@ fn bootstrap_deploy_target(
                 }
             }
         }
-        eprintln!("[cloud] ✓ 实例 {} deploy 密钥认证已就绪（跳过引导）", instance.id);
+        eprintln!(
+            "[cloud] ✓ 实例 {} deploy 密钥认证已就绪（跳过引导）",
+            instance.id
+        );
         return Ok(target);
     }
 
@@ -1512,12 +1513,11 @@ fn bootstrap_deploy_target(
     .map_err(|e| describe_bootstrap_error(instance, "创建 deploy 用户", &e))?;
 
     // 4. 本机公钥写入 deploy 的 authorized_keys（幂等去重）
-    let key = mangosteen_engine::remote::default_identity_key().ok_or_else(|| {
-        MnError::Network {
+    let key =
+        mangosteen_engine::remote::default_identity_key().ok_or_else(|| MnError::Network {
             stage: "deploy 引导".to_string(),
             reason: "本机没有可用的 SSH 密钥（~/.ssh/id_ed25519 不存在）".to_string(),
-        }
-    })?;
+        })?;
     let pub_text = std::fs::read_to_string(format!("{}.pub", key.display()))
         .map_err(|e| MnError::io(format!("读取公钥 {}", key.display()), &e))?
         .trim()
@@ -1548,9 +1548,7 @@ fn bootstrap_deploy_target(
     // 不是 deploy 的家目录（/home/deploy），root 引导时显式创建并 chown，
     // 否则 deploy 用户对 workdir 无写权限，mkdir 模型目录直接失败。
     let workdir = config.remote_workdir.trim_end_matches('/').to_string();
-    let mkdir_cmd = format!(
-        "mkdir -p {workdir} && chown {DEPLOY_USER}:{DEPLOY_USER} {workdir}"
-    );
+    let mkdir_cmd = format!("mkdir -p {workdir} && chown {DEPLOY_USER}:{DEPLOY_USER} {workdir}");
     mangosteen_engine::remote::ssh_exec(&root, &mkdir_cmd, 15)
         .map_err(|e| describe_bootstrap_error(instance, "创建远端工作目录", &e))?;
 
@@ -1597,7 +1595,11 @@ fn bootstrap_deploy_target(
             ),
         });
     }
-    eprintln!("[cloud] ✓ 实例 {} 外部依赖就绪：{}", instance.id, deps_out.trim());
+    eprintln!(
+        "[cloud] ✓ 实例 {} 外部依赖就绪：{}",
+        instance.id,
+        deps_out.trim()
+    );
 
     // 4d-4. llama-server 预编译包下载安装（root 身份，2026-11-18 用户裁决：
     // aria2 下载必须在 root 账号下完成，deploy 账号下只使用）。
@@ -1621,53 +1623,57 @@ fn bootstrap_deploy_target(
             // GPU 感知（P40/V100S 用旧包 URL/hash）由引擎插件内部处理，编排层不再做 is_legacy_gpu 判断。
             let plugin = mangosteen_engine::builtin_plugin(engine.unwrap_or_default());
             // gpu_model 从 instance.spec.gpu.model 获取（Instance.spec 是 InstanceSpec）
-            let gpu_model = Some(instance.spec.gpu.model.as_str())
-                .filter(|s| !s.trim().is_empty());
+            let gpu_model = Some(instance.spec.gpu.model.as_str()).filter(|s| !s.trim().is_empty());
             match plugin
-                .map(|p| p.download_engine(
-                    &root,
-                    &workdir,
-                    Some(config.llama_server_url.as_str()),
-                    &config.github_proxy,
-                    &config.llama_server_sha256,
-                    gpu_model,
-                ))
+                .map(|p| {
+                    p.download_engine(
+                        &root,
+                        &workdir,
+                        Some(config.llama_server_url.as_str()),
+                        &config.github_proxy,
+                        &config.llama_server_sha256,
+                        gpu_model,
+                    )
+                })
                 .unwrap_or_else(|| Ok(None))
             {
                 Ok(Some(path)) => {
-                // 安装产物归 deploy（node-config/引擎以 deploy 身份执行）
-                let chown_cmd =
-                    format!("chown -R {DEPLOY_USER}:{DEPLOY_USER} {workdir} 2>/dev/null || true");
-                let _ = mangosteen_engine::remote::ssh_exec(&root, &chown_cmd, 15);
-                eprintln!(
-                    "[cloud] ✓ 实例 {} llama-server 已就绪（root 下载安装）：{}",
-                    instance.id, path
-                );
-            }
-            Ok(None) => {
-                // 插件返回 None（未安装，镜像预装或 PATH 中已有）
-                let chown_cmd =
-                    format!("chown -R {DEPLOY_USER}:{DEPLOY_USER} {workdir} 2>/dev/null || true");
-                let _ = mangosteen_engine::remote::ssh_exec(&root, &chown_cmd, 15);
-                eprintln!(
-                    "[cloud] ⚠ 实例 {} llama-server 未安装（镜像预装或 PATH 中已有），跳过下载",
-                    instance.id
-                );
-            }
-            Err(e) => {
-                // 失败路径也必须 chown：root 下载残留的文件（如损坏的
-                // llama.tar.gz）属主 root，deploy 的 node-config 重试时
-                // rm 不掉 → 「Permission denied」死循环 → 3 轮全败
-                // （2026-11-19 实测根因）。归 deploy 后 node-config
-                // 才能删除坏文件重下。
-                let chown_cmd =
-                    format!("chown -R {DEPLOY_USER}:{DEPLOY_USER} {workdir} 2>/dev/null || true");
-                let _ = mangosteen_engine::remote::ssh_exec(&root, &chown_cmd, 15);
-                eprintln!(
+                    // 安装产物归 deploy（node-config/引擎以 deploy 身份执行）
+                    let chown_cmd = format!(
+                        "chown -R {DEPLOY_USER}:{DEPLOY_USER} {workdir} 2>/dev/null || true"
+                    );
+                    let _ = mangosteen_engine::remote::ssh_exec(&root, &chown_cmd, 15);
+                    eprintln!(
+                        "[cloud] ✓ 实例 {} llama-server 已就绪（root 下载安装）：{}",
+                        instance.id, path
+                    );
+                }
+                Ok(None) => {
+                    // 插件返回 None（未安装，镜像预装或 PATH 中已有）
+                    let chown_cmd = format!(
+                        "chown -R {DEPLOY_USER}:{DEPLOY_USER} {workdir} 2>/dev/null || true"
+                    );
+                    let _ = mangosteen_engine::remote::ssh_exec(&root, &chown_cmd, 15);
+                    eprintln!(
+                        "[cloud] ⚠ 实例 {} llama-server 未安装（镜像预装或 PATH 中已有），跳过下载",
+                        instance.id
+                    );
+                }
+                Err(e) => {
+                    // 失败路径也必须 chown：root 下载残留的文件（如损坏的
+                    // llama.tar.gz）属主 root，deploy 的 node-config 重试时
+                    // rm 不掉 → 「Permission denied」死循环 → 3 轮全败
+                    // （2026-11-19 实测根因）。归 deploy 后 node-config
+                    // 才能删除坏文件重下。
+                    let chown_cmd = format!(
+                        "chown -R {DEPLOY_USER}:{DEPLOY_USER} {workdir} 2>/dev/null || true"
+                    );
+                    let _ = mangosteen_engine::remote::ssh_exec(&root, &chown_cmd, 15);
+                    eprintln!(
                     "[cloud] ⚠ 实例 {} llama-server root 下载失败（{}），node-config 将以 deploy 身份重试",
                     instance.id, e
                 );
-            }
+                }
             }
         }
     }
@@ -1765,7 +1771,10 @@ fn bootstrap_deploy_target(
         Ok(out) if out.contains("model-key-ready") => {
             eprintln!("[cloud] ✓ 实例 {} 模型加密密钥已就绪", instance.id);
         }
-        _ => eprintln!("[cloud] ⚠ 实例 {} 模型加密密钥生成失败（模型加密将跳过）", instance.id),
+        _ => eprintln!(
+            "[cloud] ⚠ 实例 {} 模型加密密钥生成失败（模型加密将跳过）",
+            instance.id
+        ),
     }
 
     // 4e. 远端主机加固（2026-11-17 用户裁决，root 身份执行）。
@@ -1824,7 +1833,6 @@ fn bootstrap_deploy_target(
         .output();
     match keyscan_out {
         Ok(out) if !out.stdout.is_empty() => {
-            use std::io::Write as _;
             // 覆盖式：先删同 host:port 旧行（实例被厂商重建后 host key
             // 会变——append 会让 known_hosts 按序匹配旧指纹先失败拒连）。
             let hostpat = format!("[{host}]:{port}");
@@ -1843,12 +1851,13 @@ fn bootstrap_deploy_target(
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &kh_file,
-                        std::fs::Permissions::from_mode(0o600),
-                    );
+                    let _ =
+                        std::fs::set_permissions(&kh_file, std::fs::Permissions::from_mode(0o600));
                 }
-                eprintln!("[cloud] ✓ 实例 {} SSH host key 已钉扎（指纹不符将拒连）", instance.id);
+                eprintln!(
+                    "[cloud] ✓ 实例 {} SSH host key 已钉扎（指纹不符将拒连）",
+                    instance.id
+                );
             }
         }
         _ => eprintln!(
@@ -1915,11 +1924,7 @@ pub fn harden_sshd_after_node_config(ssh_host: &str, ssh_port: u16) -> MnResult<
 }
 
 /// 引导失败的错误上下文包装（阶段名 + 原始错误）。
-fn describe_bootstrap_error(
-    instance: &Instance,
-    stage: &str,
-    e: &MnError,
-) -> MnError {
+fn describe_bootstrap_error(instance: &Instance, stage: &str, e: &MnError) -> MnError {
     MnError::Network {
         stage: format!("deploy 引导 / {stage}"),
         reason: format!("实例 {}：{e}", instance.id),
@@ -1927,6 +1932,7 @@ fn describe_bootstrap_error(
 }
 
 /// 探测 root 密钥是否已可用（引导后运维通道，幂等判断）。
+#[allow(dead_code)]
 fn root_key_target(instance: &Instance) -> Option<mangosteen_engine::remote::SshTarget> {
     let host = instance.network.ssh_host.clone()?;
     let port = instance.network.ssh_port.unwrap_or(22);
@@ -1953,7 +1959,7 @@ fn root_key_target_on(host: &str, port: u16) -> Option<mangosteen_engine::remote
 
 fn vendor_password_target(
     instance: &Instance,
-    config: &OrchestratorConfig,
+    _config: &OrchestratorConfig,
 ) -> MnResult<mangosteen_engine::remote::SshTarget> {
     let host = instance
         .network
@@ -2072,7 +2078,6 @@ pub fn configure_existing_ssh_access(
     })
 }
 
-
 /// 为云端实例建立**密钥认证**的 SSH 通道。
 ///
 /// ## 为什么必须走密钥，而不是密码 askpass
@@ -2119,7 +2124,7 @@ pub fn configure_existing_ssh_access(
 fn restore_login_credential(
     driver: &dyn mangosteen_core::cloud::ProviderDriver,
     instance: &mut Instance,
-    config: &OrchestratorConfig,
+    _config: &OrchestratorConfig,
 ) {
     // deploy 幂等短路（2026-11-17）：已加固实例（deploy 密钥可登录）
     // 不需要重置 root 密码——密码认证已被 sshd 禁用，重置+密码验证流程
@@ -2171,7 +2176,8 @@ fn restore_login_credential(
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_nanos() as u64)
                             .unwrap_or(0);
-                        let x = nanos ^ ((std::process::id() as u64) << 32)
+                        let x = nanos
+                            ^ ((std::process::id() as u64) << 32)
                             ^ (&instance as *const _ as u64);
                         format!("{x:016x}{nanos:016x}")
                     })
@@ -2194,10 +2200,7 @@ fn restore_login_credential(
     }
     match driver.set_password(&instance.id, &password) {
         Ok(()) => {
-            eprintln!(
-                "[cloud] ✓ 实例 {} 已重置登录密码为默认值",
-                instance.id
-            );
+            eprintln!("[cloud] ✓ 实例 {} 已重置登录密码为默认值", instance.id);
             instance.network.ssh_password = Some(password.clone());
 
             // 重置指令已受理，等待 sshd 加载新密码（厂商异步生效窗口）
@@ -2217,13 +2220,16 @@ fn restore_login_credential(
             std::thread::sleep(Duration::from_secs(SETTLE_SECS));
 
             // 多轮验证：任意一轮成功即认为密码可用
-            let verified = verify_ssh_password(driver, instance, &password, VERIFY_ROUNDS, RETRY_INTERVAL_SECS);
+            let verified = verify_ssh_password(
+                driver,
+                instance,
+                &password,
+                VERIFY_ROUNDS,
+                RETRY_INTERVAL_SECS,
+            );
 
             if verified {
-                eprintln!(
-                    "[cloud] ✓ 实例 {} 密码登录验证成功",
-                    instance.id
-                );
+                eprintln!("[cloud] ✓ 实例 {} 密码登录验证成功", instance.id);
                 return;
             }
 
@@ -2238,10 +2244,7 @@ fn restore_login_credential(
             match driver.stop(&instance.id) {
                 Ok(updated) => {
                     *instance = updated;
-                    eprintln!(
-                        "[cloud] ✓ 实例 {} 已发送停机指令",
-                        instance.id
-                    );
+                    eprintln!("[cloud] ✓ 实例 {} 已发送停机指令", instance.id);
                 }
                 Err(e) => {
                     eprintln!(
@@ -2252,31 +2255,23 @@ fn restore_login_credential(
             }
 
             // 等待实例进入 Stopped 状态
-            if let Some(host) = instance.network.ssh_host.clone() {
-                let port = instance.network.ssh_port.unwrap_or(22);
+            if instance.network.ssh_host.is_some() {
                 let deadline = Instant::now() + Duration::from_secs(60);
                 loop {
                     match driver.describe(&instance.id) {
                         Ok(inst) => {
                             *instance = inst;
                             if instance.state == InstanceState::Stopped {
-                                eprintln!(
-                                    "[cloud] ✓ 实例 {} 已进入 Stopped 状态",
-                                    instance.id
-                                );
+                                eprintln!("[cloud] ✓ 实例 {} 已进入 Stopped 状态", instance.id);
                                 break;
                             }
                         }
                         Err(e) => {
-                            eprintln!(
-                                "[cloud] ⚠ 查询实例状态失败：{e}，继续等待..."
-                            );
+                            eprintln!("[cloud] ⚠ 查询实例状态失败：{e}，继续等待...");
                         }
                     }
                     if Instant::now() >= deadline {
-                        eprintln!(
-                            "[cloud] ⚠ 等待实例停机超时，将尝试直接开机"
-                        );
+                        eprintln!("[cloud] ⚠ 等待实例停机超时，将尝试直接开机");
                         break;
                     }
                     std::thread::sleep(Duration::from_secs(3));
@@ -2287,10 +2282,7 @@ fn restore_login_credential(
             match driver.start(&instance.id) {
                 Ok(updated) => {
                     *instance = updated;
-                    eprintln!(
-                        "[cloud] ✓ 实例 {} 已发送开机指令",
-                        instance.id
-                    );
+                    eprintln!("[cloud] ✓ 实例 {} 已发送开机指令", instance.id);
                 }
                 Err(e) => {
                     eprintln!(
@@ -2301,31 +2293,23 @@ fn restore_login_credential(
             }
 
             // 等待实例进入 Running 状态
-            if let Some(host) = instance.network.ssh_host.clone() {
-                let port = instance.network.ssh_port.unwrap_or(22);
+            if instance.network.ssh_host.is_some() {
                 let deadline = Instant::now() + Duration::from_secs(120);
                 loop {
                     match driver.describe(&instance.id) {
                         Ok(inst) => {
                             *instance = inst;
                             if instance.state == InstanceState::Running {
-                                eprintln!(
-                                    "[cloud] ✓ 实例 {} 已进入 Running 状态",
-                                    instance.id
-                                );
+                                eprintln!("[cloud] ✓ 实例 {} 已进入 Running 状态", instance.id);
                                 break;
                             }
                         }
                         Err(e) => {
-                            eprintln!(
-                                "[cloud] ⚠ 查询实例状态失败：{e}，继续等待..."
-                            );
+                            eprintln!("[cloud] ⚠ 查询实例状态失败：{e}，继续等待...");
                         }
                     }
                     if Instant::now() >= deadline {
-                        eprintln!(
-                            "[cloud] ⚠ 等待实例启动超时，将尝试继续使用固定密码"
-                        );
+                        eprintln!("[cloud] ⚠ 等待实例启动超时，将尝试继续使用固定密码");
                         break;
                     }
                     std::thread::sleep(Duration::from_secs(5));
@@ -2333,13 +2317,16 @@ fn restore_login_credential(
             }
 
             // 重启后再次验证 SSH 密码
-            let verified_after_restart = verify_ssh_password(driver, instance, &password, VERIFY_ROUNDS, RETRY_INTERVAL_SECS);
+            let verified_after_restart = verify_ssh_password(
+                driver,
+                instance,
+                &password,
+                VERIFY_ROUNDS,
+                RETRY_INTERVAL_SECS,
+            );
 
             if verified_after_restart {
-                eprintln!(
-                    "[cloud] ✓ 实例 {} 重启后密码登录验证成功",
-                    instance.id
-                );
+                eprintln!("[cloud] ✓ 实例 {} 重启后密码登录验证成功", instance.id);
             } else {
                 eprintln!(
                     "[cloud] ⚠ 实例 {} 重启后密码登录仍失败，但后续隧道建立仍将尝试使用此密码",
@@ -2362,7 +2349,7 @@ fn restore_login_credential(
 ///
 /// 返回 true 表示任意一轮验证成功，false 表示全部失败。
 fn verify_ssh_password(
-    driver: &dyn mangosteen_core::cloud::ProviderDriver,
+    _driver: &dyn mangosteen_core::cloud::ProviderDriver,
     instance: &Instance,
     password: &str,
     rounds: u32,
@@ -2440,9 +2427,9 @@ fn force_reboot_if_unreachable(
         _ => return Ok(()), // 没有 SSH 地址，交由后续流程报错
     };
     debug_assert!(!host.is_empty()); // host 仅用于存在性检查，探活走下方凭据链
-    // 探活顺序（2026-11-17）：deploy 密钥优先——已加固实例密码认证被禁，
-    // 用密码探活必然误判不可达。deploy 密钥不可用（未加固实例/网络层不通）
-    // 才回落 root 密码探活。连接层失败（超时/拒绝）时两者都判不可达。
+                                     // 探活顺序（2026-11-17）：deploy 密钥优先——已加固实例密码认证被禁，
+                                     // 用密码探活必然误判不可达。deploy 密钥不可用（未加固实例/网络层不通）
+                                     // 才回落 root 密码探活。连接层失败（超时/拒绝）时两者都判不可达。
     let reachable = deploy_key_target(instance).is_some() || {
         let probe = mangosteen_engine::remote::SshTarget {
             host,
@@ -2478,10 +2465,7 @@ fn force_reboot_if_unreachable(
         }
         std::thread::sleep(std::time::Duration::from_secs(3));
         let cur = driver.describe(&instance.id)?;
-        let done = matches!(
-            cur.state,
-            InstanceState::Stopped | InstanceState::Created
-        );
+        let done = matches!(cur.state, InstanceState::Stopped | InstanceState::Created);
         *instance = cur;
         if done {
             break;
@@ -2590,7 +2574,10 @@ pub fn tunnel_spec_for(
         ssh_port: ssh.port,
         ssh_user: ssh.user.clone(),
         identity_file: ssh.identity_file.clone(),
-        forwards: vec![mangosteen_core::net::PortForward::loopback(local_port.unwrap_or(0), remote_port)],
+        forwards: vec![mangosteen_core::net::PortForward::loopback(
+            local_port.unwrap_or(0),
+            remote_port,
+        )],
         control_master: true,
         // 两段式部署：设备配置阶段就建隧道，此时引擎还没起，
         // 不能要求转发目标立刻可达。
@@ -2694,7 +2681,7 @@ impl CloudOrchestrator {
                             "226602" |  // 过期
                             "226604" |  // 无库存
                             "226606" |  // 未实名
-                            "8919"     // 未支付订单
+                            "8919" // 未支付订单
                         );
                         if non_retryable {
                             return Err(MnError::Provider {
@@ -2716,10 +2703,8 @@ impl CloudOrchestrator {
             restore_login_credential(driver, &mut instance, &self.config);
             // 先把本机公钥装进节点，隧道才走密钥认证（密码 askpass 极易失手）
             // 引擎感知（2026-11-25）：TLS 生成按 supports_tls 能力决定
-            let fixed_password = instance.network.ssh_password.clone();
-            let ssh = ensure_key_target_with_engine(
-                &instance, &self.config, Some(plan.engine.engine),
-            )?;
+            let ssh =
+                ensure_key_target_with_engine(&instance, &self.config, Some(plan.engine.engine))?;
             confirm_remote_reachable(&ssh)?;
             // 隧道不在此建立：此时引擎尚未启动（远端端口无人监听），
             // 且隧道统一由 commit_cloud 的 ensure_tunnel_to 在启动后建立。
@@ -2785,7 +2770,7 @@ impl CloudOrchestrator {
                                 "226602" |  // 过期
                                 "226604" |  // 无库存
                                 "226606" |  // 未实名
-                                "8919"     // 未支付订单
+                                "8919" // 未支付订单
                             );
                             if non_retryable {
                                 return Err(MnError::Provider {
@@ -2802,10 +2787,7 @@ impl CloudOrchestrator {
                     }
                 }
                 self.wait_until_running(driver, &mut instance, Some(plan.engine_port))?;
-                eprintln!(
-                    "[cloud] ✓ 实例 {} 已进入 Running 状态",
-                    instance.id
-                );
+                eprintln!("[cloud] ✓ 实例 {} 已进入 Running 状态", instance.id);
                 // ## 优化：用探活循环替代固定 sleep(5)
                 //
                 // 容器节点开机后 sshd 就绪时间不固定（5~30s）。固定 sleep(5)
@@ -2834,19 +2816,12 @@ impl CloudOrchestrator {
                         }
                     }
                 }
-                eprintln!(
-                    "[cloud] ✓ 实例 {} sshd 探活完成，开始重置密码",
-                    instance.id
-                );
+                eprintln!("[cloud] ✓ 实例 {} sshd 探活完成，开始重置密码", instance.id);
                 force_reboot_if_unreachable(driver, &mut instance, &self.config)?;
-                eprintln!(
-                    "[cloud] ✓ 实例 {} 强制重启检查完成",
-                    instance.id
-                );
+                eprintln!("[cloud] ✓ 实例 {} 强制重启检查完成", instance.id);
                 restore_login_credential(driver, &mut instance, &self.config);
                 // 先把本机公钥装进节点，隧道才走密钥认证（密码 askpass 极易失手）
-                let fixed_password = instance.network.ssh_password.clone();
-                let ssh = ensure_key_target(&instance, &self.config, fixed_password.as_deref())?;
+                let ssh = ensure_key_target(&instance, &self.config, None)?;
                 eprintln!(
                     "[cloud] ✓ 实例 {} SSH 连接已就绪（密码认证模式）",
                     instance.id
@@ -2854,10 +2829,7 @@ impl CloudOrchestrator {
                 // 冷启动兜底：实例真在开机途中时 sshd 可能还没就绪，
                 // 90s 窗口跨过去（此时机器可达，探活已通过，只是慢）。
                 confirm_remote_reachable(&ssh)?;
-                eprintln!(
-                    "[cloud] ✓ 实例 {} 远端探活成功，隧道可建立",
-                    instance.id
-                );
+                eprintln!("[cloud] ✓ 实例 {} 远端探活成功，隧道可建立", instance.id);
                 // 隧道不在此建立：统一由 commit_cloud 的 ensure_tunnel_to
                 // 在引擎启动后建立，端口以台账为准只分配一次。
                 return Ok(ProvisionedResources {
@@ -2926,13 +2898,10 @@ impl CloudOrchestrator {
         // 新创建实例启动后立即重置密码为固定值
         restore_login_credential(driver, &mut instance, &self.config);
 
-        // 确保 describe 不会覆盖已设置的密码
-        let fixed_password = instance.network.ssh_password.clone();
-
         let result = (|| -> MnResult<ProvisionedResources> {
             // 确认实例 Running 后立刻安装公钥：后续下载、启动、隧道全部走密钥，
             // 不再依赖密码 askpass（它对时序极敏感，是本模块最脆的一环）。
-            let ssh = ensure_key_target(&instance, &self.config, fixed_password.as_deref())?;
+            let ssh = ensure_key_target(&instance, &self.config, None)?;
             eprintln!(
                 "[cloud] ✓ 实例 {} SSH 连接已就绪（密码认证模式）",
                 instance.id
@@ -2947,10 +2916,7 @@ impl CloudOrchestrator {
             // 实例被自动关机）。confirm_remote_reachable 以 90s 窗口
             // 反复 ssh_exec，跨过冷启动期。
             confirm_remote_reachable(&ssh)?;
-            eprintln!(
-                "[cloud] ✓ 实例 {} 远端探活成功，隧道可建立",
-                instance.id
-            );
+            eprintln!("[cloud] ✓ 实例 {} 远端探活成功，隧道可建立", instance.id);
             // 隧道不在此建立：统一由 commit_cloud 的 ensure_tunnel_to
             // 在引擎启动后建立，端口以台账为准只分配一次。
             Ok(ProvisionedResources {
@@ -3047,7 +3013,7 @@ fn finish_provision(
     launch: &EngineLaunchConfig,
     tunnels: &mut TunnelManager,
     config: &OrchestratorConfig,
-    on_progress: Option<&(dyn Fn(u64, Option<u64>) + Send + Sync)>,
+    _on_progress: Option<&(dyn Fn(u64, Option<u64>) + Send + Sync)>,
 ) -> MnResult<Provisioned> {
     let target = match vendor_password_target(&instance, config) {
         Ok(t) => t,
@@ -3062,12 +3028,6 @@ fn finish_provision(
         // 权重准备 + 起引擎，全部走 ssh（不依赖隧道）；引擎由 plan 声明
         let engine = plan.engine.engine;
         // gpu_model 来源优先级：requested_gpu_model > cloud_plan.gpu_model
-        let gpu_model = plan
-            .requested_gpu_model
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string)
-            .or_else(|| plan.gpu_model_for_install());
         // GPU 型号感知由引擎插件内部处理（2026-11-27 下沉）：编排层不再做
         // is_legacy_gpu 判断，只传递 gpu_model 给插件，由插件决定 URL/SHA256。
         let gpu_model = plan
@@ -3107,11 +3067,7 @@ fn finish_provision(
     // 健康检查路径由引擎插件决定（2026-11-27 用户裁决：公共机制调度触发，
     // 引擎负责执行）。LlamaCpp 用 /v1/models，Strata 用 /v1/models，
     // Ollama 用 /（根路径）。
-    let health_path = plan
-        .engine
-        .engine
-        .capabilities()
-        .health_path;
+    let health_path = plan.engine.engine.capabilities().health_path;
     if let Err(e) = mangosteen_engine::remote::wait_http_ready(
         &format!("{base}{health_path}"),
         config.start_timeout,
@@ -3175,15 +3131,18 @@ fn confirm_remote_reachable(target: &mangosteen_engine::remote::SshTarget) -> Mn
     let is_conn_failure = |e: &MnError| {
         let s = e.to_string();
         s.contains("banner exchange")
-            || s.contains("timed out") || s.contains("Connection refused")
-            || s.contains("Connection reset") || s.contains("Connection closed")
-            || s.contains("No route") || s.contains("Network is unreachable")
+            || s.contains("timed out")
+            || s.contains("Connection refused")
+            || s.contains("Connection reset")
+            || s.contains("Connection closed")
+            || s.contains("No route")
+            || s.contains("Network is unreachable")
             || s.contains("EOF")
     };
 
     let mut auth_fails: u32 = 0;
     let mut conn_fails: u32 = 0;
-    let mut last_reason = String::new();
+    let mut last_reason;
     loop {
         match mangosteen_engine::remote::ssh_exec(target, "true", 15) {
             Ok(_) => return Ok(()),
@@ -3263,16 +3222,14 @@ pub fn configure_node(
     // 未配置 URL 的引擎由插件内逻辑要求节点/镜像预装。
     let plugin = mangosteen_engine::builtin_plugin(engine);
     let engine_path = match plugin {
-        Some(p) => {
-            p.download_engine(
-                target,
-                workdir,
-                engine_url,
-                github_proxy,
-                sha256.unwrap_or(""),
-                gpu_model,
-            )?
-        }
+        Some(p) => p.download_engine(
+            target,
+            workdir,
+            engine_url,
+            github_proxy,
+            sha256.unwrap_or(""),
+            gpu_model,
+        )?,
         None => {
             // 未插件化的引擎（vLLM/SGLang 等）：保守返回错误，
             // 由调用方决定是否回退
@@ -3413,7 +3370,15 @@ pub fn prepare_node(
 ) -> MnResult<()> {
     // 引擎下载已在 configure_node 内完成（EnginePlugin::ensure_engine
     // 各引擎自行实现：llama.cpp 发行包/Strata 官方脚本）。此处不再重复。
-    configure_node(target, workdir, plan.engine.engine, engine_url, github_proxy, sha256, gpu_model)?;
+    configure_node(
+        target,
+        workdir,
+        plan.engine.engine,
+        engine_url,
+        github_proxy,
+        sha256,
+        gpu_model,
+    )?;
     let _ = download_model_node(target, plan, None, None, None)?;
     Ok(())
 }
@@ -3560,7 +3525,6 @@ fn stop_with_retry(
     }))
 }
 
-
 /// 创建实例失败是否值得换下一个候选重试。
 ///
 /// ## 判据
@@ -3586,7 +3550,6 @@ fn is_retryable_create_error(e: &MnError) -> bool {
     ];
     PATTERNS.iter().any(|p| lower.contains(p))
 }
-
 
 /// 在错误消息里附加「资源清理结果」。
 ///
@@ -4096,7 +4059,7 @@ mod tests {
         let mut d = FakeDriver::new("alpha", vec![InstanceState::Created]);
         d.fail_start = true;
         let calls = d.calls.clone();
-        let mut o = orchestrator(vec![Box::new(d)]);
+        let o = orchestrator(vec![Box::new(d)]);
 
         let e = o
             .provision(
@@ -4109,7 +4072,9 @@ mod tests {
         // 失败信息里必须说明回滚结果或失败原因（start_timeout 属于后者：
         // 回滚由 cleanup 路径保证，下面用 calls 断言验证）。
         assert!(
-            msg.contains("已自动关闭") || msg.contains("可能仍在计费") || msg.contains("未进入 Running"),
+            msg.contains("已自动关闭")
+                || msg.contains("可能仍在计费")
+                || msg.contains("未进入 Running"),
             "got {msg}"
         );
 
@@ -4135,10 +4100,14 @@ mod tests {
     fn provision_resources_reuses_stopped_instance_without_create() {
         let d = FakeDriver::new(
             "alpha",
-            vec![InstanceState::Stopped, InstanceState::Starting, InstanceState::Running],
+            vec![
+                InstanceState::Stopped,
+                InstanceState::Starting,
+                InstanceState::Running,
+            ],
         );
         let calls = d.calls.clone();
-        let mut o = orchestrator(vec![Box::new(d)]);
+        let o = orchestrator(vec![Box::new(d)]);
         let mut p = plan();
         p.reuse_instance_id = Some("reuse-1".into());
         p.reuse_provider = Some("alpha".into());
@@ -4162,7 +4131,7 @@ mod tests {
         let mut d = FakeDriver::new("alpha", vec![InstanceState::Running]);
         d.listed = vec![d.make_instance("shared-1", InstanceState::Running)];
         let calls = d.calls.clone();
-        let mut o = orchestrator(vec![Box::new(d)]);
+        let o = orchestrator(vec![Box::new(d)]);
         let mut p = plan();
         p.requested_gpu_model = Some("RTX 4090".into()); // 自动匹配本可命中 shared-1
         p.reuse_instance_id = Some("chosen-1".into());
@@ -4183,7 +4152,7 @@ mod tests {
         let mut d = FakeDriver::new("alpha", vec![]);
         d.fail_describe = true;
         let calls = d.calls.clone();
-        let mut o = orchestrator(vec![Box::new(d)]);
+        let o = orchestrator(vec![Box::new(d)]);
         let mut p = plan();
         p.reuse_instance_id = Some("ghost-1".into());
         p.reuse_provider = Some("alpha".into());
@@ -4219,7 +4188,7 @@ mod tests {
         let mut d = FakeDriver::new("alpha", vec![InstanceState::Created]);
         d.fail_start = true;
         d.fail_stop = true;
-        let mut o = orchestrator(vec![Box::new(d)]);
+        let o = orchestrator(vec![Box::new(d)]);
 
         let e = o
             .provision(
@@ -4242,7 +4211,7 @@ mod tests {
         let mut d = FakeDriver::new("alpha", vec![]);
         d.fail_create = true;
         let calls = d.calls.clone();
-        let mut o = orchestrator(vec![Box::new(d)]);
+        let o = orchestrator(vec![Box::new(d)]);
 
         let e = o
             .provision(
@@ -4262,7 +4231,7 @@ mod tests {
         let mut d = FakeDriver::new("alpha", vec![InstanceState::Running]);
         d.with_ssh = false;
         let calls = d.calls.clone();
-        let mut o = orchestrator(vec![Box::new(d)]);
+        let o = orchestrator(vec![Box::new(d)]);
 
         let e = o
             .provision(
@@ -4286,7 +4255,7 @@ mod tests {
         // describe 一直返回 Starting
         let d = FakeDriver::new("alpha", vec![InstanceState::Starting; 200]);
         let calls = d.calls.clone();
-        let mut o = orchestrator(vec![Box::new(d)]);
+        let o = orchestrator(vec![Box::new(d)]);
         let e = o
             .provision(
                 &SelectionConstraints::default(),
@@ -4307,7 +4276,7 @@ mod tests {
     fn teardown_collects_errors_without_short_circuit() {
         let mut d = FakeDriver::new("alpha", vec![]);
         d.fail_stop = true;
-        let mut o = orchestrator(vec![Box::new(d)]);
+        let o = orchestrator(vec![Box::new(d)]);
         let errs = o.teardown("alpha", "i-1");
         assert!(!errs.is_empty());
         assert!(errs.iter().any(|e| e.contains("关闭实例")), "{errs:?}");
@@ -4315,7 +4284,7 @@ mod tests {
 
     #[test]
     fn teardown_unknown_provider_is_reported() {
-        let mut o = orchestrator(vec![]);
+        let o = orchestrator(vec![]);
         let errs = o.teardown("ghost", "i-1");
         assert!(
             errs.iter().any(|e| e.contains("找不到服务商驱动")),
@@ -4327,7 +4296,7 @@ mod tests {
     fn teardown_succeeds_for_running_instance() {
         let d = FakeDriver::new("alpha", vec![InstanceState::Running]);
         let calls = d.calls.clone();
-        let mut o = orchestrator(vec![Box::new(d)]);
+        let o = orchestrator(vec![Box::new(d)]);
         let errs = o.teardown("alpha", "i-1");
         assert!(errs.is_empty(), "{errs:?}");
         let c = calls.lock().unwrap().clone();

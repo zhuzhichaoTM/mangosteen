@@ -189,7 +189,7 @@ pub fn run_checks(args: &Args) -> Vec<Check> {
             (Ok(()), true) => out.push(Check {
                 name: "配置合法性".into(),
                 status: Status::Ok,
-                detail: config_source.clone(),
+                detail: config_source,
                 hint: None,
             }),
             // 配置文件不存在（回落内置默认）：视为未初始化，需要 init
@@ -230,16 +230,18 @@ pub fn run_checks(args: &Args) -> Vec<Check> {
             // 所有部署/推理入口不可用。带上占用进程信息便于排查。
             let who = mangosteen_platform::process::find_listener_pid(port)
                 .and_then(|pid| {
-                    mangosteen_platform::process::process_exe(pid).map(|exe| {
-                        format!("（PID {pid}，{}）", exe.display())
-                    })
+                    mangosteen_platform::process::process_exe(pid)
+                        .map(|exe| format!("（PID {pid}，{}）", exe.display()))
                 })
                 .unwrap_or_default();
             out.push(Check {
                 name: "网关端口".into(),
                 status: Status::Fail,
                 detail: format!("{port} 被非 Mangosteen 进程占用{who}"),
-                hint: Some("该端口被其他程序占用，网关无法启动。改配置 gateway.port 或加 --port 启动".into()),
+                hint: Some(
+                    "该端口被其他程序占用，网关无法启动。改配置 gateway.port 或加 --port 启动"
+                        .into(),
+                ),
             });
         }
 
@@ -266,7 +268,10 @@ pub fn run_checks(args: &Args) -> Vec<Check> {
                     engine.display_name(),
                     binary,
                     if explicit {
-                        format!("，路径 {}", cfg.local.engine_path.as_ref().unwrap().display())
+                        format!(
+                            "，路径 {}",
+                            cfg.local.engine_path.as_ref().unwrap().display()
+                        )
                     } else {
                         "（PATH 中）".to_string()
                     }
@@ -377,8 +382,11 @@ pub fn run_checks(args: &Args) -> Vec<Check> {
             out.push(Check {
                 name: "SSH 钉扎".into(),
                 status: Status::Ok,
-                detail: format!("{}（{} 字节）", kh.display(),
-                    std::fs::metadata(&kh).map(|m| m.len()).unwrap_or(0)),
+                detail: format!(
+                    "{}（{} 字节）",
+                    kh.display(),
+                    std::fs::metadata(&kh).map(|m| m.len()).unwrap_or(0)
+                ),
                 hint: None,
             });
         } else {
@@ -392,6 +400,29 @@ pub fn run_checks(args: &Args) -> Vec<Check> {
     }
 
     out
+}
+
+/// 测试目录可写（实际创建目录并写一个探针文件）。
+#[allow(dead_code)]
+fn ensure_writable(dir: &std::path::Path) -> Result<(), String> {
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        return Err(format!("无法创建：{e}"));
+    }
+    let probe = dir.join(".mangosteen-write-probe");
+    match std::fs::write(&probe, b"probe") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(e) => Err(format!("不可写：{e}")),
+    }
+}
+
+/// 取分区剩余空间（Unix 用 statvfs；其它平台返回 `None`）。
+/// 查询可用空间（转发到平台层实现，避免两处逻辑分叉）。
+#[allow(dead_code)]
+fn available_space(path: &std::path::Path) -> Option<u64> {
+    mangosteen_platform::fs::available_space(path).ok()
 }
 
 #[cfg(test)]
@@ -414,10 +445,19 @@ mod tests {
         assert!(!checks.is_empty(), "至少应有硬件检查项");
         assert!(checks.iter().any(|c| c.name == "硬件采集"));
         // 加速卡检查已移除（纯云端部署场景无本地 GPU 属正常）
-        assert!(!checks.iter().any(|c| c.name == "加速卡"), "加速卡检查应已移除");
+        assert!(
+            !checks.iter().any(|c| c.name == "加速卡"),
+            "加速卡检查应已移除"
+        );
         // 不应再出现本地部署相关的检查项
-        assert!(!checks.iter().any(|c| c.name == "本地优先策略"), "本地优先策略检查应已移除");
-        assert!(!checks.iter().any(|c| c.name.contains("模型库")), "模型库相关检查应已移除");
+        assert!(
+            !checks.iter().any(|c| c.name == "本地优先策略"),
+            "本地优先策略检查应已移除"
+        );
+        assert!(
+            !checks.iter().any(|c| c.name.contains("模型库")),
+            "模型库相关检查应已移除"
+        );
         // 任务 9：推理引擎二进制检查必须存在
         assert!(
             checks.iter().any(|c| c.name == "推理引擎"),
@@ -453,25 +493,4 @@ mod tests {
         let e = run(a).unwrap_err();
         assert!(e.to_string().contains("--whatever"));
     }
-}
-
-/// 测试目录可写（实际创建目录并写一个探针文件）。
-fn ensure_writable(dir: &std::path::Path) -> Result<(), String> {
-    if let Err(e) = std::fs::create_dir_all(dir) {
-        return Err(format!("无法创建：{e}"));
-    }
-    let probe = dir.join(".mangosteen-write-probe");
-    match std::fs::write(&probe, b"probe") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&probe);
-            Ok(())
-        }
-        Err(e) => Err(format!("不可写：{e}")),
-    }
-}
-
-/// 取分区剩余空间（Unix 用 statvfs；其它平台返回 `None`）。
-/// 查询可用空间（转发到平台层实现，避免两处逻辑分叉）。
-fn available_space(path: &std::path::Path) -> Option<u64> {
-    mangosteen_platform::fs::available_space(path).ok()
 }

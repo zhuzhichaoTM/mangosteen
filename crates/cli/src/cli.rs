@@ -258,7 +258,7 @@ pub fn run(argv: Vec<String>) -> MnResult<i32> {
                     let mut sub = crate::cli::Args::default();
                     sub.positionals = vec![target.to_string()];
                     sub.flags = vec!["help".to_string()];
-                    match &target[..] {
+                    match target {
                         "deploy" => crate::commands::deploy::run(sub),
                         "stop" => crate::commands::stop::run(sub),
                         "status" => crate::commands::status::run(sub),
@@ -324,99 +324,52 @@ fn print_help() {
     }
     println!();
     println!("{}", output::bold("全局选项"));
-    println!("  {:<w$}  {}", "--config <path>", "指定配置文件", w = 18);
-    println!("  {:<w$}  {}", "--json", "以 JSON 输出（便于脚本处理）", w = 18);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 18);
-    println!("  {:<w$}  {}", "--help, -h", "显示帮助", w = 18);
-    println!("  {:<w$}  {}", "--version, -V", "显示版本", w = 18);
+    println!("  {:<w$}  指定配置文件", "--config <path>", w = 18);
+    println!(
+        "  {:<w$}  以 JSON 输出（便于脚本处理）",
+        "--json",
+        w = 18
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 18);
+    println!("  {:<w$}  显示帮助", "--help, -h", w = 18);
+    println!("  {:<w$}  显示版本", "--version, -V", w = 18);
     println!();
     println!("{}", output::bold("主要命令"));
-    println!("  {:<w$}  {}", "deploy", "部署模型到云端", w = 16);
-    println!("  {:<w$}  {}", "stop", "停止部署并释放云端资源", w = 16);
-    println!("  {:<w$}  {}", "status", "查看网关与部署状态", w = 16);
-    println!(
-        "  {:<w$}  {}",
-        "cloud",
-        "云端算力管理",
-        w = 16
-    );
-    println!(
-        "  {:<w$}  {}",
-        "device",
-        "自定义节点管理",
-        w = 16
-    );
-    println!(
-        "  {:<w$}  {}",
-        "models",
-        "模型配置模板管理",
-        w = 16
-    );
-    println!(
-        "  {:<w$}  {}",
-        "config",
-        "配置管理",
-        w = 16
-    );
-    println!("  {:<w$}  {}", "ui", "Web UI 生命周期", w = 16);
-    println!("  {:<w$}  {}", "doctor", "环境自检", w = 16);
+    println!("  {:<w$}  部署模型到云端", "deploy", w = 16);
+    println!("  {:<w$}  停止部署并释放云端资源", "stop", w = 16);
+    println!("  {:<w$}  查看网关与部署状态", "status", w = 16);
+    println!("  {:<w$}  云端算力管理", "cloud", w = 16);
+    println!("  {:<w$}  自定义节点管理", "device", w = 16);
+    println!("  {:<w$}  模型配置模板管理", "models", w = 16);
+    println!("  {:<w$}  配置管理", "config", w = 16);
+    println!("  {:<w$}  Web UI 生命周期", "ui", w = 16);
+    println!("  {:<w$}  环境自检", "doctor", w = 16);
     println!();
     println!("{}", output::bold("models 子命令"));
-    println!(
-        "  {:<w$}  {}",
-        "list",
-        "列出全部模型配置模板",
-        w = 18
-    );
-    println!(
-        "  {:<w$}  {}",
-        "add",
-        "新增或更新配置模板",
-        w = 18
-    );
-    println!(
-        "  {:<w$}  {}",
-        "remove",
-        "删除自定义配置模板",
-        w = 18
-    );
-    println!(
-        "  {:<w$}  {}",
-        "show",
-        "显示模板详情",
-        w = 18
-    );
+    println!("  {:<w$}  列出全部模型配置模板", "list", w = 18);
+    println!("  {:<w$}  新增或更新配置模板", "add", w = 18);
+    println!("  {:<w$}  删除自定义配置模板", "remove", w = 18);
+    println!("  {:<w$}  显示模板详情", "show", w = 18);
     println!();
     println!("{}", output::bold("cloud 子命令"));
-    println!(
-        "  {:<w$}  {}",
-        "instances",
-        "云端实例管理",
-        w = 18
-    );
-    println!(
-        "  {:<w$}  {}",
-        "key",
-        "云厂商密钥管理",
-        w = 18
-    );
-    println!("  {:<w$}  {}", "pick", "智能选点", w = 18);
-    println!("  {:<w$}  {}", "cheapest", "最便宜优先", w = 18);
-    println!("  {:<w$}  {}", "providers", "云服务商管理", w = 18);
+    println!("  {:<w$}  云端实例管理", "instances", w = 18);
+    println!("  {:<w$}  云厂商密钥管理", "key", w = 18);
+    println!("  {:<w$}  智能选点", "pick", w = 18);
+    println!("  {:<w$}  最便宜优先", "cheapest", w = 18);
+    println!("  {:<w$}  云服务商管理", "providers", w = 18);
     println!();
     println!("{}", output::bold("config 子命令"));
-    println!(
-        "  {:<w$}  {}",
-        "show",
-        "显示配置",
-        w = 18
-    );
-    println!("  {:<w$}  {}", "init", "初始化配置", w = 18);
-    println!("  {:<w$}  {}", "path", "显示配置路径", w = 18);
+    println!("  {:<w$}  显示配置", "show", w = 18);
+    println!("  {:<w$}  初始化配置", "init", w = 18);
+    println!("  {:<w$}  显示配置路径", "path", w = 18);
     println!();
     println!("{}", output::bold("更多信息"));
-    println!("  {:<w$}  {}", "详细文档", "docs/USAGE.md", w = 12);
-    println!("  {:<w$}  {}", "命令帮助", "mangosteen <命令> --help", w = 12);
+    println!("  {:<w$}  docs/USAGE.md", "详细文档", w = 12);
+    println!(
+        "  {:<w$}  mangosteen <命令> --help",
+        "命令帮助",
+        w = 12
+    );
 }
 
 #[cfg(test)]
@@ -468,7 +421,10 @@ mod tests {
         // 1. 裸写：开关，且绝不能吞掉后面的 `--watch`
         let args = a(&["deploy", "m", "--reuse-instance", "--watch"]);
         assert!(args.has("reuse-instance"));
-        assert!(args.has("watch"), "--watch 被当成 reuse-instance 的值吞掉了");
+        assert!(
+            args.has("watch"),
+            "--watch 被当成 reuse-instance 的值吞掉了"
+        );
         assert_eq!(args.get("reuse-instance"), None);
         // 2. 空格分隔带值
         let args = a(&["deploy", "m", "--reuse-instance", "uhost-abc", "--watch"]);
@@ -541,9 +497,7 @@ mod tests {
     #[test]
     fn command_table_covers_help_listing() {
         let names: Vec<&str> = commands().iter().map(|(n, _)| *n).collect();
-        for expected in [
-            "deploy", "stop", "status", "cloud", "config", "doctor",
-        ] {
+        for expected in ["deploy", "stop", "status", "cloud", "config", "doctor"] {
             assert!(names.contains(&expected), "缺少命令 {expected}");
         }
     }

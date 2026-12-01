@@ -118,13 +118,11 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
         } else {
             match api_key.filter(|k| !k.trim().is_empty()) {
                 Some(key) => mangosteen_platform::process::probe_http_ok_with_auth(
-                    host,
-                    local_port,
-                    PATH,
-                    key,
-                    TIMEOUT,
+                    host, local_port, PATH, key, TIMEOUT,
                 ),
-                None => mangosteen_platform::process::probe_http_ok(host, local_port, PATH, TIMEOUT),
+                None => {
+                    mangosteen_platform::process::probe_http_ok(host, local_port, PATH, TIMEOUT)
+                }
             }
         }
     }
@@ -358,7 +356,8 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
     ///
     /// 默认实现基于能力表（TLS 走 host=llama-server，否则 127.0.0.1）；
     /// 引擎可覆写做定制。
-    fn health_url(&self, bind_host: &str, port: u16, tls: bool) -> String {        let caps = self.capabilities();
+    fn health_url(&self, bind_host: &str, port: u16, tls: bool) -> String {
+        let caps = self.capabilities();
         let scheme = if self.tls_enabled(tls) {
             "https"
         } else {
@@ -554,10 +553,7 @@ pub fn probe_https_local(
         .arg("%{http_code}")
         .arg(&url)
         .output()
-        .map(|o| {
-            o.status.success()
-                && String::from_utf8_lossy(&o.stdout).trim().starts_with("200")
-        })
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim().starts_with("200"))
         .unwrap_or(false)
 }
 
@@ -571,10 +567,7 @@ pub fn plugin_for(engine: InferenceEngine) -> Option<&'static dyn EnginePlugin> 
     use std::sync::OnceLock;
     static REGISTRY: OnceLock<EngineRegistry> = OnceLock::new();
     let reg = REGISTRY.get_or_init(|| {
-        EngineRegistry::with_builtin(
-            LlamaCppEngine::default(),
-            StrataEngine::new(),
-        )
+        EngineRegistry::with_builtin(LlamaCppEngine::default(), StrataEngine::new())
     });
     // 借用静态注册表里的插件：生命周期与静态变量绑定
     reg.get(engine).map(|arc| arc.as_ref() as &dyn EnginePlugin)
@@ -585,10 +578,7 @@ mod tests {
     use super::*;
 
     fn registry() -> EngineRegistry {
-        EngineRegistry::with_builtin(
-            LlamaCppEngine::default(),
-            StrataEngine::new(),
-        )
+        EngineRegistry::with_builtin(LlamaCppEngine::default(), StrataEngine::new())
     }
 
     /// 已实现的引擎都能查到插件。

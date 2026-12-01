@@ -262,10 +262,7 @@ impl CloudConfig {
     ///
     /// llama.cpp 复用既有 `llama_server_url`；Strata 空值回落官方安装脚本
     /// （自动安装）；其它引擎返回 None = 要求节点/镜像预装。
-    pub fn engine_install_url(
-        &self,
-        engine: crate::config::InferenceEngine,
-    ) -> Option<String> {
+    pub fn engine_install_url(&self, engine: crate::config::InferenceEngine) -> Option<String> {
         self.engine_install_url_for_gpu(engine, None)
     }
 
@@ -284,8 +281,7 @@ impl CloudConfig {
                 if gpu_model.is_some_and(crate::config::is_legacy_gpu) {
                     Some(LLAMA_SERVER_URL_LEGACY_GPU.to_string())
                 } else {
-                    Some(self.llama_server_url.clone())
-                        .filter(|u| !u.trim().is_empty())
+                    Some(self.llama_server_url.clone()).filter(|u| !u.trim().is_empty())
                 }
             }
             crate::config::InferenceEngine::Strata => {
@@ -521,13 +517,22 @@ pub struct SchedulerConfig {
     #[serde(default, skip_serializing_if = "is_cheapest")]
     pub strategy: SelectionStrategy,
     /// 总降级重试次数上限（本地失败 → 换云端节点）。默认 2，一般无需配置。
-    #[serde(default = "default_max_fallbacks", skip_serializing_if = "is_default_max_fallbacks")]
+    #[serde(
+        default = "default_max_fallbacks",
+        skip_serializing_if = "is_default_max_fallbacks"
+    )]
     pub max_fallbacks: u32,
     /// 引擎启动后等待 `/health` 就绪的超时（秒）。默认 120，一般无需配置。
-    #[serde(default = "default_launch_timeout", skip_serializing_if = "is_default_launch_timeout")]
+    #[serde(
+        default = "default_launch_timeout",
+        skip_serializing_if = "is_default_launch_timeout"
+    )]
     pub launch_timeout_secs: u64,
     /// 云端实例创建超时（秒）。默认 600，一般无需配置。
-    #[serde(default = "default_provision_timeout", skip_serializing_if = "is_default_provision_timeout")]
+    #[serde(
+        default = "default_provision_timeout",
+        skip_serializing_if = "is_default_provision_timeout"
+    )]
     pub provision_timeout_secs: u64,
     /// 单次部署可接受的最高时价（元/小时）。`None` 不限。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1087,7 +1092,11 @@ impl StorageConfig {
     /// 授权范围 = `allowed_read_roots`。
     /// 使用**规范化的词法前缀比较**，不跟随符号链接解析（避免 TOCTOU）。
     pub fn is_read_allowed(&self, path: &Path) -> bool {
-        let roots: Vec<&Path> = self.allowed_read_roots.iter().map(|p| p.as_path()).collect();
+        let roots: Vec<&Path> = self
+            .allowed_read_roots
+            .iter()
+            .map(|p| p.as_path())
+            .collect();
         roots.iter().any(|root| lexical_starts_with(path, root))
     }
 }

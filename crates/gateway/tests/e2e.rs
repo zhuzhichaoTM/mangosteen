@@ -733,10 +733,7 @@ fn e2e_web_ui_is_served_and_self_contained() {
     assert!(body.contains("/v1/chat/completions"), "页面必须能对话");
     // 云端部署的显式确认动作 = GPU 节点确认弹窗里的「确认节点」按钮
     // （此前文案为「确认并开始计费」，UI 改版后确认语义收敛在节点选择）。
-    assert!(
-        body.contains("确认节点"),
-        "云端部署必须有显式确认动作"
-    );
+    assert!(body.contains("确认节点"), "云端部署必须有显式确认动作");
 }
 
 /// 预估接口：本地可承载时**绝不**给出云端费用。
@@ -1619,13 +1616,14 @@ fn e2e_deploy_reports_stage_progress() {
     // 早先下载排在设备选择前面（因为评估要读 GGUF 文件），现在
     // 评估改用远端 Range 预取，下载才能后移。
     if let (Some(cfg_i), Some(dl_i)) = (
-        events.iter().position(|(s, _, _)| *s == DeployStage::Configuring),
-        events.iter().position(|(s, _, _)| *s == DeployStage::Downloading),
+        events
+            .iter()
+            .position(|(s, _, _)| *s == DeployStage::Configuring),
+        events
+            .iter()
+            .position(|(s, _, _)| *s == DeployStage::Downloading),
     ) {
-        assert!(
-            cfg_i < dl_i,
-            "设备配置必须在下载之前"
-        );
+        assert!(cfg_i < dl_i, "设备配置必须在下载之前");
     }
 
     // 模型评估已激活：必须给出 Done 与算力资源明细。

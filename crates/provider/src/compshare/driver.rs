@@ -633,7 +633,6 @@ impl<T: Transport> CompshareDriver<T> {
         });
 
         for (item, capacity) in candidates.into_iter().zip(capacities) {
-
             for size in &item.machine_sizes {
                 if size.gpu == 0 || size.gpu > self.config.max_gpu_count {
                     continue;
@@ -687,7 +686,6 @@ impl<T: Transport> CompshareDriver<T> {
         Ok(out)
     }
 }
-
 
 impl<T: Transport> ProviderDriver for CompshareDriver<T> {
     fn name(&self) -> &str {
@@ -750,16 +748,18 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
             let region = zone_info.region.clone();
             let zone = zone_info.zone.clone();
             // 为每个区域创建 scoped client（region/zone 不同）
-            let scoped_client = match self.client.with_scope(
-                self.client.transport(),
-                region.clone(),
-                zone.clone(),
-            ) {
-                Ok(c) => c,
-                Err(_) => continue, // 该区域不可用，跳过
-            };
+            let scoped_client =
+                match self
+                    .client
+                    .with_scope(self.client.transport(), region.clone(), zone.clone())
+                {
+                    Ok(c) => c,
+                    Err(_) => continue, // 该区域不可用，跳过
+                };
             // 查询该区域的 specs（复用现有逻辑，但 client 换成 scoped）
-            if let Ok(mut specs) = self.list_available_specs_for_zone(&scoped_client, &region, &zone) {
+            if let Ok(mut specs) =
+                self.list_available_specs_for_zone(&scoped_client, &region, &zone)
+            {
                 all_specs.append(&mut specs);
             }
         }
@@ -767,8 +767,6 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
         *self.spec_cache.lock().unwrap() = Some((Instant::now(), all_specs.clone()));
         Ok(all_specs)
     }
-
-
 
     fn create(&self, spec_id: &str, name: Option<&str>) -> MnResult<Instance> {
         let (gpu_type, gpu, cpu, memory_gb) = mapping::parse_spec_id(spec_id)?;
@@ -965,7 +963,9 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
             // 使用 any_scope 查询：不注入 Region/Zone，避免因用户未配置
             // region/zone 而漏掉其他地域的实例。厂商 API 支持不传这两个参数
             // 时返回全部地域的实例。
-            let page = self.client.describe_instances_any_scope(None, PAGE_LIMIT, offset)?;
+            let page = self
+                .client
+                .describe_instances_any_scope(None, PAGE_LIMIT, offset)?;
             let got = page.uhost_set.len() as u32;
             out.extend(
                 page.uhost_set
@@ -1380,9 +1380,7 @@ mod tests {
     #[test]
     fn list_specs_survives_capacity_query_failure() {
         // 库存接口失败 → 仍返回规格（stock 未知），不阻断列举
-        let d = driver(spec_routes(
-            r#"{"RetCode":8433,"Message":"service error"}"#,
-        ));
+        let d = driver(spec_routes(r#"{"RetCode":8433,"Message":"service error"}"#));
         let specs = d.list_available_specs().unwrap();
         assert!(!specs.is_empty());
         assert!(specs.iter().all(|s| s.stock.is_none()));
@@ -1403,7 +1401,7 @@ mod tests {
                     {"Region":"cn-sh2","Zone":"cn-sh2-01","Describe":"华东",
                      "IsPod":false,"UnsupportedImageTypes":[]}
                 ]}"#
-                    .to_string(),
+                .to_string(),
             ),
             ("DescribeAvailableCompShareInstanceTypes", TYPES.to_string()),
             ("CheckCompShareResourceCapacity", CAPACITY_OK.to_string()),
@@ -1420,7 +1418,10 @@ mod tests {
             .iter()
             .filter_map(|s| s.extra.get("zone").map(|z| z.as_str()))
             .collect();
-        assert!(zones.contains(&"cn-wlcb-01") && zones.contains(&"cn-sh2-01"), "{zones:?}");
+        assert!(
+            zones.contains(&"cn-wlcb-01") && zones.contains(&"cn-sh2-01"),
+            "{zones:?}"
+        );
         // 型号查询应按区各发一次
         assert_eq!(
             d.client()
@@ -1894,7 +1895,10 @@ mod tests {
     fn reset_password_allowed_in_any_state() {
         // 虚机 + Running → 直接重置
         let v = FakeVendor::new(vec![
-            ("DescribeCompShareInstance", instance_json("uhost-1", "Running")),
+            (
+                "DescribeCompShareInstance",
+                instance_json("uhost-1", "Running"),
+            ),
             ("ResetCompShareInstancePassword", OK_ACTION.into()),
         ]);
         let d = driver(v);

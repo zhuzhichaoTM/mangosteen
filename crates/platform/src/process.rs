@@ -475,9 +475,8 @@ pub fn probe_http_ok_with_auth(
     } else {
         format!("Authorization: Bearer {}\r\n", token.trim())
     };
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\n{auth_header}Connection: close\r\n\r\n"
-    );
+    let req =
+        format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{auth_header}Connection: close\r\n\r\n");
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
     }

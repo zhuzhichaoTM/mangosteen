@@ -33,10 +33,7 @@ impl GatewayServer {
         if let Err(retry) = self.rate_limiter.lock().unwrap().try_acquire(&parsed.model) {
             let mut resp = Response::json(
                 429,
-                &ErrorResponse::bad_request(
-                    format!("请求过于频繁，请 {retry}s 后重试"),
-                    None,
-                ),
+                &ErrorResponse::bad_request(format!("请求过于频繁，请 {retry}s 后重试"), None),
             );
             resp.headers
                 .push(("Retry-After".to_string(), retry.to_string()));
@@ -74,10 +71,7 @@ impl GatewayServer {
         if let Err(retry) = self.rate_limiter.lock().unwrap().try_acquire(&parsed.model) {
             let mut resp = Response::json(
                 429,
-                &ErrorResponse::bad_request(
-                    format!("请求过于频繁，请 {retry}s 后重试"),
-                    None,
-                ),
+                &ErrorResponse::bad_request(format!("请求过于频繁，请 {retry}s 后重试"), None),
             );
             resp.headers
                 .push(("Retry-After".to_string(), retry.to_string()));
@@ -215,9 +209,7 @@ impl GatewayServer {
                     if attempt < 2 {
                         attempt += 1;
                         self.upstream_guard.lock().unwrap().on_failure();
-                        std::thread::sleep(std::time::Duration::from_millis(
-                            500 * attempt as u64,
-                        ));
+                        std::thread::sleep(std::time::Duration::from_millis(500 * attempt as u64));
                         continue;
                     }
                     // 重试用尽：503 + Retry-After（模型加载估算 30s；429 取 5s）
@@ -228,7 +220,8 @@ impl GatewayServer {
                         None,
                     );
                     let mut resp = Response::json(503, &payload);
-                    resp.headers.push(("Retry-After".to_string(), ra.to_string()));
+                    resp.headers
+                        .push(("Retry-After".to_string(), ra.to_string()));
                     return resp;
                 }
                 Ok((status, resp_body)) => {
@@ -359,12 +352,11 @@ impl GatewayServer {
             }
         } else {
             // 错误响应也需要转换为 Anthropic 格式
-            let error = mangosteen_core::anthropic::AnthropicErrorResponse::from_mn(
-                &MnError::Network {
+            let error =
+                mangosteen_core::anthropic::AnthropicErrorResponse::from_mn(&MnError::Network {
                     stage: format!("上游推理服务（HTTP {}）", response.status),
                     reason: String::from_utf8_lossy(&response.body).to_string(),
-                },
-            );
+                });
             Response::json(response.status, &error)
         }
     }
@@ -408,14 +400,13 @@ pub(crate) fn rebuild_snapshot(
                 // 证书 CN=llama-server（引导链自签），tls 时 URL host 必须
                 // 与之匹配才能过 curl hostname 校验；不支持 TLS 的引擎
                 //（Strata）插件返回 false → 回落 127.0.0.1 + http。
-                host: if record
-                    .plan
-                    .cloud
-                    .as_ref()
-                    .map(|c| c.tls)
-                    .unwrap_or(false)
+                host: if record.plan.cloud.as_ref().map(|c| c.tls).unwrap_or(false)
                     && !mangosteen_engine::plugin::plugin_for(
-                        record.plan.cloud.as_ref().map(|c| c.engine.engine)
+                        record
+                            .plan
+                            .cloud
+                            .as_ref()
+                            .map(|c| c.engine.engine)
                             .unwrap_or_default(),
                     )
                     .map(|p| p.tls_enabled(true))
@@ -451,8 +442,7 @@ pub(crate) fn rebuild_snapshot(
                         )
                         .join("tls")
                         .join(format!("{id}.crt"));
-                        p.is_file()
-                            .then(|| p.to_string_lossy().to_string())
+                        p.is_file().then(|| p.to_string_lossy().to_string())
                     })
                     .flatten(),
             },

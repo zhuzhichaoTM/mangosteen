@@ -120,7 +120,7 @@ impl ConfigStore {
             let p = PathBuf::from(p);
             if !p.is_file() {
                 return Err(MnError::ConfigIo {
-                    path: p.clone(),
+                    path: p,
                     reason: "MANGOSTEEN_CONFIG 指向的文件不存在".to_string(),
                 });
             }
@@ -155,7 +155,8 @@ impl ConfigStore {
     }
 
     /// 写配置到默认位置（权限收紧到 0600，因为可能含密钥）。
-    pub fn save(&self, cfg: &Config) -> MnResult<PathBuf> {        let path = self.default_write_path();
+    pub fn save(&self, cfg: &Config) -> MnResult<PathBuf> {
+        let path = self.default_write_path();
         let text = cfg.to_toml()?;
         mangosteen_platform::fs::ensure_dir(&self.paths.user_config_dir)?;
         mangosteen_platform::fs::atomic_write_private(&path, text.as_bytes())?;
@@ -434,7 +435,11 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .filter(|n| n.contains("corrupt"))
             .collect();
-        assert_eq!(quarantined.len(), 1, "损坏文件应被重命名保留：{quarantined:?}");
+        assert_eq!(
+            quarantined.len(),
+            1,
+            "损坏文件应被重命名保留：{quarantined:?}"
+        );
         assert!(!p.exists(), "原路径上的损坏文件应已移走");
         std::fs::remove_dir_all(&d).ok();
     }

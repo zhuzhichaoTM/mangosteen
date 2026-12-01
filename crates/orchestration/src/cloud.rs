@@ -34,11 +34,9 @@ impl Orchestrator {
         constraints: &SelectionConstraints,
     ) -> MnResult<Vec<mangosteen_core::policy::ScoredCandidate>> {
         let cloud = self.cloud();
-        let o = cloud
-            .as_ref()
-            .ok_or_else(|| MnError::NoViableCandidate {
-                reason: "未配置任何可用的云服务商".to_string(),
-            })?;
+        let o = cloud.as_ref().ok_or_else(|| MnError::NoViableCandidate {
+            reason: "未配置任何可用的云服务商".to_string(),
+        })?;
 
         // 一次查询复用三份排序：候选列举要打厂商接口，重复查询既慢又可能被限流
         let (all, latencies) = o.collect_candidates()?;
@@ -91,11 +89,9 @@ impl Orchestrator {
         constraints: &SelectionConstraints,
     ) -> MnResult<Vec<crate::deployment::CloudCandidateBrief>> {
         let cloud = self.cloud();
-        let o = cloud
-            .as_ref()
-            .ok_or_else(|| MnError::NoViableCandidate {
-                reason: "未配置任何可用的云服务商".to_string(),
-            })?;
+        let o = cloud.as_ref().ok_or_else(|| MnError::NoViableCandidate {
+            reason: "未配置任何可用的云服务商".to_string(),
+        })?;
         // 这里必须返回本次厂商查询的完整排序结果，而不是 cloud_tiers
         // 的三档摘要；部署 UI 需要展示所有实时可用/空闲规格。
         let (all, latencies) = o.collect_candidates()?;
@@ -211,9 +207,7 @@ impl Orchestrator {
                     }
                 }
                 Err(e) => {
-                    eprintln!(
-                        "[cloud] provider {provider} list_instances 失败：{e}"
-                    );
+                    eprintln!("[cloud] provider {provider} list_instances 失败：{e}");
                 }
             }
         }
@@ -290,11 +284,9 @@ impl Orchestrator {
         constraints: &SelectionConstraints,
     ) -> MnResult<Vec<mangosteen_core::policy::ScoredCandidate>> {
         let cloud = self.cloud();
-        let o = cloud
-            .as_ref()
-            .ok_or_else(|| MnError::NoViableCandidate {
-                reason: "未配置任何可用的云服务商".to_string(),
-            })?;
+        let o = cloud.as_ref().ok_or_else(|| MnError::NoViableCandidate {
+            reason: "未配置任何可用的云服务商".to_string(),
+        })?;
         let (candidates, latencies) = o.collect_candidates()?;
         Ok(o.rank(&candidates, &latencies, constraints))
     }
@@ -305,11 +297,9 @@ impl Orchestrator {
         &self,
     ) -> MnResult<Vec<(String, mangosteen_core::cloud::AvailableSpec)>> {
         let cloud = self.cloud();
-        let o = cloud
-            .as_ref()
-            .ok_or_else(|| MnError::NoViableCandidate {
-                reason: "未配置任何可用的云服务商".to_string(),
-            })?;
+        let o = cloud.as_ref().ok_or_else(|| MnError::NoViableCandidate {
+            reason: "未配置任何可用的云服务商".to_string(),
+        })?;
         o.collect_candidates().map(|(c, _)| c)
     }
     /// 当前可用的**最低价**节点（按价格升序，**不创建任何资源**）。
@@ -326,11 +316,9 @@ impl Orchestrator {
         constraints: &SelectionConstraints,
     ) -> MnResult<Vec<(String, mangosteen_core::cloud::AvailableSpec)>> {
         let cloud = self.cloud();
-        let o = cloud
-            .as_ref()
-            .ok_or_else(|| MnError::NoViableCandidate {
-                reason: "未配置任何可用的云服务商".to_string(),
-            })?;
+        let o = cloud.as_ref().ok_or_else(|| MnError::NoViableCandidate {
+            reason: "未配置任何可用的云服务商".to_string(),
+        })?;
         o.cheapest(constraints)
     }
     /// 创建一台「当前可用的最低价」实例，返回 `(服务商名, 实例)`。
@@ -352,11 +340,9 @@ impl Orchestrator {
         name: Option<&str>,
     ) -> MnResult<(String, mangosteen_core::cloud::Instance)> {
         let cloud = self.cloud();
-        let o = cloud
-            .as_ref()
-            .ok_or_else(|| MnError::NoViableCandidate {
-                reason: "未配置任何可用的云服务商".to_string(),
-            })?;
+        let o = cloud.as_ref().ok_or_else(|| MnError::NoViableCandidate {
+            reason: "未配置任何可用的云服务商".to_string(),
+        })?;
         o.create_cheapest(constraints, name)
     }
     /// 销毁任意云端实例（按 `服务商 + 实例 ID`，**不要求**它在台账里）。
@@ -372,11 +358,9 @@ impl Orchestrator {
         instance_id: &str,
     ) -> MnResult<Vec<String>> {
         let mut cloud = self.cloud();
-        let o = cloud
-            .as_mut()
-            .ok_or_else(|| MnError::NoViableCandidate {
-                reason: "未配置任何可用的云服务商".to_string(),
-            })?;
+        let o = cloud.as_mut().ok_or_else(|| MnError::NoViableCandidate {
+            reason: "未配置任何可用的云服务商".to_string(),
+        })?;
         Ok(o.destroy_instance(provider, instance_id))
     }
 
@@ -388,22 +372,18 @@ impl Orchestrator {
     /// 台账里的部署会在下一轮探测中转为失败——这是预期行为。
     pub fn cloud_power_off(&self, provider: &str, instance_id: &str) -> MnResult<()> {
         let mut cloud = self.cloud();
-        let o = cloud
-            .as_mut()
-            .ok_or_else(|| MnError::NoViableCandidate {
-                reason: "未配置任何可用的云服务商".to_string(),
-            })?;
+        let o = cloud.as_mut().ok_or_else(|| MnError::NoViableCandidate {
+            reason: "未配置任何可用的云服务商".to_string(),
+        })?;
         o.power_off(provider, instance_id)
     }
 
     /// 开机实例并等待进入运行状态（设置页「云端节点」管理动作）。
     pub fn cloud_power_on(&self, provider: &str, instance_id: &str) -> MnResult<()> {
         let mut cloud = self.cloud();
-        let o = cloud
-            .as_mut()
-            .ok_or_else(|| MnError::NoViableCandidate {
-                reason: "未配置任何可用的云服务商".to_string(),
-            })?;
+        let o = cloud.as_mut().ok_or_else(|| MnError::NoViableCandidate {
+            reason: "未配置任何可用的云服务商".to_string(),
+        })?;
         // 管理动作没有部署上下文（无 CloudPlan）：走 provider 的管理入口。
         o.power_on_managed(provider, instance_id)
     }
@@ -460,7 +440,10 @@ fn ssh_info_from_instance(
         Some(c) => {
             // "ssh root@1.2.3.4 -p 60022" → "ssh deploy@1.2.3.4 -p 60022"
             let rewritten = c.replacen(
-                &format!("root@{host_placeholder}", host_placeholder = host.clone().unwrap_or_default()),
+                &format!(
+                    "root@{host_placeholder}",
+                    host_placeholder = host.clone().unwrap_or_default()
+                ),
                 &format!("{user}@{}", host.clone().unwrap_or_default()),
                 1,
             );
@@ -527,7 +510,10 @@ impl Orchestrator {
         if instance_id.trim().is_empty() {
             return None;
         }
-        Some(format!("{}:{}:{}", deployment_id, cloud.provider, instance_id))
+        Some(format!(
+            "{}:{}:{}",
+            deployment_id, cloud.provider, instance_id
+        ))
     }
 
     /// 刷新 SSH 登录信息（**会调厂商 API**）。
@@ -606,7 +592,7 @@ impl Orchestrator {
                     ComputeOrigin::Cloud { instance_id, .. } if !instance_id.trim().is_empty()
                 )
             })
-            .map(|r| r.plan.id.clone())
+            .map(|r| r.plan.id)
             .filter(|id| self.cached_ssh_info(id).is_none())
             .collect()
     }
@@ -628,7 +614,11 @@ impl Orchestrator {
 mod ssh_info_tests {
     use super::*;
 
-    fn instance(cmd: Option<&str>, host: Option<&str>, port: Option<u16>) -> mangosteen_core::cloud::Instance {
+    fn instance(
+        cmd: Option<&str>,
+        host: Option<&str>,
+        port: Option<u16>,
+    ) -> mangosteen_core::cloud::Instance {
         mangosteen_core::cloud::Instance {
             id: "i-1".into(),
             provider: "compshare".into(),

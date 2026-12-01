@@ -135,10 +135,16 @@ impl GatewayServer {
         // 有效即放行（API 客户端仍可用 Bearer）。
         let has_valid_session = self.check_ui_session(req);
 
-        if matches!((req.method.as_str(), req.path.as_str()), ("POST", "/api/auth/login")) {
+        if matches!(
+            (req.method.as_str(), req.path.as_str()),
+            ("POST", "/api/auth/login")
+        ) {
             return self.api_auth_login(req);
         }
-        if matches!((req.method.as_str(), req.path.as_str()), ("GET", "/api/auth/session")) {
+        if matches!(
+            (req.method.as_str(), req.path.as_str()),
+            ("GET", "/api/auth/session")
+        ) {
             return self.api_auth_session(has_valid_session);
         }
 
@@ -152,7 +158,8 @@ impl GatewayServer {
                     // 登录页需要内联 script——放宽 CSP（仅本页）
                     headers: vec![(
                         "Content-Security-Policy".to_string(),
-                        "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'".to_string(),
+                        "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'"
+                            .to_string(),
                     )],
                 };
             }
@@ -180,7 +187,8 @@ impl GatewayServer {
         {
             let e = MnError::AccessDenied {
                 path: std::path::PathBuf::from(&req.path),
-                reason: "缺少或错误的 API Key（Authorization: Bearer <key> 或登录后访问）".to_string(),
+                reason: "缺少或错误的 API Key（Authorization: Bearer <key> 或登录后访问）"
+                    .to_string(),
             };
             return Response::json(401, &ErrorResponse::from_mn(&e));
         }
@@ -327,9 +335,7 @@ impl GatewayServer {
                 self.unload(id)
             }
             // CLI 部署完成后通知网关节扭重建并持有（CLI 退出后隧道依然有效）
-            ("POST", p)
-                if p.starts_with("/api/deployments/") && p.ends_with("/restore-tunnel") =>
-            {
+            ("POST", p) if p.starts_with("/api/deployments/") && p.ends_with("/restore-tunnel") => {
                 let id = &p["/api/deployments/".len()..p.len() - "/restore-tunnel".len()];
                 self.restore_tunnel(id)
             }
@@ -344,9 +350,7 @@ impl GatewayServer {
             ("DELETE", p) if p.starts_with("/api/deployments/") => {
                 self.stop(&p["/api/deployments/".len()..])
             }
-            ("GET", p)
-                if p.starts_with("/api/deployments/") && p.ends_with("/ssh-info") =>
-            {
+            ("GET", p) if p.starts_with("/api/deployments/") && p.ends_with("/ssh-info") => {
                 let id = &p["/api/deployments/".len()..p.len() - "/ssh-info".len()];
                 self.ssh_info(id)
             }

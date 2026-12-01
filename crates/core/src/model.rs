@@ -452,7 +452,7 @@ impl ModelEntry {
                 .collect();
             return slug.trim_matches('-').to_string();
         }
-        
+
         // 否则从模型名称生成 slug
         let slug: String = name
             .chars()

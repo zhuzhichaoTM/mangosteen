@@ -34,6 +34,7 @@
 //! | [`net`] | 算力执行层·云端网络工具集 | 端口映射、隧道、存储映射描述 |
 //! | [`error`] | 跨层 | 统一错误类型 |
 
+pub mod anthropic;
 pub mod cloud;
 pub mod config;
 pub mod error;
@@ -43,7 +44,6 @@ pub mod hardware;
 pub mod model;
 pub mod net;
 pub mod openai;
-pub mod anthropic;
 pub mod plan;
 pub mod policy;
 pub mod source;

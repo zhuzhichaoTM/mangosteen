@@ -199,7 +199,12 @@ fn probe_target_of(rec: &DeploymentRecord) -> ProbeTarget {
             .as_ref()
             .and_then(|c| c.api_key.clone())
             .filter(|k| !k.trim().is_empty()),
-        engine: rec.plan.cloud.as_ref().map(|c| c.engine.engine).unwrap_or_default(),
+        engine: rec
+            .plan
+            .cloud
+            .as_ref()
+            .map(|c| c.engine.engine)
+            .unwrap_or_default(),
         status: rec.status,
     }
 }
@@ -329,18 +334,14 @@ pub fn spawn_runtime_probe(
                                 // （SSH 超时/关机）只进冷却，等实例恢复。
                                 let err_msg = e.to_string();
                                 if err_msg.contains("instance_not_found")
-                                    || err_msg.contains("实例")
-                                        && err_msg.contains("不存在")
+                                    || err_msg.contains("实例") && err_msg.contains("不存在")
                                 {
                                     let gw2 = gateway.as_ref();
                                     let _ = gw2.mark_deployment_lost(
                                         &t.id,
                                         "实例不存在（instance_not_found）",
                                     );
-                                    eprintln!(
-                                        "[probe] {}：实例已被回收，部署自动标记失败",
-                                        t.id
-                                    );
+                                    eprintln!("[probe] {}：实例已被回收，部署自动标记失败", t.id);
                                 }
                                 // 实例可能已关机/删除：记录时间进入冷却，
                                 // 避免每轮都发起 SSH 尝试
@@ -435,7 +436,11 @@ mod tests {
         // 判活后单轮失败：不翻转
         assert!(effective_running(Some(true), false, 1));
         // 连续失败到阈值前最后一步：仍不翻转
-        assert!(effective_running(Some(true), false, RUN_FLIP_AFTER_MISSES - 1));
+        assert!(effective_running(
+            Some(true),
+            false,
+            RUN_FLIP_AFTER_MISSES - 1
+        ));
         // 连续失败达到阈值：翻转
         assert!(!effective_running(Some(true), false, RUN_FLIP_AFTER_MISSES));
         // 判死后任何一轮成功：立即恢复

@@ -21,14 +21,13 @@ use std::time::Duration;
 
 use mangosteen_base::state::DeploymentStatus;
 use mangosteen_base::state::RunStatus;
-use mangosteen_core::estimate::KvCacheType;
 use mangosteen_core::{MnError, MnResult};
 use mangosteen_gateway::DeploymentRequest;
 
 use crate::cli::Args;
 use crate::commands::{build_gateway, reject_unknown_options};
 use crate::output;
-use output::{Color, paint};
+use output::{paint, Color};
 
 /// 允许的选项。
 ///
@@ -50,7 +49,7 @@ const ALLOWED: &[&str] = &[
     "gpu-model",
     // 进度查看参数
     "watch",
-    // 配置模板槽位（与 UI 部署页下拉框一致：default / uncensored / mode1…）
+    // 配置模板槽位（与 UI 部署页下拉框一致：default / custom / mode1…）
     "template",
     // 模型别名（自定义 API 调用时使用的模型名称）
     "alias",
@@ -75,20 +74,60 @@ fn print_deploy_help() {
     println!("部署模型到云端（租赁 GPU 算力）。");
     println!();
     println!("{}", output::bold("位置参数"));
-    println!("  {:<w$}  {}", "<模型>", "模型 ID 或 GGUF 文件路径", w = 22);
+    println!("  {:<w$}  模型 ID 或 GGUF 文件路径", "<模型>", w = 22);
     println!();
     println!("{}", output::bold("选项"));
-    println!("  {:<w$}  {}", "--context <N>", "上下文长度（默认 8192）", w = 22);
-    println!("  {:<w$}  {}", "--gpu-model <型号>", "GPU 型号（如 V100S、3080TI、P40）", w = 22);
-    println!("  {:<w$}  {}", "--max-price <元/小时>", "最高价格上限（元/小时）", w = 22);
-    println!("  {:<w$}  {}", "--template <槽位>", "配置模板槽位（default / uncensored / mode1…）", w = 22);
-    println!("  {:<w$}  {}", "--device <节点ID>", "指定自定义节点部署", w = 22);
-    println!("  {:<w$}  {}", "--reuse-instance [实例ID]", "复用已有实例（不重新创建）；不带 ID 时配合 --gpu-model 自动开机同型号停机实例", w = 28);
-    println!("  {:<w$}  {}", "--reuse-provider <厂商>", "指定复用的云厂商", w = 22);
-    println!("  {:<w$}  {}", "--alias <名称>", "API 模型别名（默认取模板 alias 字段）", w = 22);
-    println!("  {:<w$}  {}", "--watch", "部署后轮询查看进度（每 5 秒刷新）", w = 22);
-    println!("  {:<w$}  {}", "--json", "以 JSON 输出（便于脚本处理）", w = 22);
-    println!("  {:<w$}  {}", "--quiet", "抑制 banner 与进度提示", w = 22);
+    println!(
+        "  {:<w$}  上下文长度（默认 8192）",
+        "--context <N>",
+        w = 22
+    );
+    println!(
+        "  {:<w$}  GPU 型号（如 V100S、3080TI、P40）",
+        "--gpu-model <型号>",
+        w = 22
+    );
+    println!(
+        "  {:<w$}  最高价格上限（元/小时）",
+        "--max-price <元/小时>",
+        w = 22
+    );
+    println!(
+        "  {:<w$}  配置模板槽位（default / custom / mode1…）",
+        "--template <槽位>",
+        w = 22
+    );
+    println!(
+        "  {:<w$}  指定自定义节点部署",
+        "--device <节点ID>",
+        w = 22
+    );
+    println!(
+        "  {:<w$}  复用已有实例（不重新创建）；不带 ID 时配合 --gpu-model 自动开机同型号停机实例",
+        "--reuse-instance [实例ID]",
+        w = 28
+    );
+    println!(
+        "  {:<w$}  指定复用的云厂商",
+        "--reuse-provider <厂商>",
+        w = 22
+    );
+    println!(
+        "  {:<w$}  API 模型别名（默认取模板 alias 字段）",
+        "--alias <名称>",
+        w = 22
+    );
+    println!(
+        "  {:<w$}  部署后轮询查看进度（每 5 秒刷新）",
+        "--watch",
+        w = 22
+    );
+    println!(
+        "  {:<w$}  以 JSON 输出（便于脚本处理）",
+        "--json",
+        w = 22
+    );
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen deploy qwen2.5-0.5b --gpu-model V100S --watch");
@@ -150,7 +189,7 @@ fn execute(args: Args) -> MnResult<i32> {
     if let Some(gpu_model) = args.get("gpu-model") {
         req.gpu_model = Some(gpu_model.to_string());
     }
-    
+
     // 模型别名：自定义 API 调用时使用的模型名称
     if let Some(alias) = args.get("alias") {
         req.alias = Some(alias.to_string());
@@ -162,7 +201,7 @@ fn execute(args: Args) -> MnResult<i32> {
     //
     // 模板是部署的唯一真源（下哪个仓库的哪个文件、用什么参数启动）。
     // UI 部署总是显式传模板正文；CLI 也必须明确「用哪个模板」：
-    // * `--template <槽位>` 显式选择（default / uncensored / mode1…）；
+    // * `--template <槽位>` 显式选择（default / custom / mode1…）；
     // * 未指定时**默认取 `default` 槽位**（与 UI 下拉框第一项一致），
     //   优先读设置页维护的正文，配置里没有再回落内置模板；
     // * 无论哪种来源，启动时都打印一行「配置模板」，让部署所用的
@@ -195,12 +234,11 @@ fn execute(args: Args) -> MnResult<i32> {
                     .get(&model_key)
                     .map(|wl| wl.templates.keys().cloned().collect())
                     .unwrap_or_default();
-                let builtin: Vec<&str> =
-                    mangosteen_core::template::BUILTIN_TEMPLATES
-                        .iter()
-                        .filter(|(m, _, _, _)| *m == model_key)
-                        .map(|(_, slot, _, _)| *slot)
-                        .collect();
+                let builtin: Vec<&str> = mangosteen_core::template::BUILTIN_TEMPLATES
+                    .iter()
+                    .filter(|(m, _, _, _)| *m == model_key)
+                    .map(|(_, slot, _, _)| *slot)
+                    .collect();
                 let mut all: Vec<String> = available;
                 all.extend(builtin.iter().map(|s| s.to_string()));
                 all.sort();
@@ -398,13 +436,10 @@ fn poll_deploy_progress(
                 // 终态：退出循环
                 match status {
                     DeploymentStatus::Ready => {
-                        output::print_success(&format!(
-                            "部署完成：{}",
-                            model
-                        ));
+                        output::print_success(&format!("部署完成：{}", model));
                         // 重新获取完整计划打印详情
                         if let Ok(Some(rec)) = gw.get_deployment(deploy_id) {
-                            print_deploy_result_full(&rec, &gw);
+                            print_deploy_result_full(&rec, gw);
                         }
                         // 部署成功后，确保隧道由网关持有（CLI 退出后隧道依然有效）。
                         // 网关已运行时通过 HTTP 通知它为本次部署重建隧道；
@@ -426,10 +461,7 @@ fn poll_deploy_progress(
                 }
             }
             Ok(None) => {
-                output::print_warning(&format!(
-                    "部署记录不存在：{}",
-                    deploy_id
-                ));
+                output::print_warning(&format!("部署记录不存在：{}", deploy_id));
                 return Err(mangosteen_core::MnError::bad_request("部署记录不存在"));
             }
             Err(e) => {
@@ -503,7 +535,9 @@ fn ensure_gateway_running(gw: &mangosteen_gateway::Gateway, deploy_id: &str) -> 
     // 等待网关就绪（最多 10 秒）
     for _ in 0..20 {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok() {
+        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300))
+            .is_ok()
+        {
             output::print_success(&format!("守护网关已启动：http://127.0.0.1:{port}"));
             return Ok(());
         }
@@ -526,7 +560,9 @@ fn notify_gateway_restore_tunnel(port: u16, deploy_id: &str) {
         &format!("127.0.0.1:{port}").parse().unwrap(),
         Duration::from_secs(5),
     ) else {
-        output::print_warning("网关连接失败，隧道可能未保持，可执行 `./mangosteen ui restart` 恢复");
+        output::print_warning(
+            "网关连接失败，隧道可能未保持，可执行 `./mangosteen ui restart` 恢复",
+        );
         return;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
@@ -721,11 +757,7 @@ fn parse_template_download(
         )
     } else {
         // 没有 repository，source 本身就是完整前缀
-        format!(
-            "{}/{}",
-            source.trim_end_matches('/'),
-            model_file
-        )
+        format!("{}/{}", source.trim_end_matches('/'), model_file)
     };
 
     Some(mangosteen_gateway::ModelDownloadSpec {
@@ -750,11 +782,13 @@ fn deploy_from_template(
     // 估算评估：用模板中的模型名和默认量化
     let est_name = model_key;
     let est_quant = Quantization::Q4KM; // 默认 Q4_K_M
-    // 优先用下载规格的 expected_bytes；若缺失，尝试从模型规格查找 file_size_bytes
-    let est_size = download.expected_bytes.or_else(|| {
-        mangosteen_core::model::ModelSpec::find_by_name(model_key)
-            .map(|s| s.file_size_bytes)
-    }).unwrap_or(0);
+                                        // 优先用下载规格的 expected_bytes；若缺失，尝试从模型规格查找 file_size_bytes
+    let est_size = download
+        .expected_bytes
+        .or_else(|| {
+            mangosteen_core::model::ModelSpec::find_by_name(model_key).map(|s| s.file_size_bytes)
+        })
+        .unwrap_or(0);
 
     // 设置下载信息到请求
     let mut req_with_download = req.clone();
@@ -776,7 +810,12 @@ fn deploy_from_template(
 
 /// 从模型名去掉量化后缀：`qwen3.8-27b-ud:q4_k_m` → `qwen3.8-27b-ud`。
 fn base_model_name(name: &str) -> String {
-    name.trim().to_ascii_lowercase().split(':').next().unwrap_or("").to_string()
+    name.trim()
+        .to_ascii_lowercase()
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_string()
 }
 
 #[cfg(test)]

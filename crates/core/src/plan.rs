@@ -531,9 +531,10 @@ mod tests {
             download_sha256: None,
             tls: false,
             tls_cert_path: None,
-        
+
             engine_name: None,
-            engine_download_url: None,};
+            engine_download_url: None,
+        };
         assert_eq!(cp.engine_port, 8080);
         assert_eq!(cp.engine.engine, crate::config::InferenceEngine::default());
     }
@@ -588,9 +589,10 @@ mod tests {
             download_sha256: None,
             tls: false,
             tls_cert_path: None,
-        
+
             engine_name: None,
-            engine_download_url: None,};
+            engine_download_url: None,
+        };
         let cloud_plan = DeploymentPlan {
             id: "d2".into(),
             model: s,
@@ -657,9 +659,10 @@ mod tests {
                 download_sha256: None,
                 tls: false,
                 tls_cert_path: None,
-            
+
                 engine_name: None,
-                engine_download_url: None,}),
+                engine_download_url: None,
+            }),
             assessment: a,
             created_at: 1_700_000_000,
             fallback_trail: vec![],

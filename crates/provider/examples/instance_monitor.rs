@@ -103,7 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         target.zone.clone()
     };
-    let scoped = client.rebind(region.clone(), zone.clone())?;
+    let scoped = client.rebind(region.clone(), zone)?;
 
     println!("=== 3. GetCompShareInstanceMonitor（Region={region}） ===");
     let ids = [target.id.clone()];

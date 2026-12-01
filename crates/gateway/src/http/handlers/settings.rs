@@ -461,8 +461,7 @@ impl GatewayServer {
                     if !secret.is_empty() {
                         match write_provider_secret(name, secret) {
                             Ok(path) => {
-                                slot.secret =
-                                    mangosteen_core::config::SecretRef::File(path);
+                                slot.secret = mangosteen_core::config::SecretRef::File(path);
                                 applied.push(format!("providers.{name}.secret"));
                                 // 密钥写入成功 → 自动启用该厂商：
                                 // 「输入了完整密钥即视为要用这个厂商」，
@@ -499,8 +498,7 @@ impl GatewayServer {
                 self.gateway.replace_config(cfg);
                 // 厂商密钥/参数有变更时热重建云端驱动注册表（不动隧道，
                 // 不影响活跃部署）；未生效时给出原因供 UI 提示。
-                let providers_reload = if applied.iter().any(|a| a.starts_with("providers."))
-                {
+                let providers_reload = if applied.iter().any(|a| a.starts_with("providers.")) {
                     {
                         let (hot, skipped) = self.gateway.reload_cloud_drivers();
                         Some(serde_json::json!({

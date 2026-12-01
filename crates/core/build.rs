@@ -23,8 +23,8 @@ fn main() {
         let mut files: Vec<_> = rd
             .flatten()
             .filter(|e| {
-                e.path().extension().map_or(false, |ext| ext == "rs")
-                    && e.path().file_name().map_or(false, |n| n != "mod.rs")
+                e.path().extension().is_some_and(|ext| ext == "rs")
+                    && e.path().file_name().is_some_and(|n| n != "mod.rs")
             })
             .collect();
         // 按文件名排序，保证生成内容稳定（避免 build 不确定性）
@@ -39,7 +39,7 @@ fn main() {
                 .unwrap()
                 .to_string();
             // #[path] 用绝对路径让 Rust 从 src/template/ 加载（OUT_DIR 相对路径不可达）
-            let abs = std::fs::canonicalize(&entry.path()).unwrap_or_else(|_| entry.path());
+            let abs = std::fs::canonicalize(entry.path()).unwrap_or_else(|_| entry.path());
             mods.push(format!(
                 "#[path = {:?}]\npub mod {name};",
                 abs.to_str().unwrap_or("")

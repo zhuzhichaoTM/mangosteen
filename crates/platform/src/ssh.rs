@@ -137,7 +137,10 @@ pub fn write_askpass(tag: &str, password: Option<&str>) -> MnResult<Option<Askpa
     let (script_path, body) = if cfg!(target_os = "windows") {
         let p = dir.join(format!("mn-askpass-{tag}.cmd"));
         // Windows：密码作为 echo 参数嵌入批处理。
-        (p, format!("@echo off\r\necho {}\r\n", pw.replace('"', "\"\"")))
+        (
+            p,
+            format!("@echo off\r\necho {}\r\n", pw.replace('"', "\"\"")),
+        )
     } else {
         // Unix：密码作为 printf 参数嵌入 sh 脚本，用单引号转义防注入。
         let p = dir.join(format!("mn-askpass-{tag}.sh"));
@@ -145,15 +148,9 @@ pub fn write_askpass(tag: &str, password: Option<&str>) -> MnResult<Option<Askpa
         (p, format!("#!/bin/sh\nprintf '%s\\n' {quoted}\n"))
     };
 
-    std::fs::write(&script_path, body.as_bytes()).map_err(|e| {
-        MnError::io(
-            format!("写入 askpass 脚本 {}", script_path.display()),
-            &e,
-        )
-    })?;
-    if let Err(e) = pfs::set_private_permissions(&script_path) {
-        return Err(e);
-    }
+    std::fs::write(&script_path, body.as_bytes())
+        .map_err(|e| MnError::io(format!("写入 askpass 脚本 {}", script_path.display()), &e))?;
+    pfs::set_private_permissions(&script_path)?;
 
     Ok(Some(Askpass {
         script: script_path,

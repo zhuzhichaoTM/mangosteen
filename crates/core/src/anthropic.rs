@@ -43,9 +43,7 @@ impl AnthropicRole {
 pub enum ContentBlock {
     /// 文本块
     #[serde(rename = "text")]
-    Text {
-        text: String,
-    },
+    Text { text: String },
     /// 工具使用块（简化实现，不支持工具调用）
     #[serde(rename = "tool_use")]
     ToolUse {
@@ -138,9 +136,7 @@ pub struct Usage {
 pub enum MessageStreamEvent {
     /// 消息开始
     #[serde(rename = "message_start")]
-    MessageStart {
-        message: MessagesResponse,
-    },
+    MessageStart { message: MessagesResponse },
     /// 内容块开始
     #[serde(rename = "content_block_start")]
     ContentBlockStart {
@@ -149,29 +145,19 @@ pub enum MessageStreamEvent {
     },
     /// 内容块增量
     #[serde(rename = "content_block_delta")]
-    ContentBlockDelta {
-        index: u32,
-        delta: Delta,
-    },
+    ContentBlockDelta { index: u32, delta: Delta },
     /// 内容块结束
     #[serde(rename = "content_block_stop")]
-    ContentBlockStop {
-        index: u32,
-    },
+    ContentBlockStop { index: u32 },
     /// 消息增量
     #[serde(rename = "message_delta")]
-    MessageDelta {
-        delta: MessageDelta,
-        usage: Usage,
-    },
+    MessageDelta { delta: MessageDelta, usage: Usage },
     /// 消息结束
     #[serde(rename = "message_stop")]
     MessageStop,
     /// 错误事件
     #[serde(rename = "error")]
-    Error {
-        error: AnthropicError,
-    },
+    Error { error: AnthropicError },
     /// ping 事件
     #[serde(rename = "ping")]
     Ping,
@@ -183,14 +169,10 @@ pub enum MessageStreamEvent {
 pub enum Delta {
     /// 文本增量
     #[serde(rename = "text_delta")]
-    TextDelta {
-        text: String,
-    },
+    TextDelta { text: String },
     /// 输入 JSON 增量（工具调用）
     #[serde(rename = "input_json_delta")]
-    InputJsonDelta {
-        partial_json: String,
-    },
+    InputJsonDelta { partial_json: String },
 }
 
 /// 消息增量。

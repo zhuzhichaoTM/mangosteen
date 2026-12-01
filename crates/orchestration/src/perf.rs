@@ -62,14 +62,14 @@ impl StageTimer {
     }
 
     /// 阶段失败，输出耗时与错误。
-    pub fn fail(self, err: &str) {
+    pub fn fail(mut self, err: &str) {
         let secs = self.start.elapsed().as_secs_f64();
         eprintln!(
             "[perf] ✗ 失败 {} 耗时 {:.1}s: {err} ({})",
             self.label, secs, self.deploy_id
         );
         // fail 消费 self 但不置 finished——Drop 里不再重复输出
-        std::mem::forget(self);
+        self.finished = true;
     }
 }
 
