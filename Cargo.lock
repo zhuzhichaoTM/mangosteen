@@ -92,7 +92,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "mangosteen-base"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mangosteen-core",
  "mangosteen-platform",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "mangosteen-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "mangosteen-base",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "mangosteen-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "mangosteen-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mangosteen-core",
  "mangosteen-platform",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "mangosteen-gateway"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mangosteen-base",
  "mangosteen-core",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "mangosteen-orchestration"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mangosteen-base",
  "mangosteen-core",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "mangosteen-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "mangosteen-core",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "mangosteen-provider"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mangosteen-core",
  "mangosteen-engine",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "mangosteen-session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mangosteen-core",
  "mangosteen-platform",
@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "mangosteen-webui"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "memchr"
