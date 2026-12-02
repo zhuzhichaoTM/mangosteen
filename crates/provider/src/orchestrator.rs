@@ -3588,6 +3588,56 @@ pub fn prepare_node(
     Ok(())
 }
 
+/// 从启动参数里读 `--port`，缺省 8080（与 remote::port_from_args 同规则）。
+///
+/// `port_from_args` 是 engine::remote 的 pub(crate)，provider 层不可见；
+/// 这里只需要一个 u16 做诊断调用，重复这 6 行比放宽可见性更干净。
+fn port_from_launch_args(args: &[String]) -> u16 {
+    args.iter()
+        .position(|a| a == "--port")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8080)
+}
+
+/// 从远端诊断文本里提取「第一条真正的错误行」作为根因。
+///
+/// llama-server 启动失败时 stderr 会同时有 WARNING/DEPRECATED 参数回显和
+/// 真正的错误（cudaMalloc OOM / invalid argument / failed to load model）。
+/// 全量塞进错误信息会把同一段日志在 UI 上滚 4 遍；这里只保留命中错误
+/// 关键词的首行，其余交给完整诊断文本（由调用方按需展开）。
+fn extract_engine_root_cause(diag: &str) -> Option<String> {
+    const KEYWORDS: &[&str] = &[
+        "out of memory",
+        "cudaMalloc",
+        "cudaError",
+        "insufficient",
+        "invalid argument",
+        "failed to load",
+        "error loading",
+        "not found",
+        "no such file",
+        "cannot allocate",
+        "abort",
+    ];
+    for line in diag.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let lower = l.to_ascii_lowercase();
+        if KEYWORDS.iter().any(|k| lower.contains(k)) {
+            // 截断超长行（CUDA 错误行可能带完整栈回溯）
+            return Some(if l.len() > 300 {
+                format!("{}…", &l[..300])
+            } else {
+                l.to_string()
+            });
+        }
+    }
+    None
+}
+
 /// 启动阶段的远端引擎拉起（**引擎无关**，2026-11-21 插件化）。
 ///
 /// 按 `plan.engine`（CloudPlan.engine: LocalPlan.engine）取引擎插件，
@@ -3595,7 +3645,16 @@ pub fn prepare_node(
 /// * llama.cpp —— `{workdir}/bin/llama-server` + `--api-key-file`（文件）；
 /// * Strata —— `strata launch --family … --model … --no-tui` + `API_KEY` 环境变量。
 ///
-/// 启动失败时清理残留进程并重试 3 次（初次尝试 + 3 次重试）。
+/// ## 为什么不重试（2026-12-02 用户裁决）
+///
+/// 引擎启动失败几乎都是**确定性**错误：CUDA OOM、参数非法、模型文件
+/// 缺失/损坏、动态库缺失。参数和环境在重试间完全不变，第二次结果
+/// 必然与第一次相同——只会把同一段错误日志打印 N 遍，白烧 60 秒。
+/// 唯一可能自愈的是 SSH/网络瞬时抖动，但那种失败发生在 ssh_exec
+/// 层（连接层），本函数根本走不到插件 start。
+///
+/// 因此：**启动一次，失败即返回**，并把远端诊断里的根因提取进
+/// 错误信息（state.json / UI 直接可读），不再留「重试 N 次」噪音。
 pub fn start_node_engine(
     target: &mangosteen_engine::remote::SshTarget,
     workdir: &str,
@@ -3603,48 +3662,32 @@ pub fn start_node_engine(
     engine: mangosteen_core::config::InferenceEngine,
 ) -> MnResult<()> {
     let workdir = workdir.trim_end_matches('/').to_string();
-    const MAX_START_RETRIES: u32 = 3;
-    let mut last_error = None;
-    for attempt in 0..=MAX_START_RETRIES {
-        // 每次重试都重新取插件（Box<dyn> 非 Copy，循环内构造）
-        let plugin = mangosteen_engine::builtin_plugin(engine);
-        let attempt_result = match plugin {
-            Some(p) => p.start(target, &workdir, launch),
-            None => {
-                // 未注册引擎：无法启动，返回错误
-                Err(MnError::Network {
-                    stage: "启动云端推理服务".to_string(),
-                    reason: format!("引擎 {:?} 未注册插件，无法启动远端进程", engine),
-                })
-            }
-        };
-        match attempt_result {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_error = Some(e.to_string());
-                if attempt == MAX_START_RETRIES {
-                    break;
-                }
-                eprintln!(
-                    "[engine-start] 第 {} 次启动失败，{} 秒后重试（最多重试 {} 次）：{}",
-                    attempt + 1,
-                    2,
-                    MAX_START_RETRIES,
-                    last_error.as_deref().unwrap_or("未知错误")
-                );
-                let _ = stop_engine_process(target, &workdir, engine);
-                std::thread::sleep(std::time::Duration::from_secs(2));
-            }
+    let plugin = mangosteen_engine::builtin_plugin(engine).ok_or_else(|| {
+        MnError::Network {
+            stage: "启动云端推理服务".to_string(),
+            reason: format!("引擎 {:?} 未注册插件，无法启动远端进程", engine),
+        }
+    })?;
+    match plugin.start(target, &workdir, launch) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // 启动失败后抓一次远端诊断（pid/监听端口/日志尾部），
+            // 从中提取根因行；诊断本身失败不阻塞错误返回。
+            let port = port_from_launch_args(&launch.args);
+            let diag = plugin
+                .start_diagnostics(target, &workdir, port)
+                .unwrap_or_else(|de| format!("远端诊断获取失败：{de}"));
+            let root_cause = extract_engine_root_cause(&diag);
+            let reason = match root_cause {
+                Some(line) => format!("{e}\n根因：{line}\n远端诊断：\n{diag}"),
+                None => format!("{e}\n远端诊断：\n{diag}"),
+            };
+            Err(MnError::Network {
+                stage: "启动云端推理服务".to_string(),
+                reason,
+            })
         }
     }
-    Err(MnError::Network {
-        stage: "启动云端推理服务".to_string(),
-        reason: format!(
-            "启动推理引擎连续失败（初次尝试 + {} 次重试）：{}",
-            MAX_START_RETRIES,
-            last_error.unwrap_or_else(|| "未知错误".to_string())
-        ),
-    })
 }
 
 /// 停止远端引擎进程（按引擎插件分发；保留节点）。
