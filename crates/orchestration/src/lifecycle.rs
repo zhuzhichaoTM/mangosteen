@@ -2490,6 +2490,7 @@ fn fallback_ssh_for(rec: &DeploymentRecord) -> mangosteen_engine::remote::SshTar
             .and_then(|c| c.node_ssh_user.clone())
             .unwrap_or_else(|| "root".to_string()),
         password: None,
+        privilege_password: None,
         identity_file: None,
     }
 }

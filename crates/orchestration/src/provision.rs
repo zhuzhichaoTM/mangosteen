@@ -341,6 +341,7 @@ impl Orchestrator {
                             port: cloud.node_ssh_port.unwrap_or(22),
                             user: cloud.node_ssh_user.clone().unwrap_or_else(|| "root".into()),
                             password: None,
+                            privilege_password: None,
                             identity_file: None,
                         };
                         let spec = mangosteen_provider::orchestrator::tunnel_spec_for(
@@ -408,6 +409,7 @@ impl Orchestrator {
                 port: cloud.node_ssh_port.unwrap_or(22),
                 user: cloud.node_ssh_user.clone().unwrap_or_else(|| "root".into()),
                 password: None,
+                privilege_password: None,
                 identity_file: None,
             };
             let spec = mangosteen_provider::orchestrator::tunnel_spec_for(
@@ -1449,9 +1451,10 @@ impl Orchestrator {
         // 下载/启动/健康检查期间 root 通道保持可用（失败修复、依赖补装、
         // 证书/密钥重生成都可能用到），避免加固过早把运维窗口关掉。
         // 失败不致命（仅安全降级）：deploy 密钥通道不受影响。
-        if let Err(e) =
-            mangosteen_provider::orchestrator::harden_sshd_after_node_config(&ssh.host, ssh.port)
-        {
+        // 2026-12-02 改造：签名从 (host, port) 改为 &SshTarget——内部改用
+        // deploy 密钥 + ssh_exec_with_sudo（su 提权），不再依赖 root 密钥通道。
+        // `ssh` 即 ProvisionedResources.ssh（deploy 密钥 target，带 privilege_password）。
+        if let Err(e) = mangosteen_provider::orchestrator::harden_sshd_after_node_config(&ssh) {
             eprintln!(
                 "[cloud] ⚠ 实例 {} sshd 加固失败（安全降级，不影响部署）：{e}",
                 ssh.host

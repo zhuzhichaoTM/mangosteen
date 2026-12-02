@@ -80,12 +80,14 @@ impl DeviceTarget {
         } else {
             d.workdir.trim_end_matches('/').to_string()
         };
+        let privilege_password = password.clone();
         Self {
             device: d.clone(),
             ssh: mangosteen_engine::remote::SshTarget {
                 host: d.host.clone(),
                 port: d.port,
                 user: d.user.clone(),
+                privilege_password,
                 password,
                 identity_file: None,
             },

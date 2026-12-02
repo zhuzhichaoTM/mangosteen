@@ -1360,6 +1360,14 @@ fn deploy_key_target(instance: &Instance) -> Option<mangosteen_engine::remote::S
         port: instance.network.ssh_port.unwrap_or(22),
         user: DEPLOY_USER.to_string(),
         password: None,
+        // 提权密码：deploy 密钥登录场景的 root 密码（厂商下发或
+        // restore_login_credential 重置值）。ssh_exec_with_sudo 的
+        // su/sudo -S 分支经 stdin 消费，用于装依赖/chown 等提权操作。
+        privilege_password: instance
+            .network
+            .ssh_password
+            .clone()
+            .filter(|p| !p.trim().is_empty()),
         identity_file: Some(key),
     };
     if mangosteen_engine::remote::ssh_key_auth_ok(&probe) {
@@ -1398,40 +1406,56 @@ fn bootstrap_deploy_target(
     if let Some(target) = deploy_key_target(instance) {
         // deploy 密钥通道可用（加固后仍有效）——用 deploy 身份（家目录可写）
         // 幂等补齐 workdir / aria2 / TLS 证书；均不需要 root。
-        // P0 修复：root 密钥引导用公钥（与 4c 同源 default_identity_key）。
-        let root_pub = mangosteen_engine::remote::default_identity_key()
-            .and_then(|k| std::fs::read_to_string(format!("{}.pub", k.display())).ok())
-            .map(|t| t.trim().to_string())
-            .unwrap_or_default();
         let workdir = config.remote_workdir.trim_end_matches('/').to_string();
         // workdir 残留清理（2026-11-19 实测根因）：root 引导链（4d-4）
         // 下载的损坏 llama.tar.gz 属主 root，deploy 的 node-config
-        // rm/覆盖均 Permission denied → 部署死路。用 root 密码通道
-        // chown -R 归 deploy（未加固实例 root 密码可用；已加固实例
-        // root 登录被 sshd 拒绝 → ssh_exec 失败静默跳过，无影响）。
-        if let Ok(root) = vendor_password_target(instance, config) {
-            let chown_cmd =
-                format!("chown -R {DEPLOY_USER}:{DEPLOY_USER} {workdir} 2>/dev/null || true");
-            let _ = mangosteen_engine::remote::ssh_exec(&root, &chown_cmd, 15);
-            // P0 修复（2026-11-19 实测根因）：旧实例（加固功能上线前引导）
-            // 无 root 密钥通道 → 幂等短路永远跳过 4c → sshd 加固永远
-            // 跳过 → root 密码登录一直开着。用 root 密码通道补装 4c
-            // 公钥 + 立即 sshd 加固（密钥已就绪的 deploy 不受影响——
-            // PasswordAuthentication no 只禁密码）。
-            let root_key_cmd = format!(
-                "install -d -m 700 /root/.ssh && \
-                 touch /root/.ssh/authorized_keys && \
-                 chmod 600 /root/.ssh/authorized_keys && \
-                 grep -qxF '{root_pub}' /root/.ssh/authorized_keys || \
-                 printf '%s\\n' '{root_pub}' >> /root/.ssh/authorized_keys"
-            );
-            let _ = mangosteen_engine::remote::ssh_exec(&root, &root_key_cmd, 15);
-            let host = target.host.clone();
-            let port = target.port;
-            harden_sshd_after_node_config(&host, port).unwrap_or_else(|e| {
-                eprintln!("[cloud] ⚠ 实例 {} sshd 加固失败：{}", instance.id, e);
-            });
+        // rm/覆盖均 Permission denied → 部署死路。
+        // 2026-12-02 改造：root 密码 SSH 通道已随 sshd 加固关闭，
+        // 改用 deploy 密钥 + su 提权（ssh_exec_with_sudo）执行 chown。
+        // privilege_password 来自 instance.network.ssh_password（内存态
+        // root 密码），不可得时 ssh_exec_with_sudo 只剩 sudo -n——
+        // 失败静默跳过（workdir 属主问题在新引导链已不存在）。
+        let chown_cmd =
+            format!("chown -R {DEPLOY_USER}:{DEPLOY_USER} {workdir} 2>/dev/null || true");
+        let _ = mangosteen_engine::remote::ssh_exec_with_sudo(&target, &chown_cmd, 15);
+        // sudo NOPASSWD 幂等补配（2026-12-02 用户裁决）：存量实例可能
+        // 缺 sudo 或 NOPASSWD 配置——用 ssh_exec_with_sudo（su 提权，
+        // root 密码在内存）执行 sudoers 配置；密码不可得时 su -c 仍
+        // 可用，sudo -n 命中与否不影响部署（su -c 兜底）。
+        let sudoers_cmd = format!(
+            "mkdir -p /etc/sudoers.d && \
+             echo '{DEPLOY_USER} ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/99-mangosteen-deploy && \
+             chmod 440 /etc/sudoers.d/99-mangosteen-deploy && \
+             visudo -c -f /etc/sudoers.d/99-mangosteen-deploy >/dev/null 2>&1 || \
+             (rm -f /etc/sudoers.d/99-mangosteen-deploy && echo sudoers-invalid)"
+        );
+        match mangosteen_engine::remote::ssh_exec_with_sudo(&target, &sudoers_cmd, 15) {
+            Ok(out) if out.contains("sudoers-invalid") => {
+                eprintln!(
+                    "[cloud] ⚠ 实例 {} sudoers 配置校验失败（已删除），提权走 su -c",
+                    instance.id
+                );
+            }
+            Ok(_) => {
+                eprintln!(
+                    "[cloud] ✓ 实例 {} sudo NOPASSWD 已配置（deploy 用户免密 sudo）",
+                    instance.id
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "[cloud] ⚠ 实例 {} sudoers 配置失败（{}），提权走 su -c",
+                    instance.id, e
+                );
+            }
         }
+        // sshd 加固幂等补跑（2026-12-02）：bootstrap 已把加固前移到
+        // deploy 密钥验证后，但存量实例（加固功能上线前引导）可能仍
+        // 未加固——deploy 密钥已就绪，用 su 提权补加固（密钥不受影响，
+        // PasswordAuthentication no 只禁密码）。
+        harden_sshd_after_node_config(&target).unwrap_or_else(|e| {
+            eprintln!("[cloud] ⚠ 实例 {} sshd 加固失败：{}", instance.id, e);
+        });
         let workdir_cmd = format!("mkdir -p {workdir}");
         let _ = mangosteen_engine::remote::ssh_exec(&target, &workdir_cmd, 15);
         // 模型加密密钥幂等补齐（2026-11-19 实测）：复用实例走幂等短路
@@ -1574,14 +1598,17 @@ fn bootstrap_deploy_target(
     // apt-get 权限（旧实现 deploy 静默装 aria2 失败后静默回退 curl
     // 单连接，600MB 下十几分钟，用户实测「非常缓慢」）。现在 root
     // 引导时一次装齐：aria2（多连接下载器，唯一下载路径）+ curl/wget/
-    // tar/unzip（node-config 验证用），幂等可重入。
+    // tar/unzip（node-config 验证用）+ sudo（2026-12-02 用户裁决：
+    // 精简镜像无 sudo，ssh_exec_with_sudo 的 sudo -n 主路径必然失败，
+    // 只能回落 su -c；装好 sudo + NOPASSWD 后 sudo -n 直接命中）。
+    // 幂等可重入。
     let deps_cmd = "export DEBIAN_FRONTEND=noninteractive; \
         (apt-get update -y >/dev/null 2>&1 || true); \
-        (apt-get install -y aria2 curl wget tar unzip 2>/dev/null || \
-         dnf install -y aria2 curl wget tar unzip 2>/dev/null || \
-         yum install -y aria2 curl wget tar unzip 2>/dev/null || true); \
+        (apt-get install -y aria2 curl wget tar unzip sudo 2>/dev/null || \
+         dnf install -y aria2 curl wget tar unzip sudo 2>/dev/null || \
+         yum install -y aria2 curl wget tar unzip sudo 2>/dev/null || true); \
         printf 'deps:'; \
-        for c in aria2c curl wget tar unzip; do command -v $c >/dev/null 2>&1 && printf \" $c\"; done; echo";
+        for c in aria2c curl wget tar unzip sudo; do command -v $c >/dev/null 2>&1 && printf \" $c\"; done; echo";
     let deps_out = mangosteen_engine::remote::ssh_exec(&root, deps_cmd, 300)
         .map_err(|e| describe_bootstrap_error(instance, "安装外部依赖", &e))?;
     // aria2c 是模型/引擎下载的唯一通道，缺失即失败（不静默降级）
@@ -1601,12 +1628,48 @@ fn bootstrap_deploy_target(
         deps_out.trim()
     );
 
-    // 4d-4. llama-server 预编译包下载安装（root 身份，2026-11-18 用户裁决：
-    // aria2 下载必须在 root 账号下完成，deploy 账号下只使用）。
+    // 4d-1. sudo NOPASSWD 配置（2026-12-02 用户裁决）：deploy 用户免密 sudo，
+    // 让 ssh_exec_with_sudo 的 sudo -n 主路径直接命中，不再回落 su -c。
+    // sudoers.d 文件属 root（440），deploy 不可修改；visudo -c 校验语法，
+    // 失败则删除文件避免 sudo 全挂。root 密码不进 sudoers。
+    let sudoers_cmd = format!(
+        "mkdir -p /etc/sudoers.d && \
+         echo '{DEPLOY_USER} ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/99-mangosteen-deploy && \
+         chmod 440 /etc/sudoers.d/99-mangosteen-deploy && \
+         visudo -c -f /etc/sudoers.d/99-mangosteen-deploy >/dev/null 2>&1 || \
+         (rm -f /etc/sudoers.d/99-mangosteen-deploy && echo sudoers-invalid)"
+    );
+    match mangosteen_engine::remote::ssh_exec(&root, &sudoers_cmd, 15) {
+        Ok(out) if out.contains("sudoers-invalid") => {
+            eprintln!(
+                "[cloud] ⚠ 实例 {} sudoers 配置校验失败（已删除），提权走 su -c",
+                instance.id
+            );
+        }
+        Ok(_) => {
+            eprintln!(
+                "[cloud] ✓ 实例 {} sudo NOPASSWD 已配置（deploy 用户免密 sudo）",
+                instance.id
+            );
+        }
+        Err(e) => {
+            eprintln!(
+                "[cloud] ⚠ 实例 {} sudoers 配置失败（{}），提权走 su -c",
+                instance.id, e
+            );
+        }
+    }
+
+    // 4d-4. 引擎包下载安装（2026-12-02 改造：root 密码 SSH → deploy 身份）。
     //
-    // 背景：deploy 身份下载 llama 包实测静默失败（exit 3、无 stderr，
-    // 2026-11-18 部署两次复现），原因难以及时定位；root 引导链一次装好
-    // 最稳。node-config 的 ensure_llama_server_from_archive 检测到
+    // 旧实现（2026-11-18 裁决）用 root 密码 target 下载：当时 deploy 身份
+    // aria2 下载静默失败（exit 3），且 root 通道在加固前一直可用，root
+    // 下载「最稳」。2026-12-02 改造后 sshd 加固提前——deploy 密钥验证成功
+    // 即禁 root 登录，root 密码只剩 su 提权通道，4d-4 不再占用 root SSH。
+    //
+    // 现在下载/解压/安装全部落在 {workdir}（属主 deploy）内，引擎插件
+    // 内部只走 ssh_exec（deploy 身份），无需提权——与模型下载同语义。
+    // node-config 的 ensure_llama_server_from_archive 检测到
     // `{workdir}/bin/llama-server` 已安装会自动短路，deploy 只做校验。
     // 幂等：已安装则秒回；失败仅告警降级（node-config 会再试 deploy 下载）。
     {
@@ -1624,10 +1687,14 @@ fn bootstrap_deploy_target(
             let plugin = mangosteen_engine::builtin_plugin(engine.unwrap_or_default());
             // gpu_model 从 instance.spec.gpu.model 获取（Instance.spec 是 InstanceSpec）
             let gpu_model = Some(instance.spec.gpu.model.as_str()).filter(|s| !s.trim().is_empty());
+            // deploy target：4c 已把本机公钥写入 deploy 的 authorized_keys，
+            // 此刻密钥登录应可用；探测失败回落 root 密码 target（加固前
+            // 窗口期仍可用，行为与旧实现一致）。
+            let dl_target = deploy_key_target(instance).unwrap_or_else(|| root.clone());
             match plugin
                 .map(|p| {
                     p.download_engine(
-                        &root,
+                        &dl_target,
                         &workdir,
                         Some(config.llama_server_url.as_str()),
                         &config.github_proxy,
@@ -1638,39 +1705,38 @@ fn bootstrap_deploy_target(
                 .unwrap_or_else(|| Ok(None))
             {
                 Ok(Some(path)) => {
-                    // 安装产物归 deploy（node-config/引擎以 deploy 身份执行）
+                    // 安装产物归 deploy（node-config/引擎以 deploy 身份执行）。
+                    // deploy 身份下载的产物本就属主 deploy；此处 chown 只为
+                    // 兜底清理 workdir 内历史 root 残留——属主变更必须 root，
+                    // 经 ssh_exec_with_sudo（su 提权）执行，不用 root SSH。
                     let chown_cmd = format!(
                         "chown -R {DEPLOY_USER}:{DEPLOY_USER} {workdir} 2>/dev/null || true"
                     );
-                    let _ = mangosteen_engine::remote::ssh_exec(&root, &chown_cmd, 15);
+                    let _ =
+                        mangosteen_engine::remote::ssh_exec_with_sudo(&dl_target, &chown_cmd, 15);
                     eprintln!(
-                        "[cloud] ✓ 实例 {} llama-server 已就绪（root 下载安装）：{}",
+                        "[cloud] ✓ 实例 {} 引擎包已就绪（deploy 身份下载）：{}",
                         instance.id, path
                     );
                 }
                 Ok(None) => {
                     // 插件返回 None（未安装，镜像预装或 PATH 中已有）
-                    let chown_cmd = format!(
-                        "chown -R {DEPLOY_USER}:{DEPLOY_USER} {workdir} 2>/dev/null || true"
-                    );
-                    let _ = mangosteen_engine::remote::ssh_exec(&root, &chown_cmd, 15);
                     eprintln!(
-                        "[cloud] ⚠ 实例 {} llama-server 未安装（镜像预装或 PATH 中已有），跳过下载",
+                        "[cloud] ⚠ 实例 {} 引擎未安装（镜像预装或 PATH 中已有），跳过下载",
                         instance.id
                     );
                 }
                 Err(e) => {
-                    // 失败路径也必须 chown：root 下载残留的文件（如损坏的
-                    // llama.tar.gz）属主 root，deploy 的 node-config 重试时
-                    // rm 不掉 → 「Permission denied」死循环 → 3 轮全败
-                    // （2026-11-19 实测根因）。归 deploy 后 node-config
-                    // 才能删除坏文件重下。
+                    // 失败路径同样兜底 chown：即使本次是 deploy 下载，workdir
+                    // 内仍可能有历史 root 残留（旧引导链产物），归 deploy 后
+                    // node-config 重试才能 rm 坏文件重下（2026-11-19 实测根因）。
                     let chown_cmd = format!(
                         "chown -R {DEPLOY_USER}:{DEPLOY_USER} {workdir} 2>/dev/null || true"
                     );
-                    let _ = mangosteen_engine::remote::ssh_exec(&root, &chown_cmd, 15);
+                    let _ =
+                        mangosteen_engine::remote::ssh_exec_with_sudo(&dl_target, &chown_cmd, 15);
                     eprintln!(
-                    "[cloud] ⚠ 实例 {} llama-server root 下载失败（{}），node-config 将以 deploy 身份重试",
+                    "[cloud] ⚠ 实例 {} 引擎包 deploy 下载失败（{}），node-config 将以 deploy 身份重试",
                     instance.id, e
                 );
                 }
@@ -1806,10 +1872,11 @@ fn bootstrap_deploy_target(
     }
 
     // 5. 验证 deploy 密钥（公钥认证必须成功）。
-    //    注意：sshd 加固（禁 root/禁密码）不在这里做——按用户裁决
-    //    延后到设备配置（node-config）全部完成后由
-    //    harden_sshd_after_node_config 统一执行。设备配置期间
-    //    root 密码登录保持可用（依赖安装/故障修复可能需要）。
+    //    2026-12-02 用户裁决：deploy 密钥一旦验证成功，**立即**执行
+    //    sshd 加固（禁 root 密码/密钥登录）——root 登录面不再等
+    //    设备配置完成，部署全程 root 无 SSH 通道。后续所有下载/安装/
+    //    模型部署都在 deploy 账号下进行，提权走 su -c（root 密码经
+    //    stdin，见 ssh_exec_with_sudo）。
     let target = deploy_key_target(instance).ok_or_else(|| MnError::Network {
         stage: "deploy 引导".to_string(),
         reason: format!(
@@ -1817,8 +1884,22 @@ fn bootstrap_deploy_target(
             instance.id
         ),
     })?;
+    // 5b. sshd 加固（立即执行，不等设备配置）：deploy 密钥已就绪，
+    //     用 root 密码 target（引导期唯一可用的 root 通道）写
+    //     sshd_config.d 并 reload。失败仅告警——deploy 密钥不受影响，
+    //     但 root 登录面保持开启（安全降级）。
+    match mangosteen_engine::remote::ssh_exec(&root, &sshd_harden_cmd(), 30) {
+        Ok(_) => eprintln!(
+            "[cloud] ✓ 实例 {} sshd 加固完成：root 密码与密钥均已禁用，仅保留 deploy 密钥认证（su 提权可用）",
+            instance.id
+        ),
+        Err(e) => eprintln!(
+            "[cloud] ⚠ 实例 {} sshd 加固失败（安全降级，root 登录面保持开启）：{e}",
+            instance.id
+        ),
+    }
     eprintln!(
-        "[cloud] ✓ 实例 {} deploy 引导完成：密钥认证就绪（sshd 加固延后至设备配置完成后）",
+        "[cloud] ✓ 实例 {} deploy 引导完成：密钥认证就绪，root SSH 已禁用",
         instance.id
     );
     // P0/P1 SSH host key 钉扎（2026-11-19）：引导成功时 ssh-keyscan
@@ -1868,20 +1949,44 @@ fn bootstrap_deploy_target(
     Ok(target)
 }
 
+/// sshd 加固命令（写入 sshd_config.d + 校验 + reload）。
+///
+/// 抽出为纯函数：bootstrap 内联加固（root 密码 target）与
+/// `harden_sshd_after_node_config`（deploy + su）共用同一份命令，
+/// 避免两处漂移。
+fn sshd_harden_cmd() -> String {
+    "mkdir -p /etc/ssh/sshd_config.d && \
+        printf '%s\\n' \
+          'PermitRootLogin no' \
+          'PasswordAuthentication no' \
+          'KbdInteractiveAuthentication no' \
+          > /etc/ssh/sshd_config.d/99-mangosteen.conf && \
+        chmod 600 /etc/ssh/sshd_config.d/99-mangosteen.conf && \
+        sshd -t && \
+        (systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || \
+         kill -HUP $(pgrep -o -x sshd) 2>/dev/null || true)"
+        .to_string()
+}
+
 /// 设备配置完成后执行 sshd 加固（2026-11-17 用户裁决：不过早禁用
 /// root 密码登录——设备配置期间依赖安装/故障修复可能还需要它）。
 ///
-/// 加固内容：禁 root 登录 + 禁密码认证 + 禁键盘交互（deploy 也只留
-/// 密钥）。root 密钥通道已在引导链装好（4c），加固后 root 密钥登录
-/// 仍可用。root 密钥不可用时回落 root 密码（sshd 尚未加固，密码可用）。
-pub fn harden_sshd_after_node_config(ssh_host: &str, ssh_port: u16) -> MnResult<()> {
-    let root_target = root_key_target_on(ssh_host, ssh_port);
-    let Some(root_target) = root_target else {
-        eprintln!(
-            "[cloud] ⚠ 实例 {ssh_host} root 密钥通道不可用，跳过 sshd 加固（root 密码登录保持开启）"
-        );
-        return Ok(());
-    };
+/// ## 2026-12-02 改造：root 密钥通道 → deploy + su 提权
+///
+/// 旧实现用 `root_key_target_on`（root 密钥）执行加固——但 bootstrap
+/// 已把加固前移到 deploy 密钥验证后，`PermitRootLogin no` 使 root 密钥
+/// 通道失效。本函数改为经 **deploy 密钥 target + `ssh_exec_with_sudo`**
+/// （sudo -n → su -c → sudo -S）执行：deploy 密钥登录不受影响，
+/// su 用 `privilege_password`（root 密码）经 stdin 提权。
+///
+/// 调用方需保证传入的 `deploy_target` 已带 `privilege_password`
+/// （`deploy_key_target` 产物天然带，来自 `instance.network.ssh_password`）。
+/// 密码不可得时 `ssh_exec_with_sudo` 只剩 `sudo -n`——失败返回错误，
+/// 调用方按「安全降级不阻断」处理。
+pub fn harden_sshd_after_node_config(
+    deploy_target: &mangosteen_engine::remote::SshTarget,
+) -> MnResult<()> {
+    let ssh_host = &deploy_target.host;
 
     // P1 swap 关闭（2026-11-19）：~~解密后的模型明文驻留 /dev/shm（tmpfs）~~。
     // 模型加密已取消（用户裁决），Strata/llama.cpp 均直接读明文 GGUF，
@@ -1893,7 +1998,7 @@ pub fn harden_sshd_after_node_config(ssh_host: &str, ssh_port: u16) -> MnResult<
     let skip_swapoff = !engine_caps.supports_model_path; // Strata: true, llama.cpp: false
     if !skip_swapoff {
         let swapoff_cmd = "swapoff -a 2>/dev/null && echo swap-off || echo swap-skip";
-        match mangosteen_engine::remote::ssh_exec(&root_target, swapoff_cmd, 15) {
+        match mangosteen_engine::remote::ssh_exec_with_sudo(deploy_target, swapoff_cmd, 15) {
             Ok(out) if out.contains("swap-off") => {
                 eprintln!("[cloud] ✓ 实例 {ssh_host} swap 已关闭（防解密模型换出）");
             }
@@ -1902,23 +2007,13 @@ pub fn harden_sshd_after_node_config(ssh_host: &str, ssh_port: u16) -> MnResult<
     } else {
         eprintln!("[cloud] ✓ 实例 {ssh_host} swap 保持开启（Strata 引擎不需要 swapoff）");
     }
-    let harden_cmd = "mkdir -p /etc/ssh/sshd_config.d && \
-        printf '%s\\n' \
-          'PermitRootLogin no' \
-          'PasswordAuthentication no' \
-          'KbdInteractiveAuthentication no' \
-          > /etc/ssh/sshd_config.d/99-mangosteen.conf && \
-        chmod 600 /etc/ssh/sshd_config.d/99-mangosteen.conf && \
-        sshd -t && \
-        (systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || \
-         kill -HUP $(pgrep -o -x sshd) 2>/dev/null || true)";
-    mangosteen_engine::remote::ssh_exec(&root_target, harden_cmd, 30)?;
+    mangosteen_engine::remote::ssh_exec_with_sudo(deploy_target, &sshd_harden_cmd(), 30)?;
     // 加固语义（2026-11-17 用户裁决最终版）：root 的密码与密钥**全部**
     // 禁止（PermitRootLogin no 拒绝一切 root 登录方式），实例上唯一
-    // 登录通道 = deploy 密钥认证。4c 装的 root authorized_keys 在加固
-    // 后自动失效（sshd 直接拒 root），仅作加固前运维通道用。
+    // 登录通道 = deploy 密钥认证。root 密码仅存内存（instance.network
+    // .ssh_password），供 ssh_exec_with_sudo 的 su 提权使用。
     eprintln!(
-        "[cloud] ✓ 实例 {ssh_host} sshd 加固完成：root 密码与密钥均已禁用，仅保留 deploy 密钥认证"
+        "[cloud] ✓ 实例 {ssh_host} sshd 加固完成：root 密码与密钥均已禁用，仅保留 deploy 密钥认证（su 提权可用）"
     );
     Ok(())
 }
@@ -1948,6 +2043,7 @@ fn root_key_target_on(host: &str, port: u16) -> Option<mangosteen_engine::remote
         port,
         user: "root".to_string(),
         password: None,
+        privilege_password: None,
         identity_file: Some(key),
     };
     if mangosteen_engine::remote::ssh_key_auth_ok(&probe) {
@@ -1987,6 +2083,7 @@ fn vendor_password_target(
         host,
         port,
         user: "root".to_string(),
+        privilege_password: password.clone(),
         password,
         identity_file: None,
     })
@@ -2010,6 +2107,7 @@ pub fn configure_existing_ssh_access(
                 port: target.port,
                 user: target.user.clone(),
                 password: None,
+                privilege_password: target.password.clone(),
                 identity_file: Some(key),
             };
             if mangosteen_engine::remote::ssh_exec(&key_target, "true", 10).is_ok() {
@@ -2031,6 +2129,7 @@ pub fn configure_existing_ssh_access(
                     port: target.port,
                     user: target.user.clone(),
                     password: None,
+                    privilege_password: target.password.clone(),
                     identity_file: Some(identity_file),
                 };
                 let deadline = Instant::now() + Duration::from_secs(5);
@@ -2069,7 +2168,13 @@ pub fn configure_existing_ssh_access(
             "[cloud] ⚠ 节点 {}:{} 公钥安装失败，降级为密码认证（后续命令走 askpass）：{last_error}",
             target.host, target.port
         );
-        return Ok(target.clone());
+        // 降级 target 也要带 privilege_password——密码认证场景下
+        // password 即提权密码，ssh_exec_with_sudo 的 fallback 链已覆盖。
+        let mut t = target.clone();
+        if t.privilege_password.is_none() {
+            t.privilege_password = t.password.clone();
+        }
+        return Ok(t);
     }
 
     Err(MnError::Network {
@@ -2121,6 +2226,26 @@ pub fn configure_existing_ssh_access(
 /// 只有重启实例后新密码才会真正生效（用户反馈：重置密码后直接 SSH
 /// 无回应，重启节点后即可正常登录）。因此在验证失败时，会执行
 /// 停机 → 开机的重启流程，再次验证密码。
+/// **查询**云端实例当前可用的 root 登录密码（只读，不修改任何状态）。
+///
+/// 返回值语义：
+/// - `Some(password)`：厂商 describe 下发的密码仍在 `instance.network.ssh_password`
+///   且非空——可直接用于 root 密码登录，无需重置。
+/// - `None`：当前没有可用密码——可能是厂商未下发（需走重置流程），
+///   或实例已被 sshd 加固为禁用密码认证（此时应改走 deploy 密钥，
+///   由 [`deploy_key_target`] 判断，调用方需自行区分）。
+///
+/// 本函数是 [`restore_login_credential`]「查询获取」段的抽取：只负责
+/// 「拿到厂商已下发的密码」，**绝不**调用 `set_password` 重置、
+/// 不等待生效、不写 `instance.network.ssh_password`。是否重置由调用方决定。
+pub fn get_login_root_credential(instance: &Instance) -> Option<String> {
+    instance
+        .network
+        .ssh_password
+        .clone()
+        .filter(|p| !p.trim().is_empty())
+}
+
 fn restore_login_credential(
     driver: &dyn mangosteen_core::cloud::ProviderDriver,
     instance: &mut Instance,
@@ -2146,12 +2271,8 @@ fn restore_login_credential(
     // had_existing：复用厂商密码（true）时跳过 set_password API 与
     // 生效等待验证——密码本来就可用，直接进 ensure_key_target。
     let mut had_existing = false;
-    let password: String = match instance
-        .network
-        .ssh_password
-        .clone()
-        .filter(|p| !p.trim().is_empty())
-    {
+    // ① 查询厂商已下发的密码（get_login_root_credential 只读，不重置）
+    let password: String = match get_login_root_credential(instance) {
         Some(existing) => {
             eprintln!(
                 "[cloud] ✓ 实例 {} 复用厂商下发密码（无需重置）",
@@ -2367,6 +2488,7 @@ fn verify_ssh_password(
         host,
         port,
         user: "root".to_string(),
+        privilege_password: Some(password.to_string()),
         password: Some(password.to_string()),
         identity_file: None,
     };
@@ -2435,6 +2557,7 @@ fn force_reboot_if_unreachable(
             host,
             port: instance.network.ssh_port.unwrap_or(22),
             user: "root".to_string(),
+            privilege_password: Some("1qaz@WSX".to_string()),
             password: Some("1qaz@WSX".to_string()),
             identity_file: None,
         };
@@ -2802,6 +2925,7 @@ impl CloudOrchestrator {
                             port: instance.network.ssh_port.unwrap_or(22),
                             user: "root".to_string(),
                             password: None, // 探活与凭据无关：TCP 通即算就绪
+                            privilege_password: None,
                             identity_file: None,
                         };
                         let deadline =

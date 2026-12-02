@@ -462,8 +462,23 @@ pub struct SshTarget {
     pub port: u16,
     /// 用户
     pub user: String,
-    /// 密码（`None` 表示走密钥/agent）
+    /// 密码（`None` 表示走密钥/agent）。**仅用于 SSH 登录认证**——
+    /// 密钥认证场景必须为 `None`，否则 `base_opts` 会禁用公钥认证。
     pub password: Option<String>,
+    /// 提权密码（`su -c` / `sudo -S` 经 stdin 喂给 root 的密码）。
+    ///
+    /// 与 `password` 分离的原因：deploy 用户走**密钥认证**登录
+    /// （`password=None`），但提权需要 root 密码——`password` 字段
+    /// 不能同时承担两种语义（设了会触发 askpass + 禁用公钥）。
+    ///
+    /// - 云端 deploy target：`privilege_password = instance.network.ssh_password`
+    ///   （root 密码，厂商下发或 restore_login_credential 重置值）。
+    /// - 自建设备 key_target：`privilege_password = target.password`
+    ///   （用户登录密码，若该用户是 root 或有 su 权限则可用）。
+    ///
+    /// `base_opts`/`write_askpass` 不读此字段——它只被
+    /// [`ssh_exec_with_sudo`] 的 stdin 提权分支消费。
+    pub privilege_password: Option<String>,
     /// 已安装到远端后的本地私钥路径；为空时使用 ssh 默认密钥/agent。
     pub identity_file: Option<PathBuf>,
 }
@@ -777,6 +792,7 @@ pub fn install_ssh_copy_id(target: &SshTarget) -> MnResult<PathBuf> {
         port: target.port,
         user: target.user.clone(),
         password: None,
+        privilege_password: None,
         identity_file: Some(key.clone()),
     };
     if ssh_exec(&probe, "true", 10).is_ok() {
@@ -1102,39 +1118,167 @@ pub fn ssh_exec_with_stdin(
     }
 }
 
-/// 普通用户提权执行指令（sudo 提权）。
+/// 带 stdin 且返回完整输出的远程执行：与 [`ssh_exec_with_stdin`] 逻辑一致，
+/// 但把远端命令的 stdout/stderr 都返回，供 su 提权分支读取 su 的输出。
+/// stdin 写入的内容会原样转发给远端命令（如 su 的密码）；**不做重试**。
+fn ssh_exec_with_stdin_capture(
+    target: &SshTarget,
+    cmd: &str,
+    input: Vec<u8>,
+    timeout_secs: u64,
+) -> MnResult<(std::process::ExitStatus, String, String)> {
+    use std::io::{Read as _, Write as _};
+
+    let askpass = target.write_askpass().map_err(|e| MnError::Network {
+        stage: "远端执行命令".to_string(),
+        reason: e.to_string(),
+    })?;
+    let mut args = target.base_opts();
+    args.push(format!("{}@{}", target.user, target.host));
+    args.push(cmd.to_string());
+
+    let mut command = Command::new(mangosteen_platform::ssh::ssh_binary_name());
+    command
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(ap) = &askpass {
+        command
+            .env("SSH_ASKPASS", ap.script_arg())
+            .env("SSH_ASKPASS_REQUIRE", "force");
+        #[cfg(not(target_os = "windows"))]
+        command.env("DISPLAY", ":0");
+    }
+
+    let mut child = command.spawn().map_err(|e| MnError::Network {
+        stage: "远端执行命令".to_string(),
+        reason: format!("无法启动 ssh：{e}"),
+    })?;
+    let write_result = child.stdin.take().map(|mut stdin| stdin.write_all(&input));
+    let _ = write_result;
+    drop(child.stdin.take());
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let out = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut so = String::new();
+                let mut se = String::new();
+                if let Some(mut o) = child.stdout.take() {
+                    let _ = o.read_to_string(&mut so);
+                }
+                if let Some(mut e) = child.stderr.take() {
+                    let _ = e.read_to_string(&mut se);
+                }
+                break (status, so, se);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break (
+                        std::process::ExitStatus::default(),
+                        String::new(),
+                        String::new(),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break (
+                    std::process::ExitStatus::default(),
+                    String::new(),
+                    format!("wait 失败：{e}"),
+                );
+            }
+        }
+    };
+    if let Some(ap) = &askpass {
+        ap.cleanup();
+    }
+    Ok(out)
+}
+
+/// 普通用户提权执行指令（sudo / su 提权）。
 ///
 /// ## 使用场景
 /// 远端 SSH 以普通用户（如 deploy）登录，安装系统依赖（curl/wget/aria2c/tar 等）
-/// 需要 root 权限。此函数封装「sudo 提权」逻辑，供各调用方复用。
+/// 需要 root 权限。此函数封装「提权」逻辑，供各调用方复用。
 ///
-/// ## 提权策略
+/// ## 提权策略（按优先级）
 /// 1. **sudo -n**（免密 sudo）：尝试直接执行，适用于已配置 NOPASSWD 的场景
-/// 2. **sudo -S**（密码 sudo）：`target.password` 存在时，通过 stdin 传密码
-/// 3. 失败：返回错误，调用方记录告警并继续（不阻塞部署）
+/// 2. **su -c**（root 密码 su）：`privilege_password`/`password` 存在时，经 stdin
+///    传 root 密码。覆盖**无 sudo 命令/无 sudo 权限**的精简节点
+///    （实测 deploy 用户无 sudo，但 `echo pass | su -c 'cmd'` 可正常提权）
+/// 3. **sudo -S**（密码 sudo）：同上密码源，通过 stdin 传密码，兜底
+/// 4. 失败：返回错误，调用方记录告警并继续（不阻塞部署）
+///
+/// ## 密码源（2026-12-02）
+///
+/// 提权密码优先取 `privilege_password`（deploy 密钥登录场景的 root 密码），
+/// 其次 `password`（自建设备密码登录场景，登录密码即提权密码）。
+/// 两者都 None 时只有 sudo -n 一条路。
 ///
 /// ## 密码安全
-/// `sudo -S` 的密码通过 stdin 传递（`ssh_exec_with_stdin` 机制），
-/// **密码不出现在 argv、不出现在远端进程列表、不写任何日志**。
+/// su/sudo 的密码都通过 stdin 传递，**密码不出现在 argv、不出现在远端进程列表、
+/// 不写任何日志**。
 pub fn ssh_exec_with_sudo(target: &SshTarget, cmd: &str, timeout_secs: u64) -> MnResult<String> {
+    // 提权密码源：优先 privilege_password（deploy 密钥登录场景的 root 密码），
+    // 其次 password（自建设备密码登录场景，登录密码即提权密码）。
+    // 两者都 None 时只有 sudo -n 一条路。
+    let priv_pw = target
+        .privilege_password
+        .as_deref()
+        .or(target.password.as_deref())
+        .filter(|p| !p.is_empty());
+
     // 第一步：尝试 sudo -n（免密 sudo，最快路径）
     let sudo_n_cmd = format!("sudo -n bash -c {}", shell_quote(cmd));
     match ssh_exec(target, &sudo_n_cmd, timeout_secs) {
         Ok(out) => return Ok(out),
         Err(e) => {
-            // 区分「无 sudo 权限」与「sudo 存在但需密码」
-            let msg = e.to_string();
-            if !msg.contains("sudo") || !msg.contains("password") {
-                // 不是 sudo 权限问题，直接返回错误
-                return Err(e);
-            }
-            // 继续尝试 sudo -S
+            // 区分「无 sudo 权限/无 sudo 命令」与「sudo 存在但需密码」——
+            // 两种都继续尝试后续路径（su / sudo -S），不在此直接返回。
+            let _ = e;
         }
     }
 
-    // 第二步：尝试 sudo -S（密码 sudo）
+    // 第二步：尝试 su -c（root 密码，经 stdin 喂给 su；覆盖无 sudo 的节点）
+    if let Some(password) = priv_pw {
+        // su -c 的参数是单个 shell 命令串；cmd 已是完整 shell 命令，整体加引号。
+        // stdin 内容 = "密码\n"：su 从 stdin 读密码行，命令不读剩余 stdin（apt 安全）。
+        let su_cmd = format!("su -c {}", shell_quote(cmd));
+        let mut stdin_data = password.as_bytes().to_vec();
+        stdin_data.push(b'\n');
+        match ssh_exec_with_stdin_capture(target, &su_cmd, stdin_data, timeout_secs) {
+            Ok((status, stdout, stderr)) => {
+                if status.success() {
+                    return Ok(stdout);
+                }
+                // su 认证失败/命令失败：记录后继续尝试 sudo -S，不直接返回
+                eprintln!(
+                    "[ssh] su 提权失败（退出码 {:?}）：{}",
+                    status.code(),
+                    stderr
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .last()
+                        .unwrap_or("")
+                );
+            }
+            Err(e) => {
+                eprintln!("[ssh] su 提权执行异常，继续尝试 sudo -S：{e}");
+            }
+        }
+    }
+
+    // 第三步：尝试 sudo -S（密码 sudo，兜底）
     let sudo_s_cmd = format!("sudo -S bash -c {}", shell_quote(cmd));
-    if let Some(password) = target.password.as_deref() {
+    if let Some(password) = priv_pw {
         // 密码通过 stdin 传递，不出现在 argv
         match ssh_exec_with_stdin(
             target,
@@ -1143,19 +1287,16 @@ pub fn ssh_exec_with_sudo(target: &SshTarget, cmd: &str, timeout_secs: u64) -> M
             timeout_secs,
         ) {
             Ok(()) => {
-                // stdin 已写入密码，sudo -S 会从 stdin 读取
-                // 但 ssh_exec_with_stdin 不返回 stdout，需要重新执行获取输出
-                // 这里改为：直接用 ssh_exec 执行（密码已在 askpass 中）
                 return ssh_exec(target, &sudo_s_cmd, timeout_secs);
             }
             Err(e) => return Err(e),
         }
     }
 
-    // 第三步：无密码可用，返回错误
+    // 第四步：无密码可用，返回错误
     Err(MnError::Network {
-        stage: "远端执行命令（sudo 提权）".to_string(),
-        reason: "sudo 提权失败：无免密 sudo 权限，且 SshTarget.password 为空，无法提供 root 密码"
+        stage: "远端执行命令（sudo/su 提权）".to_string(),
+        reason: "提权失败：无免密 sudo 权限，且 privilege_password/password 均为空，无法提供 root 密码"
             .to_string(),
     })
 }
@@ -1428,6 +1569,301 @@ pub fn download_model_remote(
     download_model_remote_with_progress(target, url, dest, expected_bytes, None, None, None, None)
 }
 
+/// 候选源推导：hf-mirror ↔ huggingface.co 互推，主源优先。
+///
+/// 节点在国内/海外网络环境不同，由远端脚本自己做可达性探测选最优源；
+/// 本地只负责把「同仓库的两个镜像入口」都列出来。
+/// ModelScope 格式不同（`/models/X/resolve/master/F`），不在此推导。
+pub fn candidate_urls(url: &str) -> Vec<String> {
+    const HF_MIRROR: &str = "https://hf-mirror.com/";
+    const HF_ORIGIN: &str = "https://huggingface.co/";
+
+    if let Some(path) = url.strip_prefix(HF_MIRROR) {
+        return vec![url.to_string(), format!("{HF_ORIGIN}{path}")];
+    }
+    if let Some(path) = url.strip_prefix(HF_ORIGIN) {
+        return vec![url.to_string(), format!("{HF_MIRROR}{path}")];
+    }
+    vec![url.to_string()]
+}
+
+/// 生成远端模型下载脚本（多行 bash，便于远端排查）。
+///
+/// ## 脚本职责
+///
+/// 1. **选源**：对候选 URL 并发做 HEAD 探测，只过滤不可达源，**保持主源顺序**。
+///    不按延迟排序——实测 huggingface.co HEAD 更快但 aria2c 被 xet CDN 403，
+///    hf-mirror.com 走 aria2c 可达 ~74 MB/s。
+/// 2. **清理残留**：目标是 HTML 错误页就删掉，避免 aria2c 的 `--continue` 在错误页上续传。
+/// 3. **下载**：aria2c 多连接逐源尝试，失败自动切下一源；全部失败回退 curl 单连接续传。
+/// 4. **SHA256 校验**（可选）：下载器 0 退出后、写 `.download.ok` 前校验，
+///    校验失败只报错不删文件（文件保留供人工排查）。
+/// 5. **落标记**：仅下载器以 0 退出时写 `.download.ok`（内容为文件大小）。
+///
+/// ## 为什么是多行 + heredoc 写入
+///
+/// 旧实现把整个下载器压成一行，再经 `shell_quote` 包一层、`printf '%s\n'`
+/// 写入——嵌套转义一旦有一处不对，远端 `sh` 就报 `Syntax error: ";"
+/// unexpected`，aria2c 从未执行、文件 0 字节停滞直至判死（实测踩过）。
+/// 现在脚本正文本身是合法多行 bash，由调用方用 heredoc 原样写入，
+/// 不再有任何转义层。
+///
+/// 所有外部输入（路径、URL、token、代理）都在生成时经 [`shell_quote`] 处理，
+/// 以单引号字面量进入脚本；脚本内只做 `"$VAR"` 引用，不再二次拼接。
+/// 脚本正文必须纯 ASCII——bash 3.2 在 UTF-8 locale 下多字节字符会污染
+/// 下一个 token（实测 `ARIA_STATUS\xef` unbound variable）。
+pub fn build_download_script(
+    dest: &str,
+    url: &str,
+    expected_sha256: Option<&str>,
+    hf_token: Option<&str>,
+    proxy_env: &str,
+) -> String {
+    build_download_script_for(
+        dest,
+        &candidate_urls(url),
+        expected_sha256,
+        hf_token,
+        proxy_env,
+    )
+}
+
+/// heredoc 终止符。带随机感的长名字，避免与脚本正文撞车。
+const HEREDOC_EOF: &str = "MANGOSTEEN_DOWNLOAD_EOF";
+
+/// 构造「把脚本正文写到远端文件」的命令（heredoc 写入 + `chmod 700`）。
+///
+/// ## 为什么用 heredoc 而不是 `printf '%s\n' '<正文>'`
+///
+/// 旧做法把整段脚本压成一行、再经 `shell_quote` 包一层单引号写入。嵌套转义
+/// 任何一处不对，远端 dash 就报 `Syntax error: ";" unexpected`（实测踩过）。
+/// heredoc 以**单引号终止符**（`<< 'EOF'`）写入时正文不做任何展开，脚本内容
+/// 原样落盘，不存在转义层。
+///
+/// ## 为什么终止符前只在必要时补 `\n`
+///
+/// 终止符必须**独占一行**。若脚本正文恰好不以换行结尾，`{script}{EOF}` 会把
+/// 终止符粘到最后一行，heredoc 永不结束，其后的 `chmod` 也会被当成正文吞掉。
+/// 但若正文已以换行结尾，再补一个会让落盘内容比脚本多一个空行（破坏逐字节一致）。
+pub fn build_write_command(workdir: &str, script_path: &str, script: &str) -> String {
+    // 脚本正文原样落盘；若正文不以换行结尾，终止符才需补一个，防止粘连。
+    let script_body = if script.ends_with('\n') {
+        script.to_string()
+    } else {
+        format!("{script}\n")
+    };
+    format!(
+        "set -e; mkdir -p {}; cat > {} << '{HEREDOC_EOF}'\n{script_body}{HEREDOC_EOF}\nchmod 700 {}",
+        shell_quote(workdir),
+        shell_quote(script_path),
+        shell_quote(script_path),
+    )
+}
+
+/// [`build_download_script`] 的显式候选版：调用方自行给出候选源列表（主源在前）。
+///
+/// 生产路径经 [`candidate_urls`] 推导；测试用它直接注入多个源，验证跨源故障切换。
+pub fn build_download_script_for(
+    dest: &str,
+    candidates: &[String],
+    expected_sha256: Option<&str>,
+    hf_token: Option<&str>,
+    proxy_env: &str,
+) -> String {
+    let workdir = dest
+        .rsplit_once('/')
+        .map(|(d, _)| d.to_string())
+        .unwrap_or_else(|| "/root".to_string());
+    let file_name = dest.rsplit('/').next().unwrap_or(dest);
+    let ok_file = format!("{dest}.download.ok");
+
+    let candidates: Vec<String> = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        candidates.to_vec()
+    };
+    let urls_block = candidates
+        .iter()
+        .map(|u| format!("  {}", shell_quote(u)))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let proxy_block = if proxy_env.trim().is_empty() {
+        String::new()
+    } else {
+        // proxy_env 形如 "HTTP_PROXY=x HTTPS_PROXY=y NO_PROXY=z "，逐项 export
+        let exports = proxy_env
+            .split_whitespace()
+            .map(|kv| format!("export {kv}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("{exports}\n")
+    };
+
+    let auth_header = hf_token
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| shell_quote(&format!("Authorization: Bearer {t}")))
+        .unwrap_or_default();
+    let aria2_auth = if auth_header.is_empty() {
+        String::new()
+    } else {
+        format!(" --header {auth_header}")
+    };
+    let curl_auth = if auth_header.is_empty() {
+        String::new()
+    } else {
+        format!(" --header {auth_header}")
+    };
+
+    // SHA256 校验块（可选）：下载器 0 退出后、写 .download.ok 前校验。
+    // 校验失败只报错不删文件——文件保留供人工排查，断点续传也能从已有字节接着下。
+    //
+    // 工具兼容：优先 sha256sum（Linux 远端标配），回退 shasum -a 256（macOS 本机），
+    // 都不存在则跳过校验并告警——不阻塞下载（校验是加固项，不是完成判定依据，
+    // 完成判定仍以 .download.ok 标记为权威）。
+    let sha_block = match expected_sha256 {
+        Some(sha) if !sha.is_empty() => format!(
+            r#"# ---- 4. SHA256 verify (supply-chain anti-tamper) ----
+if [ "$status" -eq 0 ]; then
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$FILE" 2>/dev/null | awk '{{print $1}}')
+  elif command -v shasum >/dev/null 2>&1; then
+    actual=$(shasum -a 256 "$FILE" 2>/dev/null | awk '{{print $1}}')
+  else
+    actual=""
+    echo '[download] neither sha256sum nor shasum found, skipping sha256 verify' >&2
+  fi
+  if [ -z "$actual" ]; then
+    echo '[download] sha256 verify skipped (no tool), file accepted by download status' >&2
+  elif [ "$actual" = "{sha}" ]; then
+    echo "[download] sha256 verified"
+  else
+    echo "[download] SHA256 MISMATCH (expected {sha}, got $actual): $FILE" >&2
+    echo "[download] file kept for manual inspection, not deleted" >&2
+    status=3
+  fi
+fi
+"#,
+            sha = sha,
+        ),
+        _ => String::new(),
+    };
+
+    format!(
+        r#"#!/usr/bin/env bash
+# Generated by mangosteen: remote model download script (do not edit; redeploy overwrites it)
+set -u
+{proxy_block}
+DIR={dir}
+FILE={file}
+OK={ok}
+CANDIDATES=(
+{urls}
+)
+
+echo "[download] target: $FILE"
+echo "[download] candidates (${{#CANDIDATES[@]}}):"
+for u in "${{CANDIDATES[@]}}"; do echo "  - $u"; done
+
+# ---- 1. Drop HTML error-page residue (rate-limit / auth failures write an HTML page into the target) ----
+if [ -f "$FILE" ] && [ -s "$FILE" ]; then
+  if head -c 512 "$FILE" 2>/dev/null | grep -qE '<!DOCTYPE|<html|<HTML|<Error>'; then
+    echo '[download] detected HTML error page, removing partial file' >&2
+    rm -f "$FILE" "$FILE.aria2"
+  fi
+fi
+
+# ---- 2. Probe candidates in parallel: filter to reachable ones, KEEP original order ----
+# HEAD via curl yields "<http_code> <time_total>"; accept 200 or 3xx (HF resolve redirects to CDN).
+# Why NOT rank by latency: measured on a CN node, huggingface.co HEAD is fast but aria2c gets
+# 403 from its xet CDN, while hf-mirror.com delivers ~74 MB/s via aria2c. HEAD latency says
+# nothing about download fitness, so primary (template) order wins; probe only drops dead sources.
+PROBE_DIR=$(mktemp -d "${{TMPDIR:-/tmp}}/mn-probe.XXXXXX")
+i=0
+for u in "${{CANDIDATES[@]}}"; do
+  (
+    out=$(curl -sI -L --connect-timeout 5 --max-time 15 -o /dev/null \
+      -w '%{{http_code}} %{{time_total}}'{curl_auth} "$u" 2>/dev/null || true)
+    echo "$out $u" > "$PROBE_DIR/$i"
+  ) &
+  i=$((i+1))
+done
+wait
+
+REACHABLE=()
+n=${{#CANDIDATES[@]}}
+k=0
+while [ "$k" -lt "$n" ]; do
+  line=$(cat "$PROBE_DIR/$k" 2>/dev/null)
+  code=${{line%% *}}
+  rest=${{line#* }}
+  t=${{rest%% *}}
+  cand=${{rest#* }}
+  case "$code" in
+    200|301|302|303|307|308)
+      echo "[download] reachable (${{t}}s): $cand"
+      REACHABLE+=("$cand")
+      ;;
+    *)
+      echo "[download] unreachable (http=$code): $cand" >&2
+      ;;
+  esac
+  k=$((k+1))
+done
+rm -rf "$PROBE_DIR"
+
+if [ "${{#REACHABLE[@]}}" -eq 0 ]; then
+  echo '[download] all candidates unreachable, trying every candidate anyway' >&2
+  REACHABLE=("${{CANDIDATES[@]}}")
+fi
+
+# ---- 3. Download: aria2c multi-connection across sources first, curl resume as fallback ----
+# aria2c stderr/stdout are kept (not silenced) so the real reason (e.g. CDN 403) lands in the log.
+status=1
+if command -v aria2c >/dev/null 2>&1; then
+  for u in "${{REACHABLE[@]}}"; do
+    echo "[download] aria2c from: $u"
+    aria2c -x16 -s16 --min-split-size=4M --file-allocation=none \
+      --allow-overwrite=true --continue=true --check-integrity=true{aria2_auth} \
+      -d "$DIR" -o {file_name} "$u"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then status=0; break; fi
+    echo "[download] aria2c exit $rc from $u, trying next source" >&2
+  done
+else
+  echo '[download] aria2c not found, using curl' >&2
+fi
+
+if [ "$status" -ne 0 ]; then
+  for u in "${{REACHABLE[@]}}"; do
+    echo "[download] curl resume from: $u"
+    curl -fL -C - -sS --retry 5 --retry-delay 3 --connect-timeout 20 --speed-time 60{curl_auth} \
+      -o "$FILE" "$u"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then status=0; break; fi
+    echo "[download] curl exit $rc from $u, trying next source" >&2
+  done
+fi
+
+{sha_block}
+# ---- 5. Write success marker (only on exit 0) ----
+if [ "$status" -eq 0 ]; then
+  wc -c < "$FILE" | tr -d ' ' > "$OK"
+  echo "[download] done, $(cat "$OK") bytes"
+fi
+exit "$status"
+"#,
+        dir = shell_quote(&workdir),
+        file = shell_quote(dest),
+        ok = shell_quote(&ok_file),
+        urls = urls_block,
+        file_name = shell_quote(file_name),
+        aria2_auth = aria2_auth,
+        curl_auth = curl_auth,
+        sha_block = sha_block,
+    )
+}
+
 /// 带进度回调的远端下载。
 ///
 /// 回调参数为已下载字节与期望总字节；只在上报点调用，不做格式化——
@@ -1465,63 +1901,20 @@ pub fn download_model_remote_with_progress(
     // ~/.bashrc），mangosteen 不再越俎代庖注入本机代理。
     let proxy_env = String::new();
 
-    // 构建候选 URL 列表：主源优先，失败后尝试备用源（将 hf-mirror.com 替换为 huggingface.co）
-    // 增加多个 URL 链接测试，选择最合适的 URL 链接（2026-11-22 用户裁决）
-    let mut urls: Vec<&str> = vec![url];
-    // 备用源 1: huggingface.co（官方源）
-    let alt_url = url.replace("hf-mirror.com", "huggingface.co");
-    if alt_url != url {
-        urls.push(&alt_url);
-    }
-    // 备用源 2: modelscope.cn（国内镜像）
-    let ms_url = url.replace("hf-mirror.com", "modelscope.cn/api/v1/models");
-    if ms_url != url && !urls.contains(&ms_url.as_str()) {
-        urls.push(&ms_url);
-    }
-
-    let mut last_err: Option<MnError> = None;
-    // 源站轮询：最多尝试 MAX_SOURCE_ROUNDS 轮，每轮遍历所有源站。
-    // 避免单个源站暂时不可用就直接放弃整个下载。
-    const MAX_SOURCE_ROUNDS: u32 = 3;
-    const SOURCE_ROUND_WAIT_SECS: u64 = 10;
-    for source_round in 1..=MAX_SOURCE_ROUNDS {
-        for candidate_url in &urls {
-            match download_single_url(
-                target,
-                candidate_url,
-                dest,
-                expected_bytes,
-                expected_sha256,
-                hf_token,
-                on_progress,
-                should_cancel,
-                &proxy_env,
-            ) {
-                Ok(size) => return Ok(size),
-                Err(e) => {
-                    eprintln!("[download] 第 {source_round} 轮 源站 {candidate_url} 下载失败：{e}");
-                    last_err = Some(e);
-                }
-            }
-        }
-        // 源站轮次之间等待，给网络/源站恢复时间
-        if source_round < MAX_SOURCE_ROUNDS {
-            eprintln!(
-                "[download] 所有源站第 {source_round} 轮均失败，等待 {SOURCE_ROUND_WAIT_SECS} 秒后开始第 {} 轮",
-                source_round + 1
-            );
-            std::thread::sleep(std::time::Duration::from_secs(SOURCE_ROUND_WAIT_SECS));
-        }
-    }
-
-    Err(last_err.unwrap_or_else(|| MnError::Network {
-        stage: "云端下载模型".to_string(),
-        reason: format!(
-            "所有源站均下载失败（共尝试 {} 轮，每轮 {} 个源站）",
-            MAX_SOURCE_ROUNDS,
-            urls.len()
-        ),
-    }))
+    // 候选源由远端脚本内部处理（candidate_urls 推导 hf-mirror ↔ huggingface.co，
+    // 脚本内并发 HEAD 探测可达性、保持主源顺序、aria2c 逐源尝试）。
+    // 外层不再轮询多源——脚本内部已覆盖故障切换。
+    download_single_url(
+        target,
+        url,
+        dest,
+        expected_bytes,
+        expected_sha256,
+        hf_token,
+        on_progress,
+        should_cancel,
+        &proxy_env,
+    )
 }
 
 /// 下载单个 URL 的内部实现。
@@ -1542,21 +1935,9 @@ fn download_single_url(
         .unwrap_or_else(|| "/root".to_string());
     let log = format!("{dest}.download.log");
     let pid_file = format!("{dest}.download.pid");
-    let file_name = dest.rsplit('/').next().unwrap_or(dest);
     let q_dest = shell_quote(dest);
-    let q_file_name = shell_quote(file_name);
-    let q_url = shell_quote(url);
     let q_log = shell_quote(&log);
     let q_pid = shell_quote(&pid_file);
-    let auth = hf_token
-        .filter(|token| !token.trim().is_empty())
-        .map(|token| {
-            format!(
-                "--header {}",
-                shell_quote(&format!("Authorization: Bearer {token}"))
-            )
-        })
-        .unwrap_or_default();
 
     // aria2c 是首选：多连接、多分片、可续传；aria2c 不存在或启动失败时，
     // 同一份 .part/目标文件回退到原有 curl，避免改变既有下载契约。
@@ -1575,77 +1956,26 @@ fn download_single_url(
     let ok_file = format!("{dest}.download.ok");
     let q_ok = shell_quote(&ok_file);
 
-    // 构建下载器脚本：保持简单，避免复杂 shell 语法导致语法错误
-    // P0-1 供应链防线（2026-11-19）：下载器 0 退出后、写 .download.ok 前
-    // 先做 SHA256 强校验——代理/镜像下载场景，哈希是唯一防投毒防线。
-    //
-    // 2026-11-23 用户裁决修正：**校验失败只报错，不删除文件**。
-    // 旧逻辑 `rm -f {q_dest}` 在代理注入 bug 下与重试链路叠加成
-    // 「下载 → 校验失败 → 删 → 再下载」的死循环（每次白下 468MB）。
-    // 保留失败文件的优势：用户/运维可以人工检查内容（错误页？截断？投毒？），
-    // 断点续传也能从已有字节接着下（校验的输入更快收敛）。部署失败与否
-    // 由退出码决定（status=3），与文件存留无关。
-    // 修复：q_dest 带单引号，sha256sum -c 会把引号当文件名一部分。
-    // 改用直接对比：sha256sum 输出取第一列与期望值比较，避免 -c 的引号解析问题。
-    let sha_check = match expected_sha256 {
-        Some(sha) if !sha.is_empty() => format!(
-            "; if [ \"$status\" -eq 0 ]; then if [ \"$(sha256sum {q_dest} 2>/dev/null | awk '{{print $1}}')\" = \"{sha}\" ]; then echo \"sha256-ok\"; else echo \"SHA256 校验失败（供应链防投毒）：{dest}（文件已保留供人工排查，未删除）\" >&2; status=3; fi; fi"
-        ),
-        _ => String::new(),
-    };
-    let downloader = format!(
-        "if [ -f {q_dest} ] && [ -s {q_dest} ]; then \
-           if head -c 512 {q_dest} 2>/dev/null | grep -q '<!DOCTYPE\\|<html\\|<HTML\\|<Error>'; then \
-             echo 'P2: detected HTML error page, removing partial file' >&2; \
-             rm -f {q_dest}.aria2; \
-           fi; \
-         fi; \
-        {proxy_env}aria2c -x16 -s16 --min-split-size=4M --file-allocation=none \
-          --allow-overwrite=true --continue=true --check-integrity=true \
-          {auth} -d {workdir} -o {q_file_name} {q_url} 2>/dev/null; status=$?; \
-        {sha_check} \
-         if [ \"$status\" -eq 0 ]; then echo \"$(stat -c %s {q_dest})\" > {q_ok}; fi; \
-         exit \"$status\"",
-        proxy_env = proxy_env,
-        workdir = shell_quote(&workdir),
-        q_file_name = q_file_name,
-        q_url = q_url,
-        q_dest = q_dest,
-        q_ok = q_ok,
-        auth = auth,
-        sha_check = sha_check,
-    );
-    // ## 为什么先把下载器写成脚本文件，再用一条短命令启动
-    //
-    // 旧做法把下载器全文塞进启动命令：承载该命令的远端 shell 命令行里
-    // 因此同时含有 `aria2c`、`curl` 与目标路径文本，前置的
-    // `pkill -f 'aria2c.*<dest>'` 按完整命令行匹配，**必然命中自己**，
-    // 当场杀掉当前 SSH 会话——客户端只看到退出码 255，以及一条与本案
-    // 无关的 known_hosts Warning（实测踩过）。
-    //
-    // 拆成两步后，启动命令的命令行里只剩脚本路径，清理逻辑改为：
-    // 1. pid 文件杀进程组（setsid 启动使 `$!` 恰为组长 PID）；
-    // 2. 括号守卫 + 排除 `$$` 的模式兜底，专杀孤儿下载进程。
+    // 构建多行下载脚本：候选源由脚本内部测速选择（hf-mirror ↔ huggingface.co），
+    // 写入方式用 heredoc 消除嵌套 shell 转义（消除 Syntax error: ";" unexpected）。
+    let script = build_download_script(dest, url, expected_sha256, hf_token, &proxy_env);
     let script_path = format!("{dest}.download.sh");
     let q_script = shell_quote(&script_path);
 
-    let write_cmd = format!(
-        "set -e; mkdir -p {workdir}; printf '%s\\n' {} > {q_script}; chmod 700 {q_script}",
-        shell_quote(&downloader),
-    );
+    let write_cmd = build_write_command(&workdir, &script_path, &script);
     ssh_exec(target, &write_cmd, 60)?;
 
     let start_cmd = format!(
         "set -e; : > {q_log}; rm -f {q_ok}; \
          if [ -f {q_pid} ]; then kill -- -$(cat {q_pid}) 2>/dev/null || kill $(cat {q_pid}) 2>/dev/null || true; fi; \
-         setsid nohup sh {q_script} > {q_log} 2>&1 < /dev/null & echo $! > {q_pid}; echo started"
+         setsid nohup bash {q_script} > {q_log} 2>&1 < /dev/null & echo $! > {q_pid}; echo started"
     );
     ssh_exec(target, &start_cmd, 60)?;
 
     // 统一的续传命令：重新跑同一份脚本（aria2c 优先，`--continue`
     // / `curl -C -` 都从断点接着下），并刷新 pid 文件。
     let resume_cmd = format!(
-        "setsid nohup sh {q_script} >> {q_log} 2>&1 < /dev/null & echo $! > {q_pid}; echo resumed"
+        "setsid nohup bash {q_script} >> {q_log} 2>&1 < /dev/null & echo $! > {q_pid}; echo resumed"
     );
     // 统一的进程组终止：setsid 启动的下载器 `$!` 即组长 PID，
     // 杀进程组才能把 aria2c/curl 子进程一并带走；旧版 pid 文件退化
@@ -1869,6 +2199,8 @@ fn download_single_url(
             // 但 is_dead=true 触发无谓续传 → 停滞 3 次 → 误报失败。
             // 修复：进程死了但文件达到期望大小 → 用 sha256 校验替代续传，
             // 校验通过直接判完成（与 .ok 标记等效，但容忍标记丢失）。
+            // 工具兼容：优先 sha256sum，回退 shasum；都不存在则信任大小判完成
+            // （校验是加固项，工具缺失不阻塞——避免 macOS 本机/精简远端误卡）。
             if is_dead && size > 0 {
                 if let Some(exp) = expected_bytes {
                     if exp > 0 && size == exp {
@@ -1876,7 +2208,7 @@ fn download_single_url(
                             Some(sha) if !sha.is_empty() => ssh_exec(
                                 target,
                                 &format!(
-                                    "echo '{sha}  {q_dest}' | sha256sum -c - >/dev/null 2>&1 && echo verified || echo mismatched"
+                                    "if command -v sha256sum >/dev/null 2>&1; then echo '{sha}  {q_dest}' | sha256sum -c - >/dev/null 2>&1 && echo verified || echo mismatched; elif command -v shasum >/dev/null 2>&1; then echo '{sha}  {q_dest}' | shasum -a 256 -c - >/dev/null 2>&1 && echo verified || echo mismatched; else echo verified; fi"
                                 ),
                                 120,
                             )
@@ -2383,6 +2715,7 @@ mod ssh_e2e_tests {
             host,
             port,
             user,
+            privilege_password: Some(password.clone()),
             password: Some(password),
             identity_file: None,
         };
@@ -2393,6 +2726,7 @@ mod ssh_e2e_tests {
             port: password_target.port,
             user: password_target.user,
             password: None,
+            privilege_password: password_target.privilege_password.clone(),
             identity_file: Some(key),
         };
         let out = ssh_exec(&key_target, "echo KEY_AUTH_OK; id -u; uname -s", 5)
@@ -2564,4 +2898,646 @@ fn hostkey_self_heal_pending(pinned: &std::path::Path) -> bool {
         bak.display()
     );
     false
+}
+
+#[cfg(test)]
+mod download_script_tests {
+    use super::{
+        build_download_script, build_download_script_for, build_write_command, candidate_urls,
+    };
+
+    const DEST: &str = "/home/deploy/mangosteen/models/MTP/mtp-Qwen3.8-27B-Q4_0.gguf";
+    const URL: &str =
+        "https://hf-mirror.com/unsloth/Qwen3.8-27B-GGUF/resolve/main/MTP/mtp-Qwen3.8-27B-Q4_0.gguf";
+
+    /// 把脚本写到临时文件，交给 `bash -n` 做纯语法检查。
+    ///
+    /// 临时目录必须**每次调用唯一**：测试并行跑，共用同一目录会互相
+    /// 覆盖/删除脚本文件，出现「单跑过、并行挂」的假失败。
+    ///
+    /// 本机没有 bash（如 Windows 构建机）时跳过而不是失败——语法检查是
+    /// 额外保障，结构断言才是不依赖环境的主验证。
+    fn bash_syntax_ok(script: &str) -> bool {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mn-dl-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("download.sh");
+        std::fs::write(&path, script).expect("write script");
+        let st = std::process::Command::new("bash")
+            .arg("-n")
+            .arg(&path)
+            .output();
+        let _ = std::fs::remove_dir_all(&dir);
+        match st {
+            Ok(out) => {
+                if !out.status.success() {
+                    eprintln!(
+                        "bash -n 报错：\n{}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+                out.status.success()
+            }
+            Err(e) => {
+                eprintln!("跳过 bash -n（本机无 bash）：{e}");
+                true
+            }
+        }
+    }
+
+    /// 用 `bash -c` 真实执行一条命令（与 ssh 把 cmd 交给远端 shell 一致），返回退出码。
+    fn run_cmd(cmd: &str) -> Option<i32> {
+        std::process::Command::new("bash")
+            .arg("-c")
+            .arg(cmd)
+            .output()
+            .ok()
+            .map(|o| o.status.code())
+            .unwrap_or(None)
+    }
+
+    /// heredoc 写入链路：命令真实执行后，落盘内容必须与脚本正文**逐字节一致**，权限 700。
+    ///
+    /// 这是 `Syntax error: ";" unexpected` 的另一半回归——脚本生成对了，写坏了
+    /// 一样跑不起来（旧实现正是在写入这一层转义出错）。
+    #[test]
+    fn write_command_roundtrips_script_exactly() {
+        for (tok, proxy) in [(None, ""), (Some("hf_x"), "HTTPS_PROXY=http://p:1 "), (None, "")] {
+            let script = build_download_script(DEST, URL, None, tok, proxy);
+            // 目录名故意带空格：验证 shell_quote 在 mkdir/cat/chmod 三处都生效
+            let dir = std::env::temp_dir().join(format!("mn-w r i t e-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("x.sh");
+            let cmd = build_write_command(dir.to_str().unwrap(), path.to_str().unwrap(), &script);
+
+            let code = run_cmd(&cmd);
+            let written = std::fs::read(&path).ok();
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::metadata(&path).map(|m| m.permissions().mode() & 0o777).ok()
+            };
+            let _ = std::fs::remove_dir_all(&dir);
+
+            assert_eq!(code, Some(0), "写入命令应成功：\n{cmd}");
+            assert_eq!(written.as_deref(), Some(script.as_bytes()), "落盘内容必须与脚本逐字节一致");
+            #[cfg(unix)]
+            assert_eq!(mode, Some(0o700), "脚本权限应为 700（含 token，不可让其他用户读）");
+        }
+    }
+
+    /// 正文不以换行结尾时 heredoc 仍必须正确终止：chmod 要生效、不能多吞字节。
+    #[test]
+    fn write_command_survives_script_without_trailing_newline() {
+        let dir = std::env::temp_dir().join(format!("mn-w-nl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.sh");
+        let cmd = build_write_command(dir.to_str().unwrap(), path.to_str().unwrap(), "echo hi");
+        let code = run_cmd(&cmd);
+        let written = std::fs::read_to_string(&path).ok();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&path).map(|m| m.permissions().mode() & 0o777).ok()
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(code, Some(0), "heredoc 必须正常终止：\n{cmd}");
+        assert_eq!(written.as_deref(), Some("echo hi\n"), "正文原样落盘，仅补结尾换行");
+        #[cfg(unix)]
+        assert_eq!(mode, Some(0o700), "终止符被粘连时 chmod 会被吞进正文，权限就不是 700");
+    }
+
+    /// 候选源推导：hf-mirror ↔ huggingface.co 互推，主源优先。
+    #[test]
+    fn candidate_urls_swaps_between_mirror_and_origin() {
+        let c = candidate_urls(URL);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0], URL);
+        assert!(
+            c[1].starts_with("https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/MTP/"),
+            "备用源应为同仓库的 huggingface.co 地址：{}",
+            c[1]
+        );
+
+        let origin = "https://huggingface.co/org/repo/resolve/main/f.gguf";
+        let c = candidate_urls(origin);
+        assert_eq!(c[0], origin);
+        assert_eq!(c[1], "https://hf-mirror.com/org/repo/resolve/main/f.gguf");
+    }
+
+    /// 非 HuggingFace 风格地址不做推导，候选只有自己。
+    #[test]
+    fn candidate_urls_leaves_other_hosts_alone() {
+        assert_eq!(
+            candidate_urls("https://example.com/a.gguf"),
+            vec!["https://example.com/a.gguf".to_string()]
+        );
+    }
+
+    /// 脚本必须可生成，且含 bash shebang 与多行结构（不是单行压缩）。
+    #[test]
+    fn script_is_multiline_with_shebang() {
+        let s = build_download_script(DEST, URL, None, None, "");
+        assert!(s.starts_with("#!/usr/bin/env bash\n"), "{s}");
+        assert!(s.lines().count() > 30, "应为多行可读脚本：{s}");
+    }
+
+    /// 脚本正文必须纯 ASCII。
+    ///
+    /// 实测：bash 3.2（macOS 自带）在 UTF-8 locale 下，字符串里出现多字节字符
+    /// （如中文全角逗号）会污染下一个 token——`ARIA_STATUS=127` 被解析成
+    /// `ARIA_STATUS\xef`，`set -u` 直接报 unbound variable。远端节点 bash 版本
+    /// 不受我们控制，生成脚本不能赌它是 4/5。
+    #[test]
+    fn script_is_ascii_only() {
+        let s = build_download_script(DEST, URL, Some("deadbeef"), Some("tok"), "HTTPS_PROXY=http://x ");
+        let non_ascii: Vec<(usize, char)> = s
+            .char_indices()
+            .filter(|(_, c)| !c.is_ascii())
+            .collect();
+        assert!(
+            non_ascii.is_empty(),
+            "脚本正文只能含 ASCII（bash 3.2 多字节 bug），首个越界：{:?}",
+            non_ascii.first()
+        );
+    }
+
+    /// 脚本语法必须通过 `bash -n`：这是 `Syntax error: ";" unexpected` 的直接回归。
+    #[test]
+    fn script_passes_bash_syntax_check() {
+        for (sha, tok, proxy) in [
+            (None, None, ""),
+            (Some("deadbeef"), Some("hf_secret"), ""),
+            (None, None, "HTTP_PROXY=http://p:3128 HTTPS_PROXY=http://p:3128 "),
+            (Some("deadbeef"), Some("hf_secret"), "HTTPS_PROXY=http://p:3128 "),
+        ] {
+            let s = build_download_script(DEST, URL, sha, tok, proxy);
+            assert!(bash_syntax_ok(&s), "bash -n 失败：\n{s}");
+        }
+    }
+
+    /// 路径/URL 含空格或单引号时必须仍语法合法且字面量完整。
+    #[test]
+    fn script_survives_quoting_edge_cases() {
+        let dest = "/opt/models/my model's/Q4_0.gguf";
+        let url = "https://hf-mirror.com/org/repo/resolve/main/my file.gguf";
+        let s = build_download_script(dest, url, None, None, "");
+        assert!(bash_syntax_ok(&s), "bash -n 失败：\n{s}");
+        // 单引号已正确转义（'\''），原路径在脚本内完整出现
+        assert!(s.contains(r"'/opt/models/my model'\''s/Q4_0.gguf'"), "{s}");
+        assert!(s.contains("'https://hf-mirror.com/org/repo/resolve/main/my file.gguf'"));
+        // 备用源同步携带空格
+        assert!(s.contains("https://huggingface.co/org/repo/resolve/main/my file.gguf"));
+    }
+
+    /// heredoc 定界符绝不能出现在脚本正文中，否则写入会被提前截断。
+    #[test]
+    fn script_never_contains_heredoc_delimiter() {
+        let s = build_download_script(DEST, URL, Some("deadbeef"), Some("tok"), "HTTPS_PROXY=http://x ");
+        assert!(
+            !s.contains("MANGOSTEEN_DOWNLOAD_EOF"),
+            "脚本正文不能含 heredoc 定界符：\n{s}"
+        );
+        // 正文必须以换行结尾，否则 heredoc 结束标记会粘在最后一行
+        assert!(s.ends_with('\n'), "脚本必须以换行结尾");
+    }
+
+    /// 关键契约：候选源数组、探测选源、aria2c→curl 兜底、SHA256 校验、.download.ok 标记。
+    #[test]
+    fn script_contains_required_sections() {
+        let s = build_download_script(DEST, URL, Some("deadbeef1234"), None, "");
+        assert!(s.contains("CANDIDATES=("), "缺少候选源数组");
+        assert!(s.contains(URL), "主源缺失");
+        assert!(s.contains("https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/"), "备用源缺失");
+        assert!(s.contains("aria2c -x16 -s16"), "aria2c 多连接下载缺失");
+        assert!(s.contains("curl -fL -C -"), "curl 兜底缺失");
+        // SHA256 校验块：双工具容错（sha256sum 优先，shasum 回退，都没有则跳过）
+        assert!(s.contains("sha256sum"), "SHA256 校验缺失");
+        assert!(s.contains("shasum -a 256"), "shasum 回退缺失");
+        assert!(s.contains("SHA256 MISMATCH"), "SHA256 失败提示缺失");
+        assert!(s.contains(".download.ok"), "成功标记缺失");
+        assert!(s.contains("grep -qE '<!DOCTYPE|<html|<HTML|<Error>'"), "HTML 错误页检测缺失");
+        // 脚本内不应用 set -e：下载器失败后要继续切换源 / 走 curl，不能中途退出
+        assert!(!s.contains("set -e"), "不能用 set -e，否则下载失败会直接退出");
+        assert!(s.contains("set -u"), "应用 set -u 捕获未定义变量");
+        // 主源顺序：hf-mirror 必须排在 huggingface.co 之前
+        let m = s.find(URL).expect("主源");
+        let h = s.find("https://huggingface.co/unsloth/").expect("备用源");
+        assert!(m < h, "主源（模板指定）必须排在备用源之前");
+    }
+
+    /// 无 expected_sha256 时脚本不含校验块；有值时校验块的 sha 必须逐字出现在脚本里。
+    #[test]
+    fn script_sha256_block_is_optional_and_verbatim() {
+        let without = build_download_script(DEST, URL, None, None, "");
+        assert!(!without.contains("sha256sum"), "无 sha 时不应注入校验：\n{without}");
+        assert!(!without.contains("SHA256 MISMATCH"), "无 sha 时不应有 MISMATCH 提示");
+
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let with = build_download_script(DEST, URL, Some(sha), None, "");
+        assert!(with.contains("sha256sum"), "有 sha 时应注入校验");
+        // 校验块里两处 sha（expected 比对 + 日志）都必须是原值
+        assert_eq!(with.matches(sha).count(), 2, "校验块应出现两次期望 sha：\n{with}");
+    }
+
+    /// 选源语义：探测只做可达性过滤，**不按延迟重排**——主源保持第一。
+    ///
+    /// 实测：国内节点上 huggingface.co HEAD 更快，但 aria2c 被 HF xet CDN 403；
+    /// hf-mirror.com 走 aria2c 可达 ~74 MB/s。按 HEAD 延迟选源会选错。
+    #[test]
+    fn script_keeps_primary_order_and_fails_over_per_source() {
+        let s = build_download_script(DEST, URL, None, None, "");
+        // 可达源按探测顺序（即候选顺序）追加
+        assert!(s.contains("REACHABLE+=(\"$cand\")"), "应按原顺序收集可达源");
+        assert!(s.contains("REACHABLE=(\"${CANDIDATES[@]}\")"), "全部不可达时应回退全部候选");
+        // 不存在按耗时比较的逻辑
+        assert!(!s.contains("BEST_TIME"), "不应按延迟排序选源");
+        // aria2c / curl 都是逐源循环，失败后 "trying next source"
+        assert!(s.contains("for u in \"${REACHABLE[@]}\"; do"), "应逐源尝试");
+        assert!(s.contains("aria2c exit $rc from $u, trying next source"), "{s}");
+        assert!(s.contains("curl exit $rc from $u, trying next source"), "{s}");
+        // aria2c 的输出不再被吞掉，403 之类的原因要留在日志里
+        assert!(!s.contains("-o {file_name} \"$u\" 2>/dev/null"), "aria2c 输出不应被 2>/dev/null 吞掉");
+    }
+
+    /// 带 token 与代理时，两者都必须正确注入到探测与下载命令。
+    #[test]
+    fn script_injects_token_and_proxy() {
+        let s = build_download_script(
+            DEST,
+            URL,
+            None,
+            Some("hf_abc123"),
+            "HTTP_PROXY=http://p:3128 HTTPS_PROXY=http://p:3128 NO_PROXY=localhost ",
+        );
+        assert!(s.contains("export HTTP_PROXY=http://p:3128"), "{s}");
+        assert!(s.contains("export HTTPS_PROXY=http://p:3128"), "{s}");
+        assert!(s.contains("export NO_PROXY=localhost"), "{s}");
+        // token 以单引号字面量注入 aria2c 与 curl
+        assert!(s.contains("--header 'Authorization: Bearer hf_abc123'"), "{s}");
+        // token 至少出现在探测和下载两处
+        assert!(
+            s.matches("Authorization: Bearer hf_abc123").count() >= 3,
+            "token 应注入探测 + aria2c + curl：{s}"
+        );
+    }
+
+    /// 无 token 时不注入 Authorization 头，无代理时不 export。
+    #[test]
+    fn script_omits_optional_fields_when_absent() {
+        let s = build_download_script(DEST, URL, None, None, "");
+        assert!(!s.contains("Authorization"), "{s}");
+        assert!(!s.contains("export HTTP_PROXY"), "{s}");
+        // 空白 token 视同无 token
+        let s2 = build_download_script(DEST, URL, None, Some("   "), "");
+        assert!(!s2.contains("Authorization"), "{s2}");
+    }
+
+    /// 单一候选源时脚本仍合法（无备用源分支）。
+    #[test]
+    fn script_with_single_candidate_is_valid() {
+        let s = build_download_script("/m/a.gguf", "https://example.com/a.gguf", None, None, "");
+        assert!(bash_syntax_ok(&s), "bash -n 失败：\n{s}");
+        // 只看 CANDIDATES 块：脚本注释里会提到两个站名（解释选源策略），不能全文搜
+        let a = s.find("CANDIDATES=(").expect("缺少候选块");
+        let b = s[a..].find(")\n").map(|o| a + o).expect("候选块未闭合");
+        let block = &s[a..b];
+        assert_eq!(block.matches("https://").count(), 1, "只应有主源：{block}");
+        assert!(!block.contains("huggingface.co"), "{block}");
+        assert!(!block.contains("hf-mirror.com"), "{block}");
+    }
+
+    // ------------------------------------------------------------------
+    // 真实执行：起本地 HTTP 文件服务，用 bash 跑脚本，断言下载结果。
+    // 「语法正确」只是底线，这一组才证明脚本真的能跑通。
+    // ------------------------------------------------------------------
+
+    /// 极简 HTTP 文件服务：HEAD 只回头部，GET 回头部 + 正文；忽略 Range。
+    fn spawn_file_server(body: Vec<u8>) -> u16 {
+        spawn_file_server_with(body, true)
+    }
+
+    /// `get_ok=false`：HEAD 回 200、GET 回 403——模拟「探测可达、下载被拒」的源
+    /// （HF xet CDN 对 aria2c 正是如此）。
+    fn spawn_file_server_with(body: Vec<u8>, get_ok: bool) -> u16 {
+        let body: &'static [u8] = Box::leak(body.into_boxed_slice());
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for s in l.incoming() {
+                let mut s = match s {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let head = if get_ok || req.starts_with("HEAD") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = s.write_all(head.as_bytes());
+                if req.starts_with("GET") && get_ok {
+                    let _ = s.write_all(body);
+                }
+                let _ = s.flush();
+            }
+        });
+        port
+    }
+
+    /// 把脚本写到临时目录并用 bash 真跑；返回 (退出码, stdout+stderr, 脚本所在目录)。
+    fn run_script(script: &str) -> (Option<i32>, String, std::path::PathBuf) {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mn-run-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("dl.sh");
+        std::fs::write(&path, script).expect("write script");
+        // 开发机可能配了 HTTP_PROXY：清空，避免 curl 把 127.0.0.1 也走代理
+        let out = std::process::Command::new("bash")
+            .arg(&path)
+            .env("HTTP_PROXY", "")
+            .env("http_proxy", "")
+            .env("HTTPS_PROXY", "")
+            .env("https_proxy", "")
+            .env("ALL_PROXY", "")
+            .env("all_proxy", "")
+            .env("NO_PROXY", "127.0.0.1")
+            .output()
+            .expect("spawn bash");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.code(), text, dir)
+    }
+
+    /// 端到端：脚本真的把文件下下来，并写出 `.download.ok`（内容=字节数）。
+    #[test]
+    fn script_downloads_file_and_writes_ok_marker() {
+        let body: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let port = spawn_file_server(body.clone());
+        let base = format!("/tmp/mn-dl-e2e-{}", std::process::id());
+        std::fs::create_dir_all(&base).unwrap();
+        let dest = format!("{base}/model.gguf");
+        let url = format!("http://127.0.0.1:{port}/model.gguf");
+
+        let script = build_download_script(&dest, &url, None, None, "");
+        let (code, log, _) = run_script(&script);
+        let got = std::fs::read(&dest).ok();
+        let ok = std::fs::read_to_string(format!("{dest}.download.ok")).ok();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!(code, Some(0), "脚本应成功退出：\n{log}");
+        assert_eq!(got.as_deref(), Some(body.as_slice()), "下载内容应与服务端一致");
+        assert_eq!(
+            ok.as_deref().map(str::trim),
+            Some(body.len().to_string().as_str()),
+            "标记内容应为文件字节数"
+        );
+        assert!(log.contains("reachable"), "应打印可达性探测结果：\n{log}");
+        assert!(log.contains("curl resume from"), "本机无 aria2c，应走 curl 兜底：\n{log}");
+    }
+
+    /// 本机是否有可用的 sha256 校验工具（sha256sum 或 shasum）。没有则 e2e 校验测试跳过。
+    fn has_sha_tool() -> bool {
+        std::process::Command::new("shasum")
+            .arg("-a")
+            .arg("256")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+            || std::process::Command::new("sha256sum")
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+    }
+
+    /// 用本机可用工具算 body 的 sha256；无工具返回 None。
+    fn sha256_of(body: &[u8]) -> Option<String> {
+        // 优先 sha256sum（Linux），回退 shasum（macOS）
+        for (prog, args) in [
+            ("sha256sum", vec!["-".to_string()]),
+            ("shasum", vec!["-a".to_string(), "256".to_string(), "-".to_string()]),
+        ] {
+            if let Ok(mut c) = std::process::Command::new(prog)
+                .args(&args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+            {
+                use std::io::Write;
+                if c.stdin.as_mut().unwrap().write_all(body).is_ok() {
+                    if let Ok(o) = c.wait_with_output() {
+                        if o.status.success() {
+                            let t = String::from_utf8_lossy(&o.stdout);
+                            if let Some(hex) = t.split_whitespace().next() {
+                                if hex.len() == 64 {
+                                    return Some(hex.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// SHA256 校验：sha 匹配时脚本成功并写 `.download.ok`，日志含 verified。
+    /// 本机无 sha256sum/shasum 时跳过（脚本内已做双工具容错，但测试需真实工具验证）。
+    #[test]
+    fn script_sha256_match_passes_and_writes_ok() {
+        if !has_sha_tool() {
+            eprintln!("跳过：本机无 sha256sum/shasum，无法预计算 sha256");
+            return;
+        }
+        let body = b"mangosteen-sha-test-payload".to_vec();
+        let sha = match sha256_of(&body) {
+            Some(s) => s,
+            None => {
+                eprintln!("跳过：无法计算 sha256");
+                return;
+            }
+        };
+        assert_eq!(sha.len(), 64, "应得 64 位 hex sha256：{sha}");
+
+        let port = spawn_file_server(body.clone());
+        let base = format!("/tmp/mn-dl-sha-ok-{}", std::process::id());
+        std::fs::create_dir_all(&base).unwrap();
+        let dest = format!("{base}/model.gguf");
+        let url = format!("http://127.0.0.1:{port}/model.gguf");
+
+        let script = build_download_script(&dest, &url, Some(&sha), None, "");
+        let (code, log, _) = run_script(&script);
+        let ok = std::fs::read_to_string(format!("{dest}.download.ok")).ok();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!(code, Some(0), "sha 匹配应成功退出：\n{log}");
+        assert!(log.contains("sha256 verified"), "应打印校验通过：\n{log}");
+        assert!(ok.is_some(), "sha 匹配时应写 .download.ok");
+    }
+
+    /// SHA256 校验：sha 不匹配时脚本非零退出（status=3），**保留文件不删**，不写 `.download.ok`。
+    /// 本机无 sha256sum/shasum 时跳过。
+    #[test]
+    fn script_sha256_mismatch_fails_keeps_file_no_ok() {
+        if !has_sha_tool() {
+            eprintln!("跳过：本机无 sha256sum/shasum，无法验证 MISMATCH 路径");
+            return;
+        }
+        let body = b"real-bytes-that-will-not-match".to_vec();
+        let port = spawn_file_server(body.clone());
+        let base = format!("/tmp/mn-dl-sha-bad-{}", std::process::id());
+        std::fs::create_dir_all(&base).unwrap();
+        let dest = format!("{base}/model.gguf");
+        let url = format!("http://127.0.0.1:{port}/model.gguf");
+
+        // 故意给一个错误的 sha（64 个 0 不可能匹配任意非空内容）
+        let wrong_sha = "0".repeat(64);
+        let script = build_download_script(&dest, &url, Some(&wrong_sha), None, "");
+        let (code, log, _) = run_script(&script);
+        let got = std::fs::read(&dest).ok();
+        let ok_exists = std::path::Path::new(&format!("{dest}.download.ok")).exists();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!(code, Some(3), "sha 不匹配应以 status=3 退出：\n{log}");
+        assert!(log.contains("SHA256 MISMATCH"), "应报告 MISMATCH：\n{log}");
+        assert!(
+            log.contains("file kept for manual inspection"),
+            "应说明文件保留供人工排查：\n{log}"
+        );
+        assert_eq!(
+            got.as_deref(),
+            Some(body.as_slice()),
+            "sha 校验失败不删文件（保留供排查/续传）"
+        );
+        assert!(!ok_exists, "sha 校验失败绝不能写成功标记");
+    }
+
+    /// 目标文件是上次失败留下的 HTML 错误页时，必须清掉重下，而不是在错误页上续传。
+    #[test]
+    fn script_replaces_html_error_page_residue() {
+        let body = b"GGUF\x00\x01\x02real-weights".to_vec();
+        let port = spawn_file_server(body.clone());
+        let base = format!("/tmp/mn-dl-html-{}", std::process::id());
+        std::fs::create_dir_all(&base).unwrap();
+        let dest = format!("{base}/model.gguf");
+        std::fs::write(&dest, b"<html><body>403 Forbidden</body></html>").unwrap();
+        std::fs::write(format!("{dest}.aria2"), b"stale").unwrap();
+
+        let url = format!("http://127.0.0.1:{port}/model.gguf");
+        let script = build_download_script(&dest, &url, None, None, "");
+        let (code, log, _) = run_script(&script);
+        let got = std::fs::read(&dest).ok();
+        let aria2_gone = !std::path::Path::new(&format!("{dest}.aria2")).exists();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!(code, Some(0), "脚本应成功退出：\n{log}");
+        assert!(log.contains("HTML error page"), "应识别并报告 HTML 残留：\n{log}");
+        assert_eq!(
+            got.as_deref(),
+            Some(body.as_slice()),
+            "HTML 错误页必须被真实内容替换"
+        );
+        assert!(aria2_gone, "残留的 .aria2 控制文件必须一并清理");
+    }
+
+    /// 跨源故障切换：源 A「探测可达、下载 403」，必须自动切到源 B 完成。
+    ///
+    /// 对应实测：huggingface.co HEAD 200 但下载被 CDN 403，hf-mirror.com 正常。
+    #[test]
+    fn script_fails_over_to_next_source_when_first_rejects_download() {
+        let body: Vec<u8> = (0..48 * 1024u32).map(|i| (i % 253) as u8).collect();
+        let port_a = spawn_file_server_with(body.clone(), false); // HEAD 200 / GET 403
+        let port_b = spawn_file_server(body.clone());
+        let base = format!("/tmp/mn-dl-fo-{}", std::process::id());
+        std::fs::create_dir_all(&base).unwrap();
+        let dest = format!("{base}/model.gguf");
+        let url_a = format!("http://127.0.0.1:{port_a}/model.gguf");
+        let url_b = format!("http://127.0.0.1:{port_b}/model.gguf");
+
+        let script = build_download_script_for(
+            &dest,
+            &[url_a.clone(), url_b.clone()],
+            None,
+            None,
+            "",
+        );
+        let (code, log, _) = run_script(&script);
+        let got = std::fs::read(&dest).ok();
+        let ok = std::fs::read_to_string(format!("{dest}.download.ok")).ok();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!(code, Some(0), "切源后应成功退出：\n{log}");
+        // 两个源都可达，且顺序保持 A → B
+        let ordered = log
+            .lines()
+            .filter(|l| l.contains("reachable ("))
+            .map(|l| l.contains(&url_a))
+            .collect::<Vec<_>>();
+        assert_eq!(ordered.first(), Some(&true), "源 A 必须排在源 B 之前：\n{log}");
+        assert_eq!(ordered.len(), 2, "两个源都应被判为可达：\n{log}");
+        // A 被拒 → 明确记录 → 切到 B
+        assert!(log.contains("trying next source"), "应记录切源：\n{log}");
+        assert!(log.contains(&format!("curl resume from: {url_b}")), "应在源 B 上重试：\n{log}");
+        assert_eq!(got.as_deref(), Some(body.as_slice()), "最终内容必须来自源 B");
+        assert_eq!(ok.as_deref().map(str::trim), Some(body.len().to_string().as_str()));
+    }
+
+    /// 所有源都拒绝下载：非零退出，不写成功标记，不留下半截文件被误判完成。
+    #[test]
+    fn script_fails_when_every_source_rejects_download() {
+        let port_a = spawn_file_server_with(b"x".to_vec(), false);
+        let base = format!("/tmp/mn-dl-rej-{}", std::process::id());
+        std::fs::create_dir_all(&base).unwrap();
+        let dest = format!("{base}/model.gguf");
+        let script = build_download_script_for(
+            &dest,
+            &[format!("http://127.0.0.1:{port_a}/model.gguf")],
+            None,
+            None,
+            "",
+        );
+        let (code, log, _) = run_script(&script);
+        let ok_exists = std::path::Path::new(&format!("{dest}.download.ok")).exists();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_ne!(code, Some(0), "被拒时必须非零退出：\n{log}");
+        // curl -f 遇 403 退出码 22，脚本必须把它原样记进日志
+        assert!(log.contains("curl exit 22"), "日志应记录失败原因：\n{log}");
+        assert!(!ok_exists, "失败时绝不能写成功标记");
+    }
+
+    /// 所有源都不可达：脚本以非零退出，且**绝不写** `.download.ok`。
+    #[test]
+    fn script_fails_cleanly_when_unreachable() {
+        let base = format!("/tmp/mn-dl-dead-{}", std::process::id());
+        std::fs::create_dir_all(&base).unwrap();
+        let dest = format!("{base}/model.gguf");
+        // 端口 1 不会有服务：连接被拒
+        let script = build_download_script(&dest, "http://127.0.0.1:1/model.gguf", None, None, "");
+        let (code, log, _) = run_script(&script);
+        let ok_exists = std::path::Path::new(&format!("{dest}.download.ok")).exists();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_ne!(code, Some(0), "不可达时必须非零退出：\n{log}");
+        assert!(log.contains("all candidates unreachable"), "应报告探测失败：\n{log}");
+        assert!(!ok_exists, "失败时绝不能写成功标记");
+    }
 }

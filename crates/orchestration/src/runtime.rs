@@ -200,6 +200,7 @@ impl Orchestrator {
                 host: remote.host,
                 port: remote.port,
                 user: remote.user,
+                privilege_password: password.clone(),
                 password,
                 identity_file: None,
             };
