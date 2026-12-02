@@ -274,7 +274,22 @@ impl Orchestrator {
         };
 
         match prepared {
-            Ok(p) => {
+            Ok(mut p) => {
+                // 回填 fallback_trail 为实际选中的云厂商，替代之前的 "cloud:unspecified" 兜底。
+                // 自定义节点 provider="ssh"；云厂商节点 provider 由 apply_selection 在
+                // prepare_vendor_node 内回填（如 "compshare"）。
+                let provider = p
+                    .plan
+                    .cloud
+                    .as_ref()
+                    .map(|c| c.provider.clone())
+                    .unwrap_or_else(|| "ssh".to_string());
+                if p.plan.fallback_trail != vec![provider.clone()] {
+                    p.plan.fallback_trail = vec![provider];
+                    if let Err(e) = self.state.update_plan(&id, p.plan.clone()) {
+                        eprintln!("[cloud] ⚠ 实例 {id} fallback_trail 回填台账失败：{e}");
+                    }
+                }
                 sink(
                     DeployStage::Selecting,
                     StageOutcome::Done,
@@ -574,7 +589,8 @@ impl Orchestrator {
                 let pct = done.saturating_mul(100) / grand;
                 let bucket = pct / 5 * 5;
                 let prev = seen_pct.load(std::sync::atomic::Ordering::Relaxed);
-                if bucket > prev && bucket <= 100
+                if bucket > prev
+                    && bucket <= 100
                     && seen_pct
                         .compare_exchange(
                             prev,
@@ -583,19 +599,19 @@ impl Orchestrator {
                             std::sync::atomic::Ordering::Relaxed,
                         )
                         .is_ok()
-                    {
-                        sink(
-                            DeployStage::Downloading,
-                            StageOutcome::Running,
-                            format!(
-                                "[{}/{total}] {kind} {name}：{}%（{} / {}）",
-                                i + 1,
-                                bucket,
-                                mangosteen_platform::fs::human_bytes(done),
-                                mangosteen_platform::fs::human_bytes(grand)
-                            ),
-                        );
-                    }
+                {
+                    sink(
+                        DeployStage::Downloading,
+                        StageOutcome::Running,
+                        format!(
+                            "[{}/{total}] {kind} {name}：{}%（{} / {}）",
+                            i + 1,
+                            bucket,
+                            mangosteen_platform::fs::human_bytes(done),
+                            mangosteen_platform::fs::human_bytes(grand)
+                        ),
+                    );
+                }
             };
             // 下载/加密的真实结果路径（P2：加密成功时为 .enc）。
             // 辅助模型（mmproj/MTP 等）下载失败不阻断部署：多模态投影与
@@ -902,6 +918,32 @@ impl Orchestrator {
             // 此处不再重新分配，直接使用 cloud_plan 中的值。
             c.engine_port = cloud_plan.engine_port;
             c.engine.port = cloud_plan.engine_port;
+            // TLS 证书钉扎路径回填（Bug 3 修复）：orchestrator 引导链已把
+            // 远端 {workdir}/tls/server.crt 拉回本地 {config_dir}/tls/<instance>.crt，
+            // 此处记录路径供 commit_cloud 的健康检查用 --cacert 强校验。
+            // 文件可能尚未写入（引擎 TLS 就绪判定在 commit_cloud），路径先落账，
+            // 实际存在性由 http_with_key_full 的 is_file() 检查兜底。
+            let tls_dir =
+                mangosteen_platform::paths::config_dir(&mangosteen_platform::paths::real_env)
+                    .join("tls");
+            c.tls_cert_path = Some(
+                tls_dir
+                    .join(format!("{}.crt", instance.id))
+                    .to_string_lossy()
+                    .to_string(),
+            );
+            // Bug 4 修复：`assessed_detail` 用本机 assess 结果（本机无 GPU 时为
+            // 纯 CPU），对云端部署误导。远端实例 GPU 信息已回填，此处追加
+            // 一条明确日志覆盖前文，让用户看到真实远端加速卡型号与显存。
+            let gib = c.vram_bytes_per_gpu as f64 / (1024.0 * 1024.0 * 1024.0);
+            sink(
+                crate::progress::DeployStage::Selecting,
+                crate::progress::StageOutcome::Done,
+                format!(
+                    "云端落位：{} × {}（{:.0} GiB 显存，远端 GPU 推理）",
+                    c.gpu_model, c.gpu_count, gib
+                ),
+            );
         }
         plan.origin = ComputeOrigin::Cloud {
             provider: instance.provider.clone(),
@@ -1008,6 +1050,9 @@ impl Orchestrator {
         cloud_plan.node_ip = plan.cloud.as_ref().and_then(|c| c.node_ip.clone());
         cloud_plan.node_ssh_port = plan.cloud.as_ref().and_then(|c| c.node_ssh_port);
         cloud_plan.node_ssh_user = plan.cloud.as_ref().and_then(|c| c.node_ssh_user.clone());
+        // TLS 证书钉扎路径同步到 cloud_plan（Bug 3 修复）：上面写入的是
+        // plan.cloud 的副本，这里显式同步，保证 commit_cloud_inner 读到。
+        cloud_plan.tls_cert_path = plan.cloud.as_ref().and_then(|c| c.tls_cert_path.clone());
         plan.cloud = Some(cloud_plan);
 
         // 模型量化当前暂不激活：不执行任何量化处理，也不把阶段标记为
@@ -1388,7 +1433,7 @@ impl Orchestrator {
             None
         };
         cloud_plan.tls = tls_on;
-        cloud_plan.tls_cert_path = tls_cert_path;
+        cloud_plan.tls_cert_path = tls_cert_path.clone();
         // 健康检查 URL：由引擎插件统一给出（scheme / 按 TLS 协商结果），
         // 固定 127.0.0.1（隧道回环），路径按引擎能力表。
         // Strata 不支持 TLS → http；llama.cpp 支持 TLS 且证书就绪 → https。
@@ -1417,11 +1462,15 @@ impl Orchestrator {
                                // 健康检查超时由引擎插件按模型规模给出（替代固定 180s）。
         let timeout = Duration::from_secs(probe.ready_budget_secs);
         perf.enter("健康检查就绪");
-        let health_result = mangosteen_engine::remote::wait_http_ready_with_key(
+        // Bug 3 修复：证书钉扎路径传入 wait_http_ready_full，
+        // https 探测用 --cacert 强校验替代 --insecure。
+        let cacert = tls_cert_path.as_deref().map(std::path::Path::new);
+        let health_result = mangosteen_engine::remote::wait_http_ready_full(
             &health,
             timeout,
             Duration::from_secs(2),
             api_key,
+            cacert,
         );
         if let Err(e) = health_result {
             perf.leave("健康检查失败");
@@ -1482,12 +1531,17 @@ impl Orchestrator {
             format!("正在建立本地网关到远端模型的隧道：127.0.0.1:{local_port}"),
         );
         // 隧道健康检查：llama.cpp /health 也需要 Bearer（与启动检查一致），
-        // 否则 401 误判为未就绪。
-        if let Err(e) = mangosteen_engine::remote::wait_http_ready_with_key(
+        // 否则 401 误判为未就绪。Bug 3 修复：同样传入 cacert。
+        let cacert = cloud_plan
+            .tls_cert_path
+            .as_deref()
+            .map(std::path::Path::new);
+        if let Err(e) = mangosteen_engine::remote::wait_http_ready_full(
             &health,
             Duration::from_secs(10),
             Duration::from_secs(1),
             cloud_plan.engine.api_key.as_deref(),
+            cacert,
         ) {
             self.rollback_failed_cloud(&id, &ssh, &workdir, &plan.origin, &e);
             return Err(e);
@@ -1662,7 +1716,6 @@ pub(crate) fn generate_api_key_pub() -> String {
 
 #[cfg(test)]
 mod safety_key_tests {
-    
 
     /// 纯函数版优先级解析（与 cloud_launch_config 内联逻辑同构）：
     /// config 配置 → 台账定钥 → 随机生成。

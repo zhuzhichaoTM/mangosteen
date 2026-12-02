@@ -20,7 +20,6 @@ use crate::cli::Args;
 use crate::commands::{build_gateway, reject_unknown_options};
 use crate::output;
 
-
 /// 允许的选项。
 ///
 /// 已移除的死选项（无任何执行分支，纯占位）：
@@ -314,11 +313,7 @@ fn print_device_help() {
     println!();
     println!("{}", output::bold("全局选项"));
     println!("  {:<w$}  指定配置文件", "--config <path>", w = 22);
-    println!(
-        "  {:<w$}  以 JSON 输出（便于脚本处理）",
-        "--json",
-        w = 22
-    );
+    println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("device add 选项"));
@@ -346,7 +341,6 @@ fn print_device_help() {
 
 #[cfg(test)]
 mod tests {
-    
 
     #[test]
     fn device_derive_id_is_stable() {

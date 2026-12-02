@@ -325,11 +325,7 @@ fn print_help() {
     println!();
     println!("{}", output::bold("全局选项"));
     println!("  {:<w$}  指定配置文件", "--config <path>", w = 18);
-    println!(
-        "  {:<w$}  以 JSON 输出（便于脚本处理）",
-        "--json",
-        w = 18
-    );
+    println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 18);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 18);
     println!("  {:<w$}  显示帮助", "--help, -h", w = 18);
     println!("  {:<w$}  显示版本", "--version, -V", w = 18);
@@ -365,11 +361,7 @@ fn print_help() {
     println!();
     println!("{}", output::bold("更多信息"));
     println!("  {:<w$}  docs/USAGE.md", "详细文档", w = 12);
-    println!(
-        "  {:<w$}  mangosteen <命令> --help",
-        "命令帮助",
-        w = 12
-    );
+    println!("  {:<w$}  mangosteen <命令> --help", "命令帮助", w = 12);
 }
 
 #[cfg(test)]

@@ -183,6 +183,22 @@ pub fn http_with_key(
     timeout_secs: u64,
     api_key: Option<&str>,
 ) -> MnResult<HttpReply> {
+    http_with_key_full(method, url, json_body, timeout_secs, api_key, None)
+}
+
+/// 带上游 API Key + 可选证书钉扎的 HTTP 请求（Bug 3 修复）。
+///
+/// `cacert` 为 `Some` 时 https 请求用 `--cacert` 强校验（替代 `--insecure`）——
+/// 钉扎证书由引导链拉回本地 `{config_dir}/tls/<instance>.crt`，防隧道
+/// 端点 MITM。证书缺失或路径无效时自动降级 `--insecure`（兼容旧台账）。
+pub fn http_with_key_full(
+    method: &str,
+    url: &str,
+    json_body: Option<&str>,
+    timeout_secs: u64,
+    api_key: Option<&str>,
+    cacert: Option<&std::path::Path>,
+) -> MnResult<HttpReply> {
     let mut cmd = Command::new("curl");
     cmd.arg("--silent")
         .arg("--show-error")
@@ -203,10 +219,17 @@ pub fn http_with_key(
         cmd.arg("--header")
             .arg(format!("Authorization: Bearer {key}"));
     }
-    // https 上游（P1 TLS，自签证书）：跳过证书链校验——证书是引导链
-    // 自签的，信任根是本机台账，无第三方 CA 可校验；加密本身仍有效。
+    // https 上游（P1 TLS）：优先用钉扎证书 --cacert 强校验；
+    // 证书缺失/无效时降级 --insecure（自签证书，无第三方 CA 可校验）。
     if url.starts_with("https://") {
-        cmd.arg("--insecure");
+        match cacert {
+            Some(cert) if cert.is_file() => {
+                cmd.arg("--cacert").arg(cert);
+            }
+            _ => {
+                cmd.arg("--insecure");
+            }
+        }
     }
     if let Some(b) = json_body {
         cmd.arg("--header")
@@ -259,6 +282,18 @@ pub fn wait_http_ready_with_key(
     interval: Duration,
     api_key: Option<&str>,
 ) -> MnResult<Duration> {
+    wait_http_ready_full(url, budget, interval, api_key, None)
+}
+
+/// 带证书钉扎的就绪轮询（Bug 3 修复）：`cacert` 存在且为有效文件时
+/// https 探测用 `--cacert` 强校验，替代 `--insecure`。
+pub fn wait_http_ready_full(
+    url: &str,
+    budget: Duration,
+    interval: Duration,
+    api_key: Option<&str>,
+    cacert: Option<&std::path::Path>,
+) -> MnResult<Duration> {
     let started = Instant::now();
     let mut last = String::new();
     // 快速失败：连接层错误（refused/reset/unreachable）连续
@@ -269,7 +304,7 @@ pub fn wait_http_ready_with_key(
     // 避免加载期间 reset 误杀。
     let max_conn_err_streak: u32 = 100;
     while started.elapsed() < budget {
-        match http_with_key("GET", url, None, 5, api_key) {
+        match http_with_key_full("GET", url, None, 5, api_key, cacert) {
             Ok(r) if r.is_ok() => return Ok(started.elapsed()),
             Ok(r) => {
                 last = format!("HTTP {}", r.status);
@@ -1296,8 +1331,9 @@ pub fn ssh_exec_with_sudo(target: &SshTarget, cmd: &str, timeout_secs: u64) -> M
     // 第四步：无密码可用，返回错误
     Err(MnError::Network {
         stage: "远端执行命令（sudo/su 提权）".to_string(),
-        reason: "提权失败：无免密 sudo 权限，且 privilege_password/password 均为空，无法提供 root 密码"
-            .to_string(),
+        reason:
+            "提权失败：无免密 sudo 权限，且 privilege_password/password 均为空，无法提供 root 密码"
+                .to_string(),
     })
 }
 
@@ -2920,10 +2956,7 @@ mod download_script_tests {
     fn bash_syntax_ok(script: &str) -> bool {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "mn-dl-{}-{seq}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("mn-dl-{}-{seq}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join("download.sh");
         std::fs::write(&path, script).expect("write script");
@@ -2935,10 +2968,7 @@ mod download_script_tests {
         match st {
             Ok(out) => {
                 if !out.status.success() {
-                    eprintln!(
-                        "bash -n 报错：\n{}",
-                        String::from_utf8_lossy(&out.stderr)
-                    );
+                    eprintln!("bash -n 报错：\n{}", String::from_utf8_lossy(&out.stderr));
                 }
                 out.status.success()
             }
@@ -2966,7 +2996,11 @@ mod download_script_tests {
     /// 一样跑不起来（旧实现正是在写入这一层转义出错）。
     #[test]
     fn write_command_roundtrips_script_exactly() {
-        for (tok, proxy) in [(None, ""), (Some("hf_x"), "HTTPS_PROXY=http://p:1 "), (None, "")] {
+        for (tok, proxy) in [
+            (None, ""),
+            (Some("hf_x"), "HTTPS_PROXY=http://p:1 "),
+            (None, ""),
+        ] {
             let script = build_download_script(DEST, URL, None, tok, proxy);
             // 目录名故意带空格：验证 shell_quote 在 mkdir/cat/chmod 三处都生效
             let dir = std::env::temp_dir().join(format!("mn-w r i t e-{}", std::process::id()));
@@ -2979,14 +3013,24 @@ mod download_script_tests {
             #[cfg(unix)]
             let mode = {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::metadata(&path).map(|m| m.permissions().mode() & 0o777).ok()
+                std::fs::metadata(&path)
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .ok()
             };
             let _ = std::fs::remove_dir_all(&dir);
 
             assert_eq!(code, Some(0), "写入命令应成功：\n{cmd}");
-            assert_eq!(written.as_deref(), Some(script.as_bytes()), "落盘内容必须与脚本逐字节一致");
+            assert_eq!(
+                written.as_deref(),
+                Some(script.as_bytes()),
+                "落盘内容必须与脚本逐字节一致"
+            );
             #[cfg(unix)]
-            assert_eq!(mode, Some(0o700), "脚本权限应为 700（含 token，不可让其他用户读）");
+            assert_eq!(
+                mode,
+                Some(0o700),
+                "脚本权限应为 700（含 token，不可让其他用户读）"
+            );
         }
     }
 
@@ -3002,14 +3046,24 @@ mod download_script_tests {
         #[cfg(unix)]
         let mode = {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(&path).map(|m| m.permissions().mode() & 0o777).ok()
+            std::fs::metadata(&path)
+                .map(|m| m.permissions().mode() & 0o777)
+                .ok()
         };
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(code, Some(0), "heredoc 必须正常终止：\n{cmd}");
-        assert_eq!(written.as_deref(), Some("echo hi\n"), "正文原样落盘，仅补结尾换行");
+        assert_eq!(
+            written.as_deref(),
+            Some("echo hi\n"),
+            "正文原样落盘，仅补结尾换行"
+        );
         #[cfg(unix)]
-        assert_eq!(mode, Some(0o700), "终止符被粘连时 chmod 会被吞进正文，权限就不是 700");
+        assert_eq!(
+            mode,
+            Some(0o700),
+            "终止符被粘连时 chmod 会被吞进正文，权限就不是 700"
+        );
     }
 
     /// 候选源推导：hf-mirror ↔ huggingface.co 互推，主源优先。
@@ -3055,11 +3109,15 @@ mod download_script_tests {
     /// 不受我们控制，生成脚本不能赌它是 4/5。
     #[test]
     fn script_is_ascii_only() {
-        let s = build_download_script(DEST, URL, Some("deadbeef"), Some("tok"), "HTTPS_PROXY=http://x ");
-        let non_ascii: Vec<(usize, char)> = s
-            .char_indices()
-            .filter(|(_, c)| !c.is_ascii())
-            .collect();
+        let s = build_download_script(
+            DEST,
+            URL,
+            Some("deadbeef"),
+            Some("tok"),
+            "HTTPS_PROXY=http://x ",
+        );
+        let non_ascii: Vec<(usize, char)> =
+            s.char_indices().filter(|(_, c)| !c.is_ascii()).collect();
         assert!(
             non_ascii.is_empty(),
             "脚本正文只能含 ASCII（bash 3.2 多字节 bug），首个越界：{:?}",
@@ -3073,8 +3131,16 @@ mod download_script_tests {
         for (sha, tok, proxy) in [
             (None, None, ""),
             (Some("deadbeef"), Some("hf_secret"), ""),
-            (None, None, "HTTP_PROXY=http://p:3128 HTTPS_PROXY=http://p:3128 "),
-            (Some("deadbeef"), Some("hf_secret"), "HTTPS_PROXY=http://p:3128 "),
+            (
+                None,
+                None,
+                "HTTP_PROXY=http://p:3128 HTTPS_PROXY=http://p:3128 ",
+            ),
+            (
+                Some("deadbeef"),
+                Some("hf_secret"),
+                "HTTPS_PROXY=http://p:3128 ",
+            ),
         ] {
             let s = build_download_script(DEST, URL, sha, tok, proxy);
             assert!(bash_syntax_ok(&s), "bash -n 失败：\n{s}");
@@ -3098,7 +3164,13 @@ mod download_script_tests {
     /// heredoc 定界符绝不能出现在脚本正文中，否则写入会被提前截断。
     #[test]
     fn script_never_contains_heredoc_delimiter() {
-        let s = build_download_script(DEST, URL, Some("deadbeef"), Some("tok"), "HTTPS_PROXY=http://x ");
+        let s = build_download_script(
+            DEST,
+            URL,
+            Some("deadbeef"),
+            Some("tok"),
+            "HTTPS_PROXY=http://x ",
+        );
         assert!(
             !s.contains("MANGOSTEEN_DOWNLOAD_EOF"),
             "脚本正文不能含 heredoc 定界符：\n{s}"
@@ -3113,7 +3185,10 @@ mod download_script_tests {
         let s = build_download_script(DEST, URL, Some("deadbeef1234"), None, "");
         assert!(s.contains("CANDIDATES=("), "缺少候选源数组");
         assert!(s.contains(URL), "主源缺失");
-        assert!(s.contains("https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/"), "备用源缺失");
+        assert!(
+            s.contains("https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/"),
+            "备用源缺失"
+        );
         assert!(s.contains("aria2c -x16 -s16"), "aria2c 多连接下载缺失");
         assert!(s.contains("curl -fL -C -"), "curl 兜底缺失");
         // SHA256 校验块：双工具容错（sha256sum 优先，shasum 回退，都没有则跳过）
@@ -3121,9 +3196,15 @@ mod download_script_tests {
         assert!(s.contains("shasum -a 256"), "shasum 回退缺失");
         assert!(s.contains("SHA256 MISMATCH"), "SHA256 失败提示缺失");
         assert!(s.contains(".download.ok"), "成功标记缺失");
-        assert!(s.contains("grep -qE '<!DOCTYPE|<html|<HTML|<Error>'"), "HTML 错误页检测缺失");
+        assert!(
+            s.contains("grep -qE '<!DOCTYPE|<html|<HTML|<Error>'"),
+            "HTML 错误页检测缺失"
+        );
         // 脚本内不应用 set -e：下载器失败后要继续切换源 / 走 curl，不能中途退出
-        assert!(!s.contains("set -e"), "不能用 set -e，否则下载失败会直接退出");
+        assert!(
+            !s.contains("set -e"),
+            "不能用 set -e，否则下载失败会直接退出"
+        );
         assert!(s.contains("set -u"), "应用 set -u 捕获未定义变量");
         // 主源顺序：hf-mirror 必须排在 huggingface.co 之前
         let m = s.find(URL).expect("主源");
@@ -3135,14 +3216,24 @@ mod download_script_tests {
     #[test]
     fn script_sha256_block_is_optional_and_verbatim() {
         let without = build_download_script(DEST, URL, None, None, "");
-        assert!(!without.contains("sha256sum"), "无 sha 时不应注入校验：\n{without}");
-        assert!(!without.contains("SHA256 MISMATCH"), "无 sha 时不应有 MISMATCH 提示");
+        assert!(
+            !without.contains("sha256sum"),
+            "无 sha 时不应注入校验：\n{without}"
+        );
+        assert!(
+            !without.contains("SHA256 MISMATCH"),
+            "无 sha 时不应有 MISMATCH 提示"
+        );
 
         let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let with = build_download_script(DEST, URL, Some(sha), None, "");
         assert!(with.contains("sha256sum"), "有 sha 时应注入校验");
         // 校验块里两处 sha（expected 比对 + 日志）都必须是原值
-        assert_eq!(with.matches(sha).count(), 2, "校验块应出现两次期望 sha：\n{with}");
+        assert_eq!(
+            with.matches(sha).count(),
+            2,
+            "校验块应出现两次期望 sha：\n{with}"
+        );
     }
 
     /// 选源语义：探测只做可达性过滤，**不按延迟重排**——主源保持第一。
@@ -3154,15 +3245,27 @@ mod download_script_tests {
         let s = build_download_script(DEST, URL, None, None, "");
         // 可达源按探测顺序（即候选顺序）追加
         assert!(s.contains("REACHABLE+=(\"$cand\")"), "应按原顺序收集可达源");
-        assert!(s.contains("REACHABLE=(\"${CANDIDATES[@]}\")"), "全部不可达时应回退全部候选");
+        assert!(
+            s.contains("REACHABLE=(\"${CANDIDATES[@]}\")"),
+            "全部不可达时应回退全部候选"
+        );
         // 不存在按耗时比较的逻辑
         assert!(!s.contains("BEST_TIME"), "不应按延迟排序选源");
         // aria2c / curl 都是逐源循环，失败后 "trying next source"
         assert!(s.contains("for u in \"${REACHABLE[@]}\"; do"), "应逐源尝试");
-        assert!(s.contains("aria2c exit $rc from $u, trying next source"), "{s}");
-        assert!(s.contains("curl exit $rc from $u, trying next source"), "{s}");
+        assert!(
+            s.contains("aria2c exit $rc from $u, trying next source"),
+            "{s}"
+        );
+        assert!(
+            s.contains("curl exit $rc from $u, trying next source"),
+            "{s}"
+        );
         // aria2c 的输出不再被吞掉，403 之类的原因要留在日志里
-        assert!(!s.contains("-o {file_name} \"$u\" 2>/dev/null"), "aria2c 输出不应被 2>/dev/null 吞掉");
+        assert!(
+            !s.contains("-o {file_name} \"$u\" 2>/dev/null"),
+            "aria2c 输出不应被 2>/dev/null 吞掉"
+        );
     }
 
     /// 带 token 与代理时，两者都必须正确注入到探测与下载命令。
@@ -3179,7 +3282,10 @@ mod download_script_tests {
         assert!(s.contains("export HTTPS_PROXY=http://p:3128"), "{s}");
         assert!(s.contains("export NO_PROXY=localhost"), "{s}");
         // token 以单引号字面量注入 aria2c 与 curl
-        assert!(s.contains("--header 'Authorization: Bearer hf_abc123'"), "{s}");
+        assert!(
+            s.contains("--header 'Authorization: Bearer hf_abc123'"),
+            "{s}"
+        );
         // token 至少出现在探测和下载两处
         assert!(
             s.matches("Authorization: Bearer hf_abc123").count() >= 3,
@@ -3302,14 +3408,21 @@ mod download_script_tests {
         let _ = std::fs::remove_dir_all(&base);
 
         assert_eq!(code, Some(0), "脚本应成功退出：\n{log}");
-        assert_eq!(got.as_deref(), Some(body.as_slice()), "下载内容应与服务端一致");
+        assert_eq!(
+            got.as_deref(),
+            Some(body.as_slice()),
+            "下载内容应与服务端一致"
+        );
         assert_eq!(
             ok.as_deref().map(str::trim),
             Some(body.len().to_string().as_str()),
             "标记内容应为文件字节数"
         );
         assert!(log.contains("reachable"), "应打印可达性探测结果：\n{log}");
-        assert!(log.contains("curl resume from"), "本机无 aria2c，应走 curl 兜底：\n{log}");
+        assert!(
+            log.contains("curl resume from"),
+            "本机无 aria2c，应走 curl 兜底：\n{log}"
+        );
     }
 
     /// 本机是否有可用的 sha256 校验工具（sha256sum 或 shasum）。没有则 e2e 校验测试跳过。
@@ -3333,7 +3446,10 @@ mod download_script_tests {
         // 优先 sha256sum（Linux），回退 shasum（macOS）
         for (prog, args) in [
             ("sha256sum", vec!["-".to_string()]),
-            ("shasum", vec!["-a".to_string(), "256".to_string(), "-".to_string()]),
+            (
+                "shasum",
+                vec!["-a".to_string(), "256".to_string(), "-".to_string()],
+            ),
         ] {
             if let Ok(mut c) = std::process::Command::new(prog)
                 .args(&args)
@@ -3449,7 +3565,10 @@ mod download_script_tests {
         let _ = std::fs::remove_dir_all(&base);
 
         assert_eq!(code, Some(0), "脚本应成功退出：\n{log}");
-        assert!(log.contains("HTML error page"), "应识别并报告 HTML 残留：\n{log}");
+        assert!(
+            log.contains("HTML error page"),
+            "应识别并报告 HTML 残留：\n{log}"
+        );
         assert_eq!(
             got.as_deref(),
             Some(body.as_slice()),
@@ -3472,13 +3591,8 @@ mod download_script_tests {
         let url_a = format!("http://127.0.0.1:{port_a}/model.gguf");
         let url_b = format!("http://127.0.0.1:{port_b}/model.gguf");
 
-        let script = build_download_script_for(
-            &dest,
-            &[url_a.clone(), url_b.clone()],
-            None,
-            None,
-            "",
-        );
+        let script =
+            build_download_script_for(&dest, &[url_a.clone(), url_b.clone()], None, None, "");
         let (code, log, _) = run_script(&script);
         let got = std::fs::read(&dest).ok();
         let ok = std::fs::read_to_string(format!("{dest}.download.ok")).ok();
@@ -3491,13 +3605,27 @@ mod download_script_tests {
             .filter(|l| l.contains("reachable ("))
             .map(|l| l.contains(&url_a))
             .collect::<Vec<_>>();
-        assert_eq!(ordered.first(), Some(&true), "源 A 必须排在源 B 之前：\n{log}");
+        assert_eq!(
+            ordered.first(),
+            Some(&true),
+            "源 A 必须排在源 B 之前：\n{log}"
+        );
         assert_eq!(ordered.len(), 2, "两个源都应被判为可达：\n{log}");
         // A 被拒 → 明确记录 → 切到 B
         assert!(log.contains("trying next source"), "应记录切源：\n{log}");
-        assert!(log.contains(&format!("curl resume from: {url_b}")), "应在源 B 上重试：\n{log}");
-        assert_eq!(got.as_deref(), Some(body.as_slice()), "最终内容必须来自源 B");
-        assert_eq!(ok.as_deref().map(str::trim), Some(body.len().to_string().as_str()));
+        assert!(
+            log.contains(&format!("curl resume from: {url_b}")),
+            "应在源 B 上重试：\n{log}"
+        );
+        assert_eq!(
+            got.as_deref(),
+            Some(body.as_slice()),
+            "最终内容必须来自源 B"
+        );
+        assert_eq!(
+            ok.as_deref().map(str::trim),
+            Some(body.len().to_string().as_str())
+        );
     }
 
     /// 所有源都拒绝下载：非零退出，不写成功标记，不留下半截文件被误判完成。
@@ -3537,7 +3665,10 @@ mod download_script_tests {
         let _ = std::fs::remove_dir_all(&base);
 
         assert_ne!(code, Some(0), "不可达时必须非零退出：\n{log}");
-        assert!(log.contains("all candidates unreachable"), "应报告探测失败：\n{log}");
+        assert!(
+            log.contains("all candidates unreachable"),
+            "应报告探测失败：\n{log}"
+        );
         assert!(!ok_exists, "失败时绝不能写成功标记");
     }
 }

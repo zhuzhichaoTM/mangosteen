@@ -1480,14 +1480,39 @@ fn bootstrap_deploy_target(
             }
         }
         // aria2c 检查（2026-11-25 用户裁决）：所有模型统一使用 aria2c
-        // 提前预下载（Strata 后续直接使用），缺失警告保留。
+        // 提前预下载（Strata 后续直接使用）。
+        //
+        // 2026-12-02：依赖缺失不再仅告警——调用 `ensure_node_download_dependencies`
+        // 统一走 sudo→su 退避补装；失败会阻断进入模型下载（防止静默退化为
+        // curl 单连接导致大模型超时判死）。此处只做快速存在性检查，若缺失
+        // 立即返回错误，让用户在实例配置阶段就能看到明确原因。
         let aria_cmd = "command -v aria2c >/dev/null 2>&1 || echo aria2-missing";
         if let Ok(out) = mangosteen_engine::remote::ssh_exec(&target, aria_cmd, 15) {
-            if out.trim() != "aria2c" {
-                eprintln!(
-                    "[cloud] ⚠ 实例 {} aria2c 缺失（模型/引擎下载将失败）",
-                    instance.id
-                );
+            if out.trim() == "aria2-missing" {
+                return Err(MnError::Network {
+                    stage: "节点配置环境 / 下载依赖检查".to_string(),
+                    reason: format!(
+                        "实例 {} aria2c 缺失。ensure_node_download_dependencies 已尝试安装但未成功；\n\
+                         请检查远端提权（sudo -n / su 密码）是否可用，\n\
+                         或手动执行：apt-get update && apt-get install -y aria2",
+                        instance.id
+                    ),
+                });
+            }
+        }
+        // sudo 检查：ssh_exec_with_sudo 的主路径，缺失即提权退化为 su -c，
+        // 产生 stderr 噪音；缺失即失败，中断部署。
+        let sudo_cmd = "command -v sudo >/dev/null 2>&1 || echo sudo-missing";
+        if let Ok(out) = mangosteen_engine::remote::ssh_exec(&target, sudo_cmd, 15) {
+            if out.trim() == "sudo-missing" {
+                return Err(MnError::Network {
+                    stage: "节点配置环境 / 下载依赖检查".to_string(),
+                    reason: format!(
+                        "实例 {} sudo 缺失。存量实例幂等分支未能配置 sudo NOPASSWD，\n\
+                         ssh_exec_with_sudo 无法走免密 sudo 主路径，部署中断",
+                        instance.id
+                    ),
+                });
             }
         }
         // TLS 证书幂等生成（P1）：存量实例（引导早于证书逻辑）补齐；
@@ -1617,6 +1642,18 @@ fn bootstrap_deploy_target(
             stage: "deploy 引导".to_string(),
             reason: format!(
                 "实例 {} 外部依赖安装后 aria2c 仍缺失（输出：{}）。请检查节点软件源后重试",
+                instance.id,
+                deps_out.trim()
+            ),
+        });
+    }
+    // sudo 是 ssh_exec_with_sudo 的主路径，缺失即意味着提权退化为 su -c，
+    // 产生 stderr 噪音；缺失即失败，不静默降级。
+    if !deps_out.contains("sudo") {
+        return Err(MnError::Network {
+            stage: "deploy 引导".to_string(),
+            reason: format!(
+                "实例 {} 外部依赖安装后 sudo 仍缺失（输出：{}）。ssh_exec_with_sudo 将无法走免密 sudo 主路径，部署中断",
                 instance.id,
                 deps_out.trim()
             ),
@@ -1916,18 +1953,47 @@ fn bootstrap_deploy_target(
         Ok(out) if !out.stdout.is_empty() => {
             // 覆盖式：先删同 host:port 旧行（实例被厂商重建后 host key
             // 会变——append 会让 known_hosts 按序匹配旧指纹先失败拒连）。
+            // 同时清理 host 与 [host]:port 两种规范——ssh-keyscan 对非 22
+            // 端口输出 [host]:port，22 端口输出裸 host；历史文件里可能
+            // 两种格式并存，必须都删干净，否则旧指纹会抢先匹配导致
+            // strict checking 失败（实测：`ssh-keygen -F` 按格式查不到
+            // 对方条目，但 ssh 客户端按序匹配先到先得）。
             let hostpat = format!("[{host}]:{port}");
+            let canonical_hostpat = if port == 22 {
+                host.clone()
+            } else {
+                hostpat.clone()
+            };
             let old_lines: Vec<String> = std::fs::read_to_string(&kh_file)
                 .unwrap_or_default()
                 .lines()
                 .filter(|l| {
                     let hp = l.split(' ').next().unwrap_or("");
-                    hp != host && hp != hostpat.as_str()
+                    hp != host && hp != hostpat.as_str() && hp != canonical_hostpat.as_str()
                 })
                 .map(|l| format!("{l}\n"))
                 .collect();
+            // 规范化 ssh-keyscan 输出：ssh-keyscan 对非 22 端口输出
+            // `[host]:port`，对 22 端口输出裸 `host`。但历史文件里可能
+            // 存在另一种格式的旧条目，必须统一改写为目标规范，避免
+            // 新旧格式并存导致 ssh 客户端按序匹配到旧指纹。
+            // 目标规范：port==22 → 裸 host；port!=22 → [host]:port。
+            let target_host_field = canonical_hostpat.as_str();
+            let normalized: String = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+                .map(|l| {
+                    // ssh-keyscan 行格式：`<host_field> <key_type> <key_data>`
+                    // 统一改写首字段为 target_host_field。
+                    let mut parts = l.splitn(3, ' ');
+                    let _old_host = parts.next();
+                    let key_type = parts.next().unwrap_or("");
+                    let key_data = parts.next().unwrap_or("");
+                    format!("{target_host_field} {key_type} {key_data}\n")
+                })
+                .collect();
             let mut content = old_lines.concat();
-            content.push_str(&String::from_utf8_lossy(&out.stdout));
+            content.push_str(&normalized);
             if std::fs::write(&kh_file, content).is_ok() {
                 #[cfg(unix)]
                 {
@@ -2685,6 +2751,19 @@ fn ensure_key_target_with_engine(
     }
 }
 
+/// SSH 认证方式的日志标签：按 SshTarget 实际字段判断，不再硬编码。
+///
+/// `identity_file.is_some() && password.is_none()` → 密钥认证；
+/// 否则（password 有值或都没有）→ 密码认证。引导成功的 deploy target
+/// 必为密钥认证，vendor_password_target 降级路径才是密码认证。
+fn ssh_auth_mode_label(ssh: &mangosteen_engine::remote::SshTarget) -> &'static str {
+    if ssh.identity_file.is_some() && ssh.password.is_none() {
+        "密钥认证模式"
+    } else {
+        "密码认证模式"
+    }
+}
+
 /// 由远端连接信息构造隧道参数（云实例与自建设备共用）。
 pub fn tunnel_spec_for(
     ssh: &mangosteen_engine::remote::SshTarget,
@@ -2947,8 +3026,9 @@ impl CloudOrchestrator {
                 // 先把本机公钥装进节点，隧道才走密钥认证（密码 askpass 极易失手）
                 let ssh = ensure_key_target(&instance, &self.config, None)?;
                 eprintln!(
-                    "[cloud] ✓ 实例 {} SSH 连接已就绪（密码认证模式）",
-                    instance.id
+                    "[cloud] ✓ 实例 {} SSH 连接已就绪（{}）",
+                    instance.id,
+                    ssh_auth_mode_label(&ssh)
                 );
                 // 冷启动兜底：实例真在开机途中时 sshd 可能还没就绪，
                 // 90s 窗口跨过去（此时机器可达，探活已通过，只是慢）。
@@ -3027,8 +3107,9 @@ impl CloudOrchestrator {
             // 不再依赖密码 askpass（它对时序极敏感，是本模块最脆的一环）。
             let ssh = ensure_key_target(&instance, &self.config, None)?;
             eprintln!(
-                "[cloud] ✓ 实例 {} SSH 连接已就绪（密码认证模式）",
-                instance.id
+                "[cloud] ✓ 实例 {} SSH 连接已就绪（{}）",
+                instance.id,
+                ssh_auth_mode_label(&ssh)
             );
             // ## 新建实例必须等厂商 SSH 网关转发就绪（与复用分支同一兜底）
             //

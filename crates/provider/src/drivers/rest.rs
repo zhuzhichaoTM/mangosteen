@@ -1097,12 +1097,8 @@ mod tests {
         p.auth = AuthStyle::Header {
             name: "X-Api-Key".into(),
         };
-        let d = RestDriver::new(
-            p,
-            Credentials::token("k"),
-            MockTransport::always(200, "{}"),
-        )
-        .unwrap();
+        let d =
+            RestDriver::new(p, Credentials::token("k"), MockTransport::always(200, "{}")).unwrap();
         let r = d.authorize(HttpRequest::get("https://x/y"));
         assert_eq!(r.header("X-Api-Key"), Some("k"));
 

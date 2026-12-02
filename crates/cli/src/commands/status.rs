@@ -225,11 +225,7 @@ fn print_status_help() {
     println!("查看网关与部署状态。");
     println!();
     println!("{}", output::bold("选项"));
-    println!(
-        "  {:<w$}  以 JSON 输出（便于脚本处理）",
-        "--json",
-        w = 22
-    );
+    println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));

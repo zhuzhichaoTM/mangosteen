@@ -465,14 +465,17 @@ pub fn ensure_node_download_dependencies(target: &SshTarget) -> MnResult<String>
             Ok(out.trim().to_string())
         }
         Err(e) => {
-            // sudo 提权失败：记录错误，继续部署（不阻塞）
-            eprintln!(
-                "[node-config] ✗ sudo 提权安装依赖失败（{e}）。缺失依赖：{missing}。\
-                 部署将继续，但若依赖工具缺失可能导致模型/引擎下载失败。"
-            );
-            Ok(format!(
-                "curl wget aria2c unzip tar (install_failed: {missing} missing)"
-            ))
+            // sudo/su 提权失败：依赖缺失会导致后续模型下载静默退化为 curl
+            // 单连接（大模型可能超时判死），必须阻断部署而非继续。
+            return Err(MnError::Network {
+                stage: "节点配置环境 / 下载依赖安装".to_string(),
+                reason: format!(
+                    "远端缺少下载依赖：{missing}。\n\
+                     安装失败：{e}\n\
+                     建议：检查节点 SSH 提权（sudo -n / su 密码）是否可用，\n\
+                     或手动在远端执行：apt-get install -y {missing}"
+                ),
+            });
         }
     }
 }

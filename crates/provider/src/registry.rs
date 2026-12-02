@@ -301,7 +301,6 @@ mod tests {
     use crate::drivers::transport::MockTransport;
     use mangosteen_core::config::SchedulerConfig;
     use std::collections::BTreeMap;
-    
 
     fn base_config() -> Config {
         Config {

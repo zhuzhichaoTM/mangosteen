@@ -571,11 +571,7 @@ fn print_ui_help() {
         "--no-open",
         w = 22
     );
-    println!(
-        "  {:<w$}  前台运行（不守护进程）",
-        "--foreground",
-        w = 22
-    );
+    println!("  {:<w$}  前台运行（不守护进程）", "--foreground", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
@@ -609,11 +605,7 @@ fn print_ui_lifecycle_help() {
         "--no-open",
         w = 22
     );
-    println!(
-        "  {:<w$}  前台运行（不守护进程）",
-        "--foreground",
-        w = 22
-    );
+    println!("  {:<w$}  前台运行（不守护进程）", "--foreground", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));

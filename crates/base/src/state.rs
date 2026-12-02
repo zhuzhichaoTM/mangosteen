@@ -255,7 +255,12 @@ impl StateStore {
     }
 
     /// 写入（原子替换）。
-    pub fn save(&self, state: &StateFile) -> MnResult<()> {
+    ///
+    /// `quiet=true` 时跳过详细日志：供 `upsert` 内部调用，避免
+    /// 「upsert 开始 + save 开始 + save 成功 + upsert 成功」的 4 行重复日志。
+    /// 顶层直接调用 `save`（如 `update_plan`、`set_status`、`set_pid`、`remove`）
+    /// 传 `false`，保留详细日志供运维排障。
+    pub fn save(&self, state: &StateFile, quiet: bool) -> MnResult<()> {
         // P1-b 台账备份（2026-11-19）：部署/停止等状态变更前先快照上一版
         // 到 {state_path}.bak（原子写损坏时可用它恢复）。保留单份最新备份
         // （台账元数据不含密钥；含 api_key 字段但备份同样 600）。
@@ -269,18 +274,22 @@ impl StateStore {
         }
         let text = serde_json::to_string_pretty(state)
             .map_err(|e| MnError::config("state", format!("序列化失败：{e}")))?;
-        eprintln!(
-            "[state] save: path={:?} deployments_count={} text_len={}",
-            self.path,
-            state.deployments.len(),
-            text.len()
-        );
+        if !quiet {
+            eprintln!(
+                "[state] save: path={:?} deployments_count={} text_len={}",
+                self.path,
+                state.deployments.len(),
+                text.len()
+            );
+        }
         // 台账含明文 api_key（CloudPlan::api_key），必须 600 权限。
         // 与 config.toml 一致的 atomic_write_private（含 fsync + rename + 回读校验 + chmod 600）。
         let result = mangosteen_platform::fs::atomic_write_private(&self.path, text.as_bytes());
         match &result {
             Ok(()) => {
-                eprintln!("[state] save: written OK path={:?}", self.path);
+                if !quiet {
+                    eprintln!("[state] save: written OK path={:?}", self.path);
+                }
             }
             Err(e) => {
                 eprintln!(
@@ -318,7 +327,7 @@ impl StateStore {
             self.path,
             state.deployments.len()
         );
-        match self.save(&state) {
+        match self.save(&state, true) {
             Ok(()) => {
                 eprintln!("[state] upsert: saved OK id={} path={:?}", id, self.path);
                 Ok(())
@@ -355,7 +364,7 @@ impl StateStore {
         rec.plan = plan;
         rec.updated_at = mangosteen_core::time::now_unix();
         eprintln!("[state] update_plan: id={} path={:?}", id, self.path);
-        match self.save(&state) {
+        match self.save(&state, false) {
             Ok(()) => {
                 eprintln!(
                     "[state] update_plan: saved OK id={} path={:?}",
@@ -427,7 +436,7 @@ impl StateStore {
             }
         }
         let out = rec.clone();
-        match self.save(&state) {
+        match self.save(&state, false) {
             Ok(()) => {
                 eprintln!(
                     "[state] set_status: saved OK id={id} old={:?} new={:?} path={:?}",
@@ -454,7 +463,7 @@ impl StateStore {
             .ok_or_else(|| MnError::bad_request(format!("部署 `{id}` 未登记")))?;
         rec.pid = Some(pid);
         rec.updated_at = mangosteen_core::time::now_unix();
-        self.save(&state)
+        self.save(&state, false)
     }
 
     /// 删除记录。用于清理已销毁的历史。
@@ -465,7 +474,7 @@ impl StateStore {
         if state.deployments.len() == before {
             return Ok(false);
         }
-        self.save(&state)?;
+        self.save(&state, false)?;
         Ok(true)
     }
 
@@ -476,7 +485,7 @@ impl StateStore {
         state.deployments.retain(|r| !r.status.is_terminal());
         let removed = before - state.deployments.len();
         if removed > 0 {
-            self.save(&state)?;
+            self.save(&state, false)?;
         }
         Ok(removed)
     }
@@ -527,7 +536,7 @@ impl StateStore {
                 "[state] prune_terminal: removed {} records: {:?} path={:?}",
                 removed, removed_records, self.path
             );
-            self.save(&state)?;
+            self.save(&state, false)?;
         }
         Ok(removed)
     }
@@ -549,7 +558,7 @@ impl StateStore {
         });
         let removed = before - state.deployments.len();
         if removed > 0 {
-            self.save(&state)?;
+            self.save(&state, false)?;
         }
         Ok(removed)
     }

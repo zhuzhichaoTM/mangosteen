@@ -446,9 +446,7 @@ pub fn parse_openai_to_anthropic_response(
 ///
 /// 返回 (event_type, data_json)，用于构造 SSE 响应。
 pub fn parse_openai_stream_to_anthropic(chunk: &str, _model_id: &str) -> Vec<(String, String)> {
-    use mangosteen_core::anthropic::{
-        Delta, MessageDelta, MessageStreamEvent, Usage,
-    };
+    use mangosteen_core::anthropic::{Delta, MessageDelta, MessageStreamEvent, Usage};
 
     let mut events = Vec::new();
 

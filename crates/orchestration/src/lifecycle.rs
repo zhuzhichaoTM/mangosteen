@@ -246,11 +246,17 @@ impl Orchestrator {
                 // safety 分支（改动点 2）：探活携带 API Key——启用
                 // --api-key-file 的 llama-server 对 /health 同样鉴权
                 let probe_key = cloud_plan.api_key.as_deref();
-                match mangosteen_engine::remote::wait_http_ready_with_key(
+                // Bug 3 修复：证书钉扎路径传入 wait_http_ready_full。
+                let cacert = cloud_plan
+                    .tls_cert_path
+                    .as_deref()
+                    .map(std::path::Path::new);
+                match mangosteen_engine::remote::wait_http_ready_full(
                     &health,
                     timeout,
                     Duration::from_secs(2),
                     probe_key,
+                    cacert,
                 ) {
                     Ok(_) => {
                         // 健康检查通过，更新台账为 ready
@@ -536,9 +542,9 @@ impl Orchestrator {
                     }
                     // 二次校验同样只作辅助证据：它的 SSH 错误不能推翻
                     // 主操作的成功结论（详见 stop_service_on_self_hosted）。
-                    let still_running2 = plugin.as_ref().is_some_and(|p| {
-                        p.is_running(&target, &workdir, port).unwrap_or(false)
-                    });
+                    let still_running2 = plugin
+                        .as_ref()
+                        .is_some_and(|p| p.is_running(&target, &workdir, port).unwrap_or(false));
                     if still_running2 {
                         let engine_name = record
                             .plan
@@ -1308,7 +1314,7 @@ impl Orchestrator {
             }
             _ => None,
         };
-        self.state.save(&state)?;
+        self.state.save(&state, false)?;
         if let Some((provider, instance_id)) = provider {
             let mut cloud = self.cloud();
             if let Some(o) = cloud.as_mut() {
@@ -1339,7 +1345,7 @@ impl Orchestrator {
         if rec.run_status != next {
             rec.run_status = next;
             rec.updated_at = mangosteen_core::time::now_unix();
-            self.state.save(&state)?;
+            self.state.save(&state, false)?;
         }
         Ok(())
     }
@@ -1625,9 +1631,9 @@ impl Orchestrator {
                     // `?` 直接往外抛——于是「明明停成功了却报失败」，用户重试
                     // 也无法消除。校验是**辅助证据**，它的网络错误不能推翻
                     // 主操作的成功结论，只能降级成一条警告。
-                    let still_running = plugin.as_ref().is_some_and(|p| {
-                        p.is_running(&target, &workdir, port).unwrap_or(false)
-                    });
+                    let still_running = plugin
+                        .as_ref()
+                        .is_some_and(|p| p.is_running(&target, &workdir, port).unwrap_or(false));
                     if still_running {
                         let engine_name = record
                             .plan
@@ -1881,6 +1887,7 @@ impl Orchestrator {
                         sink,
                         cloud_plan.api_key.as_deref(),
                         cloud_plan.engine.engine,
+                        cloud_plan.tls_cert_path.as_deref(),
                     ) {
                         mark_failed(&self.state, &e);
                         return Err(e);
@@ -1958,6 +1965,7 @@ impl Orchestrator {
                     sink,
                     cloud_plan.api_key.as_deref(),
                     cloud_plan.engine.engine,
+                    cloud_plan.tls_cert_path.as_deref(),
                 ) {
                     mark_failed(&self.state, &e);
                     return Err(e);
@@ -1977,6 +1985,7 @@ impl Orchestrator {
         sink: crate::progress::ProgressSink<'_>,
         api_key: Option<&str>,
         engine: mangosteen_core::config::InferenceEngine,
+        tls_cert_path: Option<&str>,
     ) -> MnResult<()> {
         use crate::progress::{DeployStage, StageOutcome};
 
@@ -1985,11 +1994,14 @@ impl Orchestrator {
         let health_path = plugin.map_or("/health", |p| p.capabilities().health_path);
         let health = format!("http://127.0.0.1:{local_port}{health_path}");
         let timeout = Duration::from_secs(self.config().scheduler.launch_timeout_secs);
-        mangosteen_engine::remote::wait_http_ready_with_key(
+        // Bug 3 修复：证书钉扎路径传入 wait_http_ready_full。
+        let cacert = tls_cert_path.map(std::path::Path::new);
+        mangosteen_engine::remote::wait_http_ready_full(
             &health,
             timeout,
             Duration::from_secs(2),
             api_key,
+            cacert,
         )?;
         sink(
             DeployStage::Launching,

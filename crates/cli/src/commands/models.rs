@@ -408,11 +408,7 @@ fn print_models_help() {
     println!("  {:<w$}  列出全部模型的配置模板", "list", w = 12);
     println!("  {:<w$}  新增或更新一个配置模板", "add", w = 12);
     println!("  {:<w$}  删除一个自定义配置模板", "remove", w = 12);
-    println!(
-        "  {:<w$}  显示指定模板的正文和解析摘要",
-        "show",
-        w = 12
-    );
+    println!("  {:<w$}  显示指定模板的正文和解析摘要", "show", w = 12);
     println!();
     println!("{}", output::bold("全局选项"));
     println!("  {:<w$}  指定配置文件", "--config <path>", w = 22);
@@ -445,11 +441,7 @@ fn print_models_add_help() {
     println!("新增或更新一个配置模板。");
     println!();
     println!("{}", output::bold("位置参数"));
-    println!(
-        "  {:<w$}  模型名称（如 qwen3.8-27b）",
-        "<模型>",
-        w = 12
-    );
+    println!("  {:<w$}  模型名称（如 qwen3.8-27b）", "<模型>", w = 12);
     println!();
     println!("{}", output::bold("选项"));
     println!(

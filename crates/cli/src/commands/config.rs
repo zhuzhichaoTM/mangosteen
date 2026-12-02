@@ -294,17 +294,9 @@ fn print_config_help() {
     println!();
     println!("{}", output::bold("全局选项"));
     println!("  {:<w$}  指定配置文件", "--config <path>", w = 22);
-    println!(
-        "  {:<w$}  以 JSON 输出（便于脚本处理）",
-        "--json",
-        w = 22
-    );
+    println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
-    println!(
-        "  {:<w$}  强制覆盖已存在的配置文件",
-        "--force",
-        w = 22
-    );
+    println!("  {:<w$}  强制覆盖已存在的配置文件", "--force", w = 22);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen config show");
@@ -321,11 +313,7 @@ fn print_config_show_help() {
     println!("显示当前完整配置。");
     println!();
     println!("{}", output::bold("选项"));
-    println!(
-        "  {:<w$}  以 JSON 输出（便于脚本处理）",
-        "--json",
-        w = 22
-    );
+    println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
@@ -342,11 +330,7 @@ fn print_config_init_help() {
     println!("初始化默认配置文件。");
     println!();
     println!("{}", output::bold("选项"));
-    println!(
-        "  {:<w$}  强制覆盖已存在的配置文件",
-        "--force",
-        w = 22
-    );
+    println!("  {:<w$}  强制覆盖已存在的配置文件", "--force", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
@@ -363,11 +347,7 @@ fn print_config_path_help() {
     println!("显示配置文件所在路径。");
     println!();
     println!("{}", output::bold("选项"));
-    println!(
-        "  {:<w$}  以 JSON 输出（便于脚本处理）",
-        "--json",
-        w = 22
-    );
+    println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));

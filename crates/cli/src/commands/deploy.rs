@@ -77,11 +77,7 @@ fn print_deploy_help() {
     println!("  {:<w$}  模型 ID 或 GGUF 文件路径", "<模型>", w = 22);
     println!();
     println!("{}", output::bold("选项"));
-    println!(
-        "  {:<w$}  上下文长度（默认 8192）",
-        "--context <N>",
-        w = 22
-    );
+    println!("  {:<w$}  上下文长度（默认 8192）", "--context <N>", w = 22);
     println!(
         "  {:<w$}  GPU 型号（如 V100S、3080TI、P40）",
         "--gpu-model <型号>",
@@ -97,11 +93,7 @@ fn print_deploy_help() {
         "--template <槽位>",
         w = 22
     );
-    println!(
-        "  {:<w$}  指定自定义节点部署",
-        "--device <节点ID>",
-        w = 22
-    );
+    println!("  {:<w$}  指定自定义节点部署", "--device <节点ID>", w = 22);
     println!(
         "  {:<w$}  复用已有实例（不重新创建）；不带 ID 时配合 --gpu-model 自动开机同型号停机实例",
         "--reuse-instance [实例ID]",
@@ -122,11 +114,7 @@ fn print_deploy_help() {
         "--watch",
         w = 22
     );
-    println!(
-        "  {:<w$}  以 JSON 输出（便于脚本处理）",
-        "--json",
-        w = 22
-    );
+    println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
@@ -621,6 +609,26 @@ fn bold(text: &str) -> String {
     output::bold(text)
 }
 
+/// 云端部署的「落位形态」显示：用远端实例 GPU 信息替代本机 assess 结果。
+///
+/// Bug 4 修复：云端部署的 `assessment.placement` 是基于**本机**硬件
+/// 评估的（本机无 GPU → CpuOnly），与实际运行的远端 GPU 完全无关，
+/// 会误导用户以为推理在 CPU 上。云端部署应显示远端实例的 GPU 型号
+/// 与显存，与 `cloud.gpu_model` / `vram_bytes_per_gpu` 对齐。
+fn cloud_placement_label(plan: &mangosteen_core::plan::DeploymentPlan) -> String {
+    match &plan.cloud {
+        Some(c) if !c.gpu_model.trim().is_empty() => {
+            let gib = c.vram_bytes_per_gpu as f64 / (1024.0 * 1024.0 * 1024.0);
+            format!(
+                "云端 GPU：{} × {}（{:.0} GiB 显存）",
+                c.gpu_model, c.gpu_count, gib
+            )
+        }
+        Some(c) if c.device_id.is_some() => "自定义节点（远端 GPU）".to_string(),
+        _ => "云端算力".to_string(),
+    }
+}
+
 /// 打印完整的部署结果（从台账记录）。
 fn print_deploy_result_full(
     record: &mangosteen_base::state::DeploymentRecord,
@@ -636,13 +644,19 @@ fn print_deploy_result_full(
         .local_access_port()
         .map(|p| p.to_string())
         .unwrap_or_else(|| "-".into());
+    // Bug 4 修复：云端部署显示远端 GPU，非本机 assess 的落位形态。
+    let placement_label = if matches!(
+        plan.origin,
+        mangosteen_core::plan::ComputeOrigin::Cloud { .. }
+    ) {
+        cloud_placement_label(plan)
+    } else {
+        plan.assessment.placement.describe(plan.model.n_layers)
+    };
     output::print_kv(&[
         ("部署 ID".into(), plan.id.clone()),
         ("算力来源".into(), plan.origin.label()),
-        (
-            "落位形态".into(),
-            plan.assessment.placement.describe(plan.model.n_layers),
-        ),
+        ("落位形态".into(), placement_label),
         ("上下文".into(), plan.assessment.context_len.to_string()),
         (
             "KV 精度".into(),
@@ -683,13 +697,19 @@ fn print_deploy_result(
         .local_access_port()
         .map(|p| p.to_string())
         .unwrap_or_else(|| "-".into());
+    // Bug 4 修复：云端部署显示远端 GPU，非本机 assess 的落位形态。
+    let placement_label = if matches!(
+        plan.origin,
+        mangosteen_core::plan::ComputeOrigin::Cloud { .. }
+    ) {
+        cloud_placement_label(plan)
+    } else {
+        plan.assessment.placement.describe(plan.model.n_layers)
+    };
     output::print_kv(&[
         ("部署 ID".into(), plan.id.clone()),
         ("算力来源".into(), plan.origin.label()),
-        (
-            "落位形态".into(),
-            plan.assessment.placement.describe(plan.model.n_layers),
-        ),
+        ("落位形态".into(), placement_label),
         ("上下文".into(), plan.assessment.context_len.to_string()),
         (
             "KV 精度".into(),

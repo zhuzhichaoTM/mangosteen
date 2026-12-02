@@ -45,7 +45,6 @@ use mangosteen_core::plan::{CloudPlan, ComputeOrigin, DeploymentPlan, LocalPlan}
 use mangosteen_core::policy::SelectionConstraints;
 use mangosteen_core::{MnError, MnResult};
 
-
 use crate::assess::{Assessor, DeploymentRequest, Evaluated};
 
 /// 决策结果。
@@ -331,11 +330,16 @@ impl Scheduler {
         // 走独立引擎，而既有 llama.cpp 模型不写 engine 字段时保持原行为。
         let plan_engine = deploy_spec.parsed_engine().unwrap_or_default();
 
-        // 资源估算：由引擎插件决定（多态，编排层不再写引擎分支）。
-        // llama.cpp：基于权重+KV 全量公式。
-        // Strata：MoE 三级存储，显存只需专家热缓存，主体在内存与磁盘。
+        // 资源估算：模板 `resource_*_bytes` 优先 → 引擎插件估算 → 默认兜底。
+        //
+        // 模板预编码是「已知事实」（见 ModelDeploySpec.resource_*_bytes 注释）：
+        // 内置模型的显存/内存/磁盘需求在模板里写死，部署横幅、节点选择、
+        // 资源约束判定读同一份数字，不会出现「横幅说 f16、引擎实际 q4_0」
+        // 或「估算器 file_size*2 高估 → 误选 P40 → 启动 OOM」的脱节。
+        //
+        // 用户自定义模板不写这三个字段时为 None，回落到引擎插件估算。
         let engine_plugin = mangosteen_engine::builtin_plugin(plan_engine);
-        let estimate = engine_plugin.map_or_else(
+        let plugin_estimate = engine_plugin.map_or_else(
             || ResourceEstimate {
                 vram_bytes: evaluated.spec.file_size_bytes.saturating_mul(2),
                 memory_bytes: evaluated.assessment.requirement.total_bytes(),
@@ -343,6 +347,18 @@ impl Scheduler {
             },
             |p| p.resource_estimate(&evaluated.spec, ctx, kv, batch),
         );
+        // 模板声明的 resource_*_bytes 覆盖插件估算（逐字段，缺失字段回落插件值）
+        let estimate = ResourceEstimate {
+            vram_bytes: deploy_spec
+                .resource_vram_bytes
+                .unwrap_or(plugin_estimate.vram_bytes),
+            memory_bytes: deploy_spec
+                .resource_memory_bytes
+                .unwrap_or(plugin_estimate.memory_bytes),
+            disk_bytes: deploy_spec
+                .resource_disk_bytes
+                .unwrap_or(plugin_estimate.disk_bytes),
+        };
         let (required_vram, required_memory, required_disk) = (
             estimate.vram_bytes,
             estimate.memory_bytes,
@@ -542,12 +558,10 @@ impl Scheduler {
                 cloud: Some((**plan).clone()),
                 assessment: evaluated.assessment.clone(),
                 created_at: mangosteen_core::time::now_unix(),
-                // 云端方案必须带非空轨迹：记录为何选择远端节点
-                fallback_trail: if trail.is_empty() {
-                    vec!["cloud:unspecified".to_string()]
-                } else {
-                    trail
-                },
+                // 云端方案必须带非空轨迹：记录为何选择远端节点。
+                // 调用方（prepare_cloud）负责在节点选定后把实际云厂商写入 trail，
+                // 这里不再兜底 "cloud:unspecified"，避免掩盖真实厂商。
+                fallback_trail: trail,
             }),
             Decision::Reject { reason } => Err(MnError::InsufficientLocalResource {
                 detail: reason.clone(),
@@ -612,9 +626,7 @@ pub(crate) fn model_file_name(model: &str) -> String {
 mod tests {
     use super::*;
     use crate::assess::ComputeTarget;
-    use mangosteen_core::estimate::{
-        AssessRequest, Assessment, KvCacheType, ResourceRequirement,
-    };
+    use mangosteen_core::estimate::{AssessRequest, Assessment, KvCacheType, ResourceRequirement};
     use mangosteen_core::hardware::{Accelerator, AcceleratorVendor, HardwareProfile, HostProfile};
     use mangosteen_core::model::{ModelSpec, Quantization};
 
@@ -721,15 +733,16 @@ mod tests {
     }
 
     #[test]
-    fn assemble_plan_fills_trail_for_cloud() {
+    fn assemble_plan_keeps_empty_trail_for_cloud() {
+        // 纯云端部署下，fallback_trail 由 prepare_cloud 在节点选定后
+        // 回填实际厂商名；assemble_plan 不再兜底 "cloud:unspecified"。
         let s = scheduler(4, 8);
         let e = evaluated(spec_70b(), &s);
         let d = s
             .decide(&e, &DeploymentRequest::for_model("m").with_context(4096))
             .unwrap();
         let plan = s.assemble_plan("d1", &e, &d, vec![]).unwrap();
-        // 即使传入空轨迹，也必须被补成非空
-        assert!(!plan.fallback_trail.is_empty());
+        assert!(plan.fallback_trail.is_empty());
     }
 
     // ---------------- I3: 本地可行时首选本地 ----------------

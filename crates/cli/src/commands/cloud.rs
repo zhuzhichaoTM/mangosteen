@@ -716,11 +716,7 @@ fn print_cloud_help() {
     println!();
     println!("{}", output::bold("全局选项"));
     println!("  {:<w$}  指定配置文件", "--config <path>", w = 22);
-    println!(
-        "  {:<w$}  以 JSON 输出（便于脚本处理）",
-        "--json",
-        w = 22
-    );
+    println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
@@ -744,11 +740,7 @@ fn print_cloud_instances_help() {
     println!("  {:<w$}  列出云端实例（含已关机）", "list", w = 18);
     println!("  {:<w$}  启动实例", "start", w = 18);
     println!("  {:<w$}  关闭实例", "stop", w = 18);
-    println!(
-        "  {:<w$}  删除实例（需 --yes 确认）",
-        "destroy",
-        w = 18
-    );
+    println!("  {:<w$}  删除实例（需 --yes 确认）", "destroy", w = 18);
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen cloud instances list");
@@ -766,11 +758,7 @@ fn print_cloud_instances_list_help() {
     println!("列出云端实例（含已关机）。");
     println!();
     println!("{}", output::bold("选项"));
-    println!(
-        "  {:<w$}  以 JSON 输出（便于脚本处理）",
-        "--json",
-        w = 22
-    );
+    println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
@@ -795,11 +783,7 @@ fn print_cloud_instances_start_help() {
     println!();
     println!("{}", output::bold("选项"));
     println!("  {:<w$}  指定配置文件", "--config <path>", w = 22);
-    println!(
-        "  {:<w$}  以 JSON 输出（便于脚本处理）",
-        "--json",
-        w = 22
-    );
+    println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
@@ -823,11 +807,7 @@ fn print_cloud_instances_stop_help() {
     println!();
     println!("{}", output::bold("选项"));
     println!("  {:<w$}  指定配置文件", "--config <path>", w = 22);
-    println!(
-        "  {:<w$}  以 JSON 输出（便于脚本处理）",
-        "--json",
-        w = 22
-    );
+    println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
@@ -850,17 +830,9 @@ fn print_cloud_instances_destroy_help() {
     );
     println!();
     println!("{}", output::bold("选项"));
-    println!(
-        "  {:<w$}  免确认直接执行（必须提供）",
-        "--yes",
-        w = 22
-    );
+    println!("  {:<w$}  免确认直接执行（必须提供）", "--yes", w = 22);
     println!("  {:<w$}  指定配置文件", "--config <path>", w = 22);
-    println!(
-        "  {:<w$}  以 JSON 输出（便于脚本处理）",
-        "--json",
-        w = 22
-    );
+    println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
@@ -897,11 +869,7 @@ fn print_cloud_key_help() {
     println!("  {:<w$}  启用该厂商", "--enable", w = 22);
     println!("  {:<w$}  禁用该厂商", "--disable", w = 22);
     println!("  {:<w$}  指定配置文件", "--config <path>", w = 22);
-    println!(
-        "  {:<w$}  以 JSON 输出（便于脚本处理）",
-        "--json",
-        w = 22
-    );
+    println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));
@@ -919,22 +887,14 @@ fn print_cloud_pick_help() {
     println!("智能选点（四维打分：价格、延迟、可用性、硬件）。");
     println!();
     println!("{}", output::bold("选项"));
-    println!(
-        "  {:<w$}  最小显存要求（GB）",
-        "--min-vram <GB>",
-        w = 22
-    );
+    println!("  {:<w$}  最小显存要求（GB）", "--min-vram <GB>", w = 22);
     println!(
         "  {:<w$}  最高价格上限（元/小时）",
         "--max-price <元/小时>",
         w = 22
     );
     println!("  {:<w$}  显示打分明细", "--explain", w = 22);
-    println!(
-        "  {:<w$}  以 JSON 输出（便于脚本处理）",
-        "--json",
-        w = 22
-    );
+    println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!("  {:<w$}  要求库存充足", "--require-stock", w = 22);
     println!("  {:<w$}  不要求库存", "--no-require-stock", w = 22);
@@ -953,16 +913,8 @@ fn print_cloud_cheapest_help() {
     println!("最便宜优先（纯价格序）。");
     println!();
     println!("{}", output::bold("选项"));
-    println!(
-        "  {:<w$}  最小显存要求（GB）",
-        "--min-vram <GB>",
-        w = 22
-    );
-    println!(
-        "  {:<w$}  以 JSON 输出（便于脚本处理）",
-        "--json",
-        w = 22
-    );
+    println!("  {:<w$}  最小显存要求（GB）", "--min-vram <GB>", w = 22);
+    println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!("  {:<w$}  要求库存充足", "--require-stock", w = 22);
     println!("  {:<w$}  不要求库存", "--no-require-stock", w = 22);
@@ -981,11 +933,7 @@ fn print_cloud_providers_help() {
     println!("列出云服务商及其启用状态。");
     println!();
     println!("{}", output::bold("选项"));
-    println!(
-        "  {:<w$}  以 JSON 输出（便于脚本处理）",
-        "--json",
-        w = 22
-    );
+    println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
     println!();
     println!("{}", output::bold("示例"));

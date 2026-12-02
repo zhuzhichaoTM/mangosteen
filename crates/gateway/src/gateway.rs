@@ -294,7 +294,9 @@ fn seed_builtin_templates(cfg: &mut mangosteen_core::config::Config) -> bool {
                     .map(|l| l.trim() == "template: Uncensored")
                     .unwrap_or(false);
                 if existing.contains(legacy_fingerprint) || stale_display {
-                    entry.templates.insert((*slot).to_string(), (*text).to_string());
+                    entry
+                        .templates
+                        .insert((*slot).to_string(), (*text).to_string());
                     changed = true;
                 }
             }

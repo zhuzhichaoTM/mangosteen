@@ -21,6 +21,18 @@ mtmd_batch_max_tokens: 512
 cache_reuse: 256
 jinja: on
 metrics: on
+# P1 资源预编码（2026-12-02）：Qwen3.8-27B-Q4_K_M（~16.8 GB 权重）+ mmproj 多模态投影
+# + ctx 65536 q8_0 KV + CUDA 激活张量。实测需 ≥28 GiB 显存，P40（24 GiB）
+# 跑不动会在 llama-server 启动阶段 cudaMalloc OOM，此处预编码让节点选择器
+# 在下载前就淘汰 P40，直选 V100S（32 GiB）或更大卡型。
+# 显存：权重 16.8 + mmproj ~1 + KV(q8_0,65536) ~0.5 + compute buffer(保守 4) +
+# CUDA/context/激活 ~3 ≈ 27 GiB，取 28 GiB（30064771072 字节）留余量。
+# 内存：权重 mmap + KV 主机侧缓存 + CUDA pinned ≈ 40 GiB。
+# 磁盘：主模型 16.8 + mmproj ~1 + 引擎包 ~1 + 日志/临时 ≈ 35 GiB。
+# 注：模板解析器只认十进制字面量（get_u64 → parse::<u64>），不能写 `28 << 30`。
+resource_vram_bytes: 30064771072
+resource_memory_bytes: 42949672960
+resource_disk_bytes: 37580963840
 speculative:
   type: draft-mtp
   draft_n_max: 2
