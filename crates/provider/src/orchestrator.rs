@@ -4691,4 +4691,98 @@ mod tests {
         // skip_gguf_check 参数为 bool，默认 false（主模型路径）
         let _f2 = download_model_node; // 公开包装，skip=false
     }
+
+    /* ---- 引擎启动失败根因提取（2026-12-02） ---- */
+
+    /// 端口从 `--port <n>` 后取值；缺失或非法回落 8080（llama.cpp 默认）。
+    #[test]
+    fn port_from_launch_args_reads_port_flag() {
+        let args = vec![
+            "--model".to_string(),
+            "/x.gguf".to_string(),
+            "--port".to_string(),
+            "8083".to_string(),
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+        ];
+        assert_eq!(port_from_launch_args(&args), 8083);
+    }
+
+    #[test]
+    fn port_from_launch_args_defaults_to_8080() {
+        // 无 --port：Strata 等引擎可能不传端口，按 llama.cpp 惯例回落
+        let args = vec!["--model".to_string(), "/x.gguf".to_string()];
+        assert_eq!(port_from_launch_args(&args), 8080);
+        // --port 后是非法值也回落
+        let bad = vec![
+            "--port".to_string(),
+            "not-a-number".to_string(),
+        ];
+        assert_eq!(port_from_launch_args(&bad), 8080);
+        // --port 是最后一个参数（无值）也回落
+        let missing = vec!["--port".to_string()];
+        assert_eq!(port_from_launch_args(&missing), 8080);
+    }
+
+    /// CUDA OOM 是最常见启动失败：必须命中 `out of memory`/`cudaMalloc` 关键词。
+    #[test]
+    fn extract_root_cause_finds_cuda_oom() {
+        let diag = "\
+[pid]\n12345\n[listen]\nmissing\n[processes]\nmissing\n[log]\n\
+0.02.758.325 E ggml_backend_cuda_buffer_type_alloc_buffer: allocating 15088.32 MiB on device 0: cudaMalloc failed: out of memory\n\
+0.02.758.349 E ggml_backend_buft_alloc_buffer_n_default: failed to allocate CUDA0 buffer of size 15821250560\n\
+0.04.266.636 E cmn  common_init_: failed to load model\n";
+        let cause = extract_engine_root_cause(diag).expect("必须提取到根因");
+        assert!(
+            cause.contains("out of memory") || cause.contains("cudaMalloc"),
+            "根因应命中 OOM 关键词：{cause}"
+        );
+    }
+
+    /// 参数非法（如 `--spec-type` 拼错）也要能定位到 `invalid argument` 行。
+    #[test]
+    fn extract_root_cause_finds_invalid_argument() {
+        let diag = "main: error: invalid argument: --spec-draft-n-max\nusage: ...";
+        let cause = extract_engine_root_cause(diag).expect("必须提取到根因");
+        assert!(cause.contains("invalid argument"), "{cause}");
+    }
+
+    /// 全是 WARNING/DEPRECATED 噪音时返回 None（调用方退回完整诊断）。
+    #[test]
+    fn extract_root_cause_returns_none_for_noise_only() {
+        let diag = "DEPRECATED: --foo is deprecated\nWARNING: something benign\ninfo: loading model...";
+        assert_eq!(extract_engine_root_cause(diag), None);
+    }
+
+    /// 空诊断 / 只有标题行时返回 None。
+    #[test]
+    fn extract_root_cause_handles_empty() {
+        assert_eq!(extract_engine_root_cause(""), None);
+        assert_eq!(extract_engine_root_cause("[pid]\nmissing\n"), None);
+    }
+
+    /// 超长错误行（CUDA 栈回溯）要截断到 300 字符，避免错误信息爆炸。
+    #[test]
+    fn extract_root_cause_truncates_long_lines() {
+        let long_msg = "out of memory ".to_string() + &"x".repeat(500);
+        let diag = format!("E something: {long_msg}\n");
+        let cause = extract_engine_root_cause(&diag).expect("必须提取到根因");
+        assert!(cause.ends_with('…'), "超长行应以省略号结尾：{cause}");
+        assert!(cause.len() <= 305, "截断后长度应受控：{}", cause.len());
+    }
+
+    /// 多个错误关键词行时取**第一条**（最接近崩溃点的根因）。
+    #[test]
+    fn extract_root_cause_picks_first_match() {
+        let diag = "\
+E ggml_backend_cuda_buffer_type_alloc_buffer: cudaMalloc failed: out of memory\n\
+E llama_model_load: failed to load model\n\
+E srv  server_run_i: exiting due to model loading error\n";
+        let cause = extract_engine_root_cause(diag).unwrap();
+        assert!(
+            cause.contains("cudaMalloc") || cause.contains("out of memory"),
+            "应取第一条错误行：{cause}"
+        );
+        assert!(!cause.contains("server_run_i"), "不应跳到最后一行：{cause}");
+    }
 }
