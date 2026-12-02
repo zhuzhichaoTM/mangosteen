@@ -1274,10 +1274,8 @@ pub fn ssh_exec_with_sudo(target: &SshTarget, cmd: &str, timeout_secs: u64) -> M
     let sudo_n_cmd = format!("sudo -n bash -c {}", shell_quote(cmd));
     match ssh_exec(target, &sudo_n_cmd, timeout_secs) {
         Ok(out) => return Ok(out),
-        Err(e) => {
-            // 区分「无 sudo 权限/无 sudo 命令」与「sudo 存在但需密码」——
-            // 两种都继续尝试后续路径（su / sudo -S），不在此直接返回。
-            let _ = e;
+        Err(_) => {
+            // sudo 不存在或无免密权限，继续尝试 su 提权
         }
     }
 
@@ -1293,7 +1291,7 @@ pub fn ssh_exec_with_sudo(target: &SshTarget, cmd: &str, timeout_secs: u64) -> M
                 if status.success() {
                     return Ok(stdout);
                 }
-                // su 认证失败/命令失败：记录后继续尝试 sudo -S，不直接返回
+                // su 认证失败/命令失败
                 eprintln!(
                     "[ssh] su 提权失败（退出码 {:?}）：{}",
                     status.code(),
@@ -1306,29 +1304,12 @@ pub fn ssh_exec_with_sudo(target: &SshTarget, cmd: &str, timeout_secs: u64) -> M
                 );
             }
             Err(e) => {
-                eprintln!("[ssh] su 提权执行异常，继续尝试 sudo -S：{e}");
+                eprintln!("[ssh] su 提权执行异常：{e}");
             }
         }
     }
 
-    // 第三步：尝试 sudo -S（密码 sudo，兜底）
-    let sudo_s_cmd = format!("sudo -S bash -c {}", shell_quote(cmd));
-    if let Some(password) = priv_pw {
-        // 密码通过 stdin 传递，不出现在 argv
-        match ssh_exec_with_stdin(
-            target,
-            &sudo_s_cmd,
-            password.as_bytes().to_vec(),
-            timeout_secs,
-        ) {
-            Ok(()) => {
-                return ssh_exec(target, &sudo_s_cmd, timeout_secs);
-            }
-            Err(e) => return Err(e),
-        }
-    }
-
-    // 第四步：无密码可用，返回错误
+    // 第三步：无密码可用，返回错误
     Err(MnError::Network {
         stage: "远端执行命令（sudo/su 提权）".to_string(),
         reason:
