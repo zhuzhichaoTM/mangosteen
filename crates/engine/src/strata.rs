@@ -218,8 +218,8 @@ impl EnginePlugin for StrataEngine {
                 "set -e; mkdir -p {wd}/strata-bin {wd}/tmp; \
                  curl -fsSL --retry 3 -o {wd}/tmp/strata-install.sh '{install_url}' && \
                  export PATH=/usr/local/bin:/usr/bin:/bin:$PATH; \
-                 STRATA_BIN_DIR={wd}/strata-bin STRATA_DATA_DIR={wd}/strata-data \
-                   sh {wd}/tmp/strata-install.sh && \
+                  STRATA_BIN_DIR={wd}/strata-bin STRATA_DATA_DIR={wd}/strata-data \
+                    bash {wd}/tmp/strata-install.sh && \
                  test -x {bin}",
                 wd = wd
             ),
