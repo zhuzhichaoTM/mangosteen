@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = CompshareClient::new(
         mangosteen_provider::compshare::DEFAULT_ENDPOINT,
         credential,
-        CurlTransport::new(30),
+        CurlTransport::with_body_via_stdin(30),
         "",
         "",
     )?;
@@ -108,7 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 env("COMPSHARE_PUBLIC_KEY").unwrap_or_default(),
                 env("COMPSHARE_PRIVATE_KEY").unwrap_or_default(),
             )?,
-            CurlTransport::new(30),
+            CurlTransport::with_body_via_stdin(30),
             &z.region,
             &z.zone,
         )?;

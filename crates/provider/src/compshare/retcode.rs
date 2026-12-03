@@ -41,6 +41,8 @@ pub enum ApiFailure {
     AuthFailed,
     /// 参数非法
     InvalidParameter,
+    /// 未支付订单（厂商码 8919）
+    UnpaidOrder,
     /// 未归类
     Other,
 }
@@ -80,6 +82,9 @@ impl ApiFailure {
                 "鉴权失败。请检查 PublicKey / PrivateKey 是否正确，以及密钥是否已启用。"
             }
             ApiFailure::InvalidParameter => "请求参数被厂商拒绝，请检查规格/镜像/磁盘配置。",
+            ApiFailure::UnpaidOrder => {
+                "存在未支付订单，厂商侧拒绝启动。请到优云智算控制台「订单管理」支付后重试。"
+            }
             ApiFailure::Other => "",
         }
     }
@@ -101,6 +106,8 @@ pub mod codes {
     pub const NOT_VERIFIED: i64 = 226_606;
     /// 服务异常
     pub const SERVICE_ERROR: i64 = 8_433;
+    /// 存在未支付订单
+    pub const UNPAID_ORDER: i64 = 8_919;
 }
 
 /// 归类一个厂商返回码。
@@ -115,6 +122,7 @@ pub fn classify(ret_code: i64, message: &str) -> ApiFailure {
         codes::RESOURCE_NOT_ENOUGH => return ApiFailure::ResourceNotEnough,
         codes::NOT_VERIFIED => return ApiFailure::NotVerified,
         codes::SERVICE_ERROR => return ApiFailure::ServiceError,
+        codes::UNPAID_ORDER => return ApiFailure::UnpaidOrder,
         _ => {}
     }
 
@@ -187,6 +195,7 @@ mod tests {
         assert_eq!(classify(226_604, ""), ApiFailure::ResourceNotEnough);
         assert_eq!(classify(226_606, ""), ApiFailure::NotVerified);
         assert_eq!(classify(8_433, ""), ApiFailure::ServiceError);
+        assert_eq!(classify(8_919, ""), ApiFailure::UnpaidOrder);
     }
 
     #[test]
@@ -219,6 +228,7 @@ mod tests {
         assert!(!ApiFailure::NotVerified.is_worth_retry());
         assert!(!ApiFailure::AuthFailed.is_worth_retry());
         assert!(!ApiFailure::ImageIncompatible.is_worth_retry());
+        assert!(!ApiFailure::UnpaidOrder.is_worth_retry());
     }
 
     #[test]
@@ -233,6 +243,7 @@ mod tests {
             ApiFailure::ServiceError,
             ApiFailure::AuthFailed,
             ApiFailure::InvalidParameter,
+            ApiFailure::UnpaidOrder,
         ] {
             assert!(!k.hint().is_empty(), "{k:?} 缺少提示");
         }

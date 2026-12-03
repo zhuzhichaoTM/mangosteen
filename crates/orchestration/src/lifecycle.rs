@@ -80,39 +80,11 @@ impl Orchestrator {
                 // 不应随 UI 重启而改变。CLI 和 UI 共用同一套底层实现，端口分配必须一致。
                 // 例外：若 establish 因端口占用/残留隧道被迫换端口，必须回写台账，
                 // 否则 runprobe 探测旧端口、业务路由也指向旧端口。
-                let local_port = if let Some(target) = self.device_target_for(&cloud_plan) {
-                    let spec = mangosteen_provider::orchestrator::tunnel_spec_for(
-                        &target,
-                        cloud_plan.engine_port,
-                        false,
-                        Some(cloud_plan.local_port),
-                    );
-                    match self.tunnels().establish(&spec, Duration::from_secs(30)) {
-                        Ok(t) => t.local_port,
-                        Err(e) => {
-                            errors.push(format!("{id}：恢复隧道失败：{e}"));
-                            continue;
-                        }
-                    }
-                } else {
-                    let mut cloud = self.cloud();
-                    let Some(orchestrator) = cloud.as_mut() else {
-                        errors.push(format!("{id}：未配置云端能力，无法恢复隧道"));
+                let local_port = match self.establish_tunnel_for(&id, &cloud_plan, provider, instance_id) {
+                    Ok(port) => port,
+                    Err(e) => {
+                        errors.push(format!("{id}：恢复隧道失败：{e}"));
                         continue;
-                    };
-                    match orchestrator.establish_tunnel(provider, instance_id, &cloud_plan) {
-                        Ok(base_url) => {
-                            // 从返回的 base URL 中解析本地端口
-                            base_url
-                                .rsplit(':')
-                                .next()
-                                .and_then(|p| p.trim_end_matches("/v1").parse::<u16>().ok())
-                                .unwrap_or(cloud_plan.local_port)
-                        }
-                        Err(e) => {
-                            errors.push(format!("{id}：恢复隧道失败：{e}"));
-                            continue;
-                        }
                     }
                 };
                 // 回写台账：若 establish 换了端口，台账必须同步
@@ -281,6 +253,65 @@ impl Orchestrator {
         errors
     }
 
+    /// 为单个部署建立 SSH 隧道并回写台账端口。
+    ///
+    /// 供 `restore_deployment_tunnels`（批量恢复）与
+    /// `restore_deployment_tunnel`（单个恢复）共用：
+    /// - 自定义节点走 `tunnels().establish`；
+    /// - 云厂商实例走 `orchestrator.establish_tunnel`；
+    /// - 若 establish 因端口占用/残留隧道被迫换端口，回写台账 `local_port`。
+    ///
+    /// 返回实际监听的本地端口；失败返回 `Err(String)`（调用方自行决定
+    /// 是 push 到 errors 还是直接返回）。
+    fn establish_tunnel_for(
+        &self,
+        id: &str,
+        cloud_plan: &mangosteen_core::plan::CloudPlan,
+        provider: &str,
+        instance_id: &str,
+    ) -> Result<u16, String> {
+        let actual_local_port;
+        if let Some(target) = self.device_target_for(cloud_plan) {
+            let spec = mangosteen_provider::orchestrator::tunnel_spec_for(
+                &target,
+                cloud_plan.engine_port,
+                false,
+                Some(cloud_plan.local_port),
+            );
+            let port = {
+                let mut tunnels = self.tunnels();
+                match tunnels.establish(&spec, Duration::from_secs(30)) {
+                    Ok(t) => t.local_port,
+                    Err(e) => return Err(format!("建立 SSH 隧道失败：{e}")),
+                }
+            };
+            actual_local_port = port;
+        } else {
+            let mut cloud = self.cloud();
+            let Some(orchestrator) = cloud.as_mut() else {
+                return Err("未配置云端能力，无法建立隧道".to_string());
+            };
+            let base = orchestrator
+                .establish_tunnel(provider, instance_id, cloud_plan)
+                .map_err(|e| format!("建立 SSH 隧道失败：{e}"))?;
+            actual_local_port = base
+                .rsplit(':')
+                .next()
+                .and_then(|p| p.trim_end_matches("/v1").parse::<u16>().ok())
+                .unwrap_or(cloud_plan.local_port);
+        }
+        // 回写台账：local_port 必须与隧道实际监听端口一致
+        if actual_local_port != cloud_plan.local_port {
+            if let Ok(Some(mut rec)) = self.state.get(id) {
+                if let Some(c) = rec.plan.cloud.as_mut() {
+                    c.local_port = actual_local_port;
+                }
+                let _ = self.state.update_plan(id, rec.plan);
+            }
+        }
+        Ok(actual_local_port)
+    }
+
     /// 恢复**单个部署**的 SSH 隧道（CLI 部署完成后通知网关调用）。
     ///
     /// ## 与 `restore_deployment_tunnels` 的差异
@@ -320,47 +351,9 @@ impl Orchestrator {
         // establish 若因端口占用/残留隧道被迫换端口，台账必须同步，
         // 否则 runprobe 探测的是旧端口、业务路由也指向旧端口，
         // 表现为「隧道建好了但模型 unactive / 连接被拒」。
-        let actual_local_port;
-        if let Some(target) = self.device_target_for(&cloud_plan) {
-            let spec = mangosteen_provider::orchestrator::tunnel_spec_for(
-                &target,
-                cloud_plan.engine_port,
-                false,
-                Some(cloud_plan.local_port),
-            );
-            // establish 返回 &Tunnel（借用 tunnels 锁），先取端口再放锁
-            let port = {
-                let mut tunnels = self.tunnels();
-                match tunnels.establish(&spec, Duration::from_secs(30)) {
-                    Ok(t) => t.local_port,
-                    Err(e) => return Err(format!("建立 SSH 隧道失败：{e}")),
-                }
-            };
-            actual_local_port = port;
-        } else {
-            let mut cloud = self.cloud();
-            let Some(orchestrator) = cloud.as_mut() else {
-                return Err("未配置云端能力，无法建立隧道".to_string());
-            };
-            let base = orchestrator
-                .establish_tunnel(&provider, instance_id, &cloud_plan)
-                .map_err(|e| format!("建立 SSH 隧道失败：{e}"))?;
-            // establish_tunnel 返回 http://127.0.0.1:{port}/v1，解析实际端口
-            actual_local_port = base
-                .rsplit(':')
-                .next()
-                .and_then(|p| p.trim_end_matches("/v1").parse::<u16>().ok())
-                .unwrap_or(cloud_plan.local_port);
-        }
-        // 回写台账：local_port 必须与隧道实际监听端口一致
-        if actual_local_port != cloud_plan.local_port {
-            if let Ok(Some(mut rec)) = self.state.get(id) {
-                if let Some(c) = rec.plan.cloud.as_mut() {
-                    c.local_port = actual_local_port;
-                }
-                let _ = self.state.update_plan(id, rec.plan);
-            }
-        }
+        // establish_tunnel_for 内部已回写台账 local_port；此处只需确认成功。
+        // 后续探活用 cloud_plan.local_port（已是回写后的值）。
+        self.establish_tunnel_for(id, &cloud_plan, &provider, instance_id)?;
 
         // 主动触发一次运行状态检测（2026-11-25 用户裁决）：
         // 部署完成后 restore-tunnel 只建隧道不探活，runprobe 周期探测
@@ -484,7 +477,8 @@ impl Orchestrator {
         }
 
         // 1) 先停远端推理进程：无论哪种来源，GPU 显存都该释放。
-        //    按模型名精确停（用户要求）；台账缺模型路径时退回端口判据。
+        //    端口与大模型强绑定且全局唯一（2026-12-02 用户裁决）：
+        //    统一按 engine_port 精确停止，不再按模型名模糊匹配。
         if let Some(c) = cloud.as_ref() {
             match self.device_target_for(c) {
                 Some(target) => {
@@ -498,7 +492,7 @@ impl Orchestrator {
                             Some(p.to_string())
                         }
                     };
-                    // 引擎感知（2026-11-27 下沉）：统一走 EnginePlugin 插件方法，不再直接调用 llama_cpp 模块
+                    // 引擎感知（2026-11-27 下沉）：统一走 EnginePlugin 插件方法
                     let engine = record
                         .plan
                         .cloud
@@ -506,13 +500,10 @@ impl Orchestrator {
                         .map(|c| c.engine.engine)
                         .unwrap_or_default();
                     let plugin = mangosteen_engine::builtin_plugin(engine);
-                    let stop_res = match plugin.as_ref() {
-                        Some(p) => match model_name.as_deref() {
-                            Some(m) => p.stop_by_model(&target, &workdir, m),
-                            None => p.stop_on_port(&target, &workdir, port),
-                        },
-                        None => Ok(()),
-                    };
+                    let stop_res = plugin
+                        .as_ref()
+                        .map(|p| p.stop_on_port(&target, &workdir, port))
+                        .unwrap_or(Ok(()));
                     if let Err(e) = stop_res {
                         // 停止脚本失败不等于进程还在：SSH 抖动（连接层中断、
                         // 厂商网关限流）可能发生在「已发出 kill、确认命令
@@ -1039,28 +1030,26 @@ impl Orchestrator {
         filter_other_deployments_on_instance(&refs, provider, instance_id, exclude_id)
     }
 
-    /// 共享实例时的统一停止路径：**只按模型名停本部署的推理进程，绝不关机**。
+    /// 共享实例时的统一停止路径：**只按端口停本部署的推理进程，绝不关机**。
     ///
     /// 供 `stop`/`stop_service` 在「实例上还有其他部署或未知进程」时调用。
     /// 失败不致命（实例可能本来就是关机状态，SSH 不可达），记入 warnings
     /// 由调用方决定如何提示。
     ///
-    /// 台账缺少模型路径时**不盲停**：绝不无差别杀全部 llama-server。
+    /// 端口与大模型强绑定且全局唯一（2026-12-02 用户裁决）：
+    /// 直接按 `engine_port` 精确停止，不再按模型名匹配。
     fn stop_shared_instance_service(
         &self,
         provider: &str,
         instance_id: &str,
-        model_name: Option<&str>,
+        engine_port: u16,
         engine: Option<mangosteen_core::config::InferenceEngine>,
         warnings: &mut Vec<String>,
     ) {
-        let Some(model) = model_name else {
-            warnings
-                .push("台账缺少模型文件路径，无法按模型名停止推理进程（拒绝无差别停止）".into());
-            return;
-        };
         if let Some(o) = self.cloud().as_ref() {
-            if let Err(e) = o.stop_service_with_engine(provider, instance_id, model, engine) {
+            if let Err(e) =
+                o.stop_service_on_port_with_engine(provider, instance_id, engine_port, engine)
+            {
                 warnings.push(format!("停止推理进程：{e}"));
             }
         }
@@ -1127,15 +1116,7 @@ impl Orchestrator {
                 // 直接销毁台账即可。
                 if !provider.trim().is_empty() {
                     let cloud_ref = record.plan.cloud.as_ref();
-                    let model_name = cloud_ref
-                        .map(|c| {
-                            c.model_path
-                                .rsplit('/')
-                                .next()
-                                .unwrap_or(&c.model_path)
-                                .to_string()
-                        })
-                        .filter(|m| !m.is_empty());
+                    let engine_port = cloud_ref.map(|c| c.engine_port).unwrap_or(8080);
                     let mut warnings = Vec::new();
 
                     // 1) 台账检查：同实例是否还有其他部署（提示用）
@@ -1186,7 +1167,7 @@ impl Orchestrator {
                         self.stop_shared_instance_service(
                             &provider,
                             instance_id,
-                            model_name.as_deref(),
+                            engine_port,
                             engine,
                             &mut warnings,
                         );
@@ -1410,17 +1391,12 @@ impl Orchestrator {
                 //
                 // power_off 关掉的是整个实例。能否关机只看**引擎端口占用**
                 //（用户策略）：8080/8081 都空闲 → 关机；任一被占 → 只按
-                // 模型名停本部署进程，实例保留（可能有其他模型在推理）。
+                // 端口停本部署进程，实例保留（可能有其他模型在推理）。
+                //
+                // 端口与大模型强绑定且全局唯一（2026-12-02 用户裁决）：
+                // 不再按模型名匹配，直接用 engine_port 精确停止。
                 let cloud_ref = record.plan.cloud.as_ref();
-                let model_name = cloud_ref
-                    .map(|c| {
-                        c.model_path
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(&c.model_path)
-                            .to_string()
-                    })
-                    .filter(|m| !m.is_empty());
+                let engine_port = cloud_ref.map(|c| c.engine_port).unwrap_or(8080);
                 let others = self.other_deployments_on_instance(&provider, instance_id, id);
                 let mut warnings = Vec::new();
                 const ENGINE_PORTS: [u16; 2] = [8080, 8081];
@@ -1434,22 +1410,16 @@ impl Orchestrator {
                 };
                 if !busy_ports.is_empty() {
                     let mut ws = warnings;
-                    // 只按模型名停本部署进程；台账缺模型路径时不盲停
-                    // （绝不无差别杀全部 llama-server，误伤同节点其它模型）
-                    // 引擎感知（2026-11-25）：Strata 走 strata launch --stop
+                    // 只按端口停本部署进程；端口与模型强绑定全局唯一，
+                    // 不会误伤同节点其它模型的进程
                     let engine = record.plan.cloud.as_ref().map(|c| c.engine.engine);
-                    match model_name.as_deref() {
-                        Some(m) => {
-                            if let Err(e) =
-                                o.stop_service_with_engine(&provider, instance_id, m, engine)
-                            {
-                                ws.push(format!("停止推理进程：{e}"));
-                            }
-                        }
-                        None => ws.push(
-                            "台账缺少模型文件路径，无法按模型名停止推理进程（拒绝无差别停止）"
-                                .into(),
-                        ),
+                    if let Err(e) = o.stop_service_on_port_with_engine(
+                        &provider,
+                        instance_id,
+                        engine_port,
+                        engine,
+                    ) {
+                        ws.push(format!("停止推理进程：{e}"));
                     }
                     let mut note = format!(
                         "实例保留（未关机）：引擎端口 {} 仍被占用；如需彻底释放，先停掉占用端口的推理服务",
@@ -1478,20 +1448,16 @@ impl Orchestrator {
                     return Ok(());
                 }
 
-                // 1) 先停推理进程（按模型名精确停，失败不致命——它可能
-                //    本来就没跑）。台账缺模型路径时不盲停：绝不无差别杀
-                //    全部 llama-server。引擎感知（2026-11-25）：多态分发。
+                // 1) 先停推理进程（按端口精确停，失败不致命——它可能
+                //    本来就没跑）。端口与模型强绑定全局唯一。
                 let engine = record.plan.cloud.as_ref().map(|c| c.engine.engine);
-                match model_name.as_deref() {
-                    Some(m) => {
-                        if let Err(e) =
-                            o.stop_service_with_engine(&provider, instance_id, m, engine)
-                        {
-                            warnings.push(format!("停止推理进程：{e}"));
-                        }
-                    }
-                    None => warnings
-                        .push("台账缺少模型文件路径，跳过停止推理进程（拒绝无差别停止）".into()),
+                if let Err(e) = o.stop_service_on_port_with_engine(
+                    &provider,
+                    instance_id,
+                    engine_port,
+                    engine,
+                ) {
+                    warnings.push(format!("停止推理进程：{e}"));
                 }
                 // P0 优化（2026-11-21）：stop_service 保留密文与密钥，
                 // 二次部署跳过下载（.enc 已存在且 sha256 匹配）。安全同上：
@@ -1608,17 +1574,15 @@ impl Orchestrator {
                         .map(|c| c.engine.engine)
                         .unwrap_or_default();
                     let plugin = mangosteen_engine::builtin_plugin(engine);
-                    let stop_res = match plugin.as_ref() {
-                        Some(p) => match model_name.as_deref() {
-                            Some(m) => p.stop_by_model(&target, &workdir, m),
-                            None => p.stop_on_port(&target, &workdir, port),
-                        },
-                        None => Ok(()),
-                    };
+                    // 端口与大模型强绑定且全局唯一：统一按端口停止
+                    let stop_res = plugin
+                        .as_ref()
+                        .map(|p| p.stop_on_port(&target, &workdir, port))
+                        .unwrap_or(Ok(()));
                     stop_res.map_err(|e| MnError::Network {
                         stage: "停止推理进程".to_string(),
                         reason: format!(
-                            "{} 的 llama-server 停止失败：{e}",
+                            "{} 的引擎进程停止失败：{e}",
                             model_name.as_deref().unwrap_or("远端端口模型")
                         ),
                     })?;
@@ -2224,25 +2188,13 @@ impl Orchestrator {
             if id != model_id {
                 continue;
             }
-            // 只停本模型自己的推理进程（按模型名定位，用户要求），
+            // 只停本模型自己的推理进程（按端口定位——端口与模型强绑定且全局唯一），
             // 绝不 pkill 全节点，避免误杀同节点其它模型。
             let mut remote_targets: Vec<mangosteen_engine::remote::SshTarget> = Vec::new();
             if let Some(cloud) = rec.plan.cloud.as_ref() {
                 let port = cloud.engine_port;
-                let model_name = {
-                    let p = cloud
-                        .model_path
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(&cloud.model_path);
-                    if p.is_empty() {
-                        None
-                    } else {
-                        Some(p.to_string())
-                    }
-                };
                 if let Some(target) = self.device_target_for(cloud) {
-                    // 自定义节点：直接 SSH 停进程（按模型名，缺则端口兜底）
+                    // 自定义节点：直接 SSH 停进程（端口与模型强绑定，按端口精确停止）
                     // 引擎感知（2026-11-25）：多态分发到引擎插件
                     let workdir = self.config().cloud.remote_workdir.clone();
                     let engine = rec
@@ -2252,14 +2204,9 @@ impl Orchestrator {
                         .map(|c| c.engine.engine)
                         .unwrap_or_default();
                     match mangosteen_engine::plugin_for(engine) {
-                        Some(p) => match model_name.as_deref() {
-                            Some(m) => {
-                                let _ = p.stop_by_model(&target, &workdir, m);
-                            }
-                            None => {
-                                let _ = p.stop_on_port(&target, &workdir, port);
-                            }
-                        },
+                        Some(p) => {
+                            let _ = p.stop_on_port(&target, &workdir, port);
+                        }
                         None => {
                             // 未注册引擎：保守判断，不执行停止
                         }
@@ -2270,18 +2217,20 @@ impl Orchestrator {
                         provider,
                         instance_id,
                     } = &rec.plan.origin;
-                    // 云厂商实例：走驱动停进程（按模型名，缺则端口兜底），
+                    // 云厂商实例：走驱动停进程（端口与模型强绑定，按端口精确停止），
                     // **不关机**
                     if !provider.trim().is_empty() && !instance_id.trim().is_empty() {
                         if let Some(o) = self.cloud().as_mut() {
-                            match model_name.as_deref() {
-                                Some(m) => {
-                                    let _ = o.stop_service(provider, instance_id, m);
-                                }
-                                None => {
-                                    let _ = o.stop_service_on_port(provider, instance_id, port);
-                                }
-                            }
+                            // 端口全局唯一绑定模型，直接按端口停
+                            let _ = o.stop_service_on_port_with_engine(
+                                provider,
+                                instance_id,
+                                port,
+                                rec.plan
+                                    .cloud
+                                    .as_ref()
+                                    .map(|c| c.engine.engine),
+                            );
                             // 厂商实例：取 SSH 目标用于清理下载残留（失败不阻断）
                             if let Ok(t) = o.service_target(provider, instance_id) {
                                 remote_targets.push(t);

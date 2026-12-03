@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let probe = CompshareClient::new(
         mangosteen_provider::compshare::DEFAULT_ENDPOINT,
         credential.clone(),
-        CurlTransport::new(30),
+        CurlTransport::with_body_via_stdin(30),
         "",
         "",
     )?;
@@ -98,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = CompshareClient::new(
         mangosteen_provider::compshare::DEFAULT_ENDPOINT,
         credential,
-        CurlTransport::new(40),
+        CurlTransport::with_body_via_stdin(40),
         &region,
         &zone,
     )?;

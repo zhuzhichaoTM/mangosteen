@@ -10,7 +10,7 @@ fn main() {
     let client = CompshareClient::new(
         "https://api.compshare.cn".to_string(),
         cred,
-        CurlTransport::new(300),
+        CurlTransport::with_body_via_stdin(300),
         "cn-wlcb",
         "cn-wlcb-01",
     )

@@ -44,7 +44,8 @@ pub struct RegistryBuild {
 /// 使用系统 curl 作为传输后端。
 pub fn build_registry(config: &Config) -> RegistryBuild {
     build_registry_with(config, || {
-        Arc::new(CurlTransport::new(30)) as Arc<dyn Transport + Send + Sync>
+        // body 走 stdin：UCloud 签名参数含私钥派生值，进 argv 会被 `ps` 看到。
+        Arc::new(CurlTransport::with_body_via_stdin(30)) as Arc<dyn Transport + Send + Sync>
     })
 }
 
@@ -260,9 +261,10 @@ pub fn diagnose(config: &Config) -> Vec<String> {
 
         // 优云智算走专用驱动，**没有** REST profile——漏掉这个分流会让诊断
         // 输出「无内置 profile，将被跳过」这种与事实相反的警告。
+        // body 走 stdin：UCloud 签名参数含私钥派生值，进 argv 会被 `ps` 看到。
         if crate::compshare::handles(&pc.driver) {
             let built = build_compshare(name, pc, &|| {
-                Arc::new(CurlTransport::new(30)) as Arc<dyn Transport + Send + Sync>
+                Arc::new(CurlTransport::with_body_via_stdin(30)) as Arc<dyn Transport + Send + Sync>
             });
             if let Err(e) = built {
                 out.push(format!("服务商 `{name}`：{e}"));

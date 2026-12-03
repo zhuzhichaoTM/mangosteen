@@ -193,6 +193,7 @@ dependencies = [
 name = "mangosteen-session"
 version = "0.2.0"
 dependencies = [
+ "mangosteen-base",
  "mangosteen-core",
  "mangosteen-platform",
  "serde",

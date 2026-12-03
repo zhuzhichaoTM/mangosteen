@@ -103,7 +103,7 @@ fn probe_reference_data<T: mangosteen_provider::compshare::Transport>(
                 std::env::var("COMPSHARE_PRIVATE_KEY").unwrap_or_default(),
             )
             .unwrap_or_else(|_| Credential::new("x", "y").expect("非空占位")),
-            CurlTransport::new(30),
+            CurlTransport::with_body_via_stdin(30),
             &probe_region,
             &probe_zone,
         );
@@ -236,7 +236,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = CompshareClient::new(
         mangosteen_provider::compshare::DEFAULT_ENDPOINT,
         credential,
-        CurlTransport::new(30),
+        CurlTransport::with_body_via_stdin(30),
         &region,
         &zone,
     )?;

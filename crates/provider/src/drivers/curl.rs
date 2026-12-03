@@ -37,6 +37,11 @@ pub struct CurlTransport {
     pub timeout_secs: u64,
     /// curl 可执行文件（默认 `curl`）
     pub curl_bin: String,
+    /// 请求体经 stdin 传递（`--data-binary @-`），不落进程参数列表。
+    ///
+    /// 适用于 body 含敏感签名/密钥的厂商（如优云 `Signature` 参数）；
+    /// 默认 `false`（body 走 argv，便于调试），仅在确有敏感数据时开启。
+    pub body_via_stdin: bool,
 }
 
 impl Default for CurlTransport {
@@ -44,15 +49,25 @@ impl Default for CurlTransport {
         Self {
             timeout_secs: 30,
             curl_bin: "curl".to_string(),
+            body_via_stdin: false,
         }
     }
 }
 
 impl CurlTransport {
-    /// 新建。
+    /// 新建（body 走 argv）。
     pub fn new(timeout_secs: u64) -> Self {
         Self {
             timeout_secs,
+            ..Default::default()
+        }
+    }
+
+    /// 新建并强制 body 经 stdin 传递（防敏感参数进 `ps`）。
+    pub fn with_body_via_stdin(timeout_secs: u64) -> Self {
+        Self {
+            timeout_secs,
+            body_via_stdin: true,
             ..Default::default()
         }
     }
@@ -80,7 +95,12 @@ impl CurlTransport {
         ];
         if let Some(body) = &req.body {
             args.push("--data-binary".into());
-            args.push(body.clone());
+            if self.body_via_stdin {
+                // 从 stdin 读请求体：认证参数不进入进程参数列表
+                args.push("@-".into());
+            } else {
+                args.push(body.clone());
+            }
         }
         args.push(req.url.clone());
         args
@@ -144,16 +164,41 @@ impl Transport for CurlTransport {
         let mut cmd = Command::new(&self.curl_bin);
         cmd.args(self.build_args(req));
         cmd.arg("--config").arg(tmp.path());
-        cmd.stdin(Stdio::null());
+        cmd.stdin(if self.body_via_stdin && req.body.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-        let out = cmd.output().map_err(|e| MnError::Network {
+        let mut child = cmd.spawn().map_err(|e| MnError::Network {
             stage: "启动 curl".to_string(),
             reason: format!(
                 "无法执行 `{}`：{e}。Mangosteen 依赖系统 curl 访问云厂商 API。\
                  macOS / Linux 通常自带；Windows 10 1803+ 自带 curl.exe。",
                 self.curl_bin
             ),
+        })?;
+
+        // 写完必须显式 drop stdin，curl 才会读到 EOF 并发出请求
+        if self.body_via_stdin {
+            if let Some(body) = &req.body {
+                let mut stdin = child.stdin.take().ok_or_else(|| MnError::Network {
+                    stage: "写入请求体".to_string(),
+                    reason: "curl 子进程的 stdin 不可用".to_string(),
+                })?;
+                stdin
+                    .write_all(body.as_bytes())
+                    .map_err(|e| MnError::Network {
+                        stage: "写入请求体".to_string(),
+                        reason: format!("管道写入失败：{e}"),
+                    })?;
+            }
+        }
+
+        let out = child.wait_with_output().map_err(|e| MnError::Network {
+            stage: "等待 curl".to_string(),
+            reason: e.to_string(),
         })?;
         drop(tmp);
 
@@ -324,6 +369,27 @@ mod tests {
     }
 
     #[test]
+    fn body_via_stdin_uses_at_dash_and_hides_body() {
+        let t = CurlTransport::with_body_via_stdin(10);
+        let req = HttpRequest::form_post("https://api.compshare.cn", "Signature=secret-value");
+        let args = t.build_args(&req);
+        assert!(args.iter().any(|a| a == "@-"), "{args:?}");
+        assert!(
+            !args.iter().any(|a| a.contains("secret-value")),
+            "请求体内容不得进入进程参数：{args:?}"
+        );
+    }
+
+    #[test]
+    fn body_via_argv_includes_body() {
+        let t = CurlTransport::new(10);
+        let req = HttpRequest::post("https://api/x", "{\"k\":1}");
+        let args = t.build_args(&req);
+        assert!(args.iter().any(|a| a == "{\"k\":1}"));
+        assert!(!args.iter().any(|a| a == "@-"));
+    }
+
+    #[test]
     fn temp_config_is_private_and_cleaned_up() {
         let p;
         {
@@ -346,6 +412,7 @@ mod tests {
         let t = CurlTransport {
             timeout_secs: 5,
             curl_bin: "/nonexistent/curl-xyz".to_string(),
+            body_via_stdin: false,
         };
         let e = t.execute(&HttpRequest::get("https://x/y")).unwrap_err();
         let msg = e.to_string();

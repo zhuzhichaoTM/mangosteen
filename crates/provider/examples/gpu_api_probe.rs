@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = CompshareClient::new(
         DEFAULT_ENDPOINT,
         Credential::new(pk, sk)?,
-        CurlTransport::new(40),
+        CurlTransport::with_body_via_stdin(40),
         cfg.region.clone(),
         cfg.zone.clone(),
     )?;

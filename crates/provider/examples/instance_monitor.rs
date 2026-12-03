@@ -41,8 +41,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let credential = Credential::new(public_key, private_key)?;
     // 地域留空：先不限地域查实例，拿到实例真实地域再查监控。
     // 这正是驱动内部的做法——按配置地域硬查会把「地域不同」误判成「不存在」。
-    let client =
-        CompshareClient::new(DEFAULT_ENDPOINT, credential, CurlTransport::new(30), "", "")?;
+    let client = CompshareClient::new(
+        DEFAULT_ENDPOINT,
+        credential,
+        CurlTransport::with_body_via_stdin(30),
+        "",
+        "",
+    )?;
 
     // ---- 1. 找到要监控的实例 ----
     println!("=== 1. 定位实例（不限地域） ===");

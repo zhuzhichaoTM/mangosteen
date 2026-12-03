@@ -23,7 +23,7 @@
 //! | [`sign`] | UCloud V1 签名与凭证 |
 //! | [`sha1`] | SHA-1 摘要（签名所需，工作区只依赖 sha2） |
 //! | [`params`] | 参数扁平化与表单编码 |
-//! | [`transport`] | HTTP 传输抽象与测试替身 |
+//! | [`transport`] | HTTP 传输抽象的兼容 re-export（实现已合并到 `crate::drivers::curl`） |
 //! | [`model`] | 厂商响应结构（字段名与文档逐字一致） |
 //! | [`mapping`] | 厂商表示 → 领域模型的唯一换算点 |
 //! | [`retcode`] | 返回码语义归类与错误归一化 |
