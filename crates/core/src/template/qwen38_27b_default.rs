@@ -32,6 +32,22 @@ speculative:
 multimodal:
   mmproj: mmproj-BF16.gguf
 alias: qwen3.8-27b
+# ---- 模型规格参数（用于节点选择与评估，去 GGUF 依赖）----
+model_params:
+  params_b: 27.0
+  n_layers: 64
+  n_heads: 32
+  n_kv_heads: 8
+  embedding_dim: 5120
+  vocab_size: 151666
+  native_context: 131072
+  file_size_bytes: 16000000000
+# ---- 节点选择所需资源信息（通用推理预估，不绑定具体推理引擎）----
+# 全量显存驻留：27B Q4_K_M 权重约 16 GiB + KV Cache(q8_0, 65536 ctx) 约 10 GiB；
+# 显存必须 ≥24 GiB，推荐 28 GiB 以上；内存 40 GiB 覆盖权重 mmap + 主机侧 KV。
+resource_vram_bytes: 30064771072
+resource_memory_bytes: 42949672960
+resource_disk_bytes: 42949672960
 "#;
 
 

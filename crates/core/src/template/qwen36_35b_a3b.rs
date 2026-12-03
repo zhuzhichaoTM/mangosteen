@@ -19,10 +19,24 @@ alias: qwen3.6-35b-a3b
 #   - 推荐 3090 24GB / V100S 32GB 节点（三级存储要求 32GB+ 内存、80GB+ SSD）
 #   - 相比 Qwen3.8-Flash-Next 125B（83.6GB）更小，适合显存/磁盘受限的节点
 #   - API Key 由网关任务级下发（Authorization: Bearer），不裸暴露端口
-# 注：Strata 引擎自管模型存储（--data-dir）。
-# Mangosteen 远端下载链路把 GGUF 下到 {workdir}/models/qwen36/ud-q4_k_xl/，
-# 启动时 --data-dir 指向 workdir 根，Strata 发现同量化文件时直接复用，
-# 未命中则由 strata launch 自行从 HF/ModelScope 拉取。
+# GGUF 模型文件下载到 {workdir}/models/qwen36/ud-q4_k_xl/，
+# 启动时以 {workdir} 为根目录，发现同量化文件时直接复用，
+# 未命中则自动从 HF/ModelScope 拉取。
+# ---- 模型规格参数（用于节点选择与评估，去 GGUF 依赖）----
+model_params:
+  params_b: 35.0
+  n_layers: 64
+  n_heads: 32
+  n_kv_heads: 8
+  embedding_dim: 5120
+  vocab_size: 151666
+  native_context: 131072
+  file_size_bytes: 20000000000
+# ---- 节点选择所需资源信息（通用推理预估，不绑定具体推理引擎）----
+# 分层加载：显存只需覆盖 KV Cache + 热层，24 GiB 即可；内存覆盖全量权重。
+resource_vram_bytes: 25769803776
+resource_memory_bytes: 34359738368
+resource_disk_bytes: 42949672960
 "#;
 
 
