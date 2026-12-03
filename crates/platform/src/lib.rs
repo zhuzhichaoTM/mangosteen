@@ -28,6 +28,7 @@ pub mod fs;
 pub mod hardware;
 pub mod json_store;
 pub mod paths;
+pub mod privacy;
 pub mod process;
 pub mod resmon;
 pub mod ssh;
