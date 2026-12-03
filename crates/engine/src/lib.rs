@@ -41,7 +41,6 @@ pub mod strata;
 
 pub use llama_cpp::{llama_cpp_args, EngineStatus, LlamaCppEngine};
 pub use plugin::{plugin_for, EnginePlugin, EngineRegistry};
-pub use remote::DeviceRuntime;
 pub use strata::StrataEngine;
 
 // ============================================================ Ollama

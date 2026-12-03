@@ -479,21 +479,24 @@ fn c7_provider_does_not_run_models() {
     }
 }
 
-/// C7b：`DeviceRuntime` 必须同时覆盖本地与远端目标。
+/// C7b：`EnginePlugin` 是引擎抽象的唯一契约。
+///
+/// 2026-12-02 重构：废弃 `DeviceRuntime`（本地/远端双 trait 并存），
+/// 统一为 `EnginePlugin`（plugin.rs），引擎进程管理由各插件自实现。
 #[test]
-fn c7_device_runtime_covers_local_and_remote() {
+fn c7_engine_plugin_is_the_only_runtime_contract() {
     let src: String = crate_sources("mangosteen-engine")
         .into_iter()
         .map(|(_, s)| s)
         .collect();
     let code = strip_comments_and_strings(&src);
     assert!(
-        code.contains("pub trait DeviceRuntime"),
-        "C7 违反：device 缺少统一设备运行时契约（DeviceRuntime）"
+        code.contains("pub trait EnginePlugin"),
+        "C7 违反：device 缺少统一引擎契约（EnginePlugin）"
     );
     assert!(
-        code.contains("enum DeviceTarget") && code.contains("Remote"),
-        "C7 违反：DeviceTarget 必须覆盖本地与远端目标"
+        !code.contains("pub trait DeviceRuntime"),
+        "C7 违反：DeviceRuntime 已废弃，不得再存在"
     );
 }
 

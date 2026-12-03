@@ -424,7 +424,17 @@ impl EnginePlugin for StrataEngine {
     }
 
     /// 停止：`strata launch --stop`，失败回落进程名/pid 清理。
+    ///
+    /// Strata 的 `--stop` 是全局语义（同节点只跑一个 Strata 实例），
+    /// 与 `stop_on_port` 等价——端口已由 `--access local` + `--port`
+    /// 唯一绑定，无需按端口区分。
     fn stop(&self, target: &SshTarget, workdir: &str) -> MnResult<()> {
+        self.stop_on_port(target, workdir, 8080)
+    }
+
+    /// 按端口停止：Strata 同节点单实例，`--stop` 已足够精确。
+    /// `port` 参数保留接口一致性，Strata 内部不强制使用。
+    fn stop_on_port(&self, target: &SshTarget, workdir: &str, _port: u16) -> MnResult<()> {
         let wd = workdir.trim_end_matches('/');
         let strata_bin = format!("{wd}/strata-bin/strata");
         // 先走官方 stop（优雅），再兜底
@@ -436,13 +446,66 @@ impl EnginePlugin for StrataEngine {
             ),
             60,
         );
-        remote::stop_engine_process(target, wd, "strata", Some(&format!("{wd}/strata.pid")))
+        // 兜底：按 pid 文件 + 进程名清理（strata.pid 由启动脚本写入）
+        let script = format!(
+            "PIDS=''; \
+             if [ -f {wd}/strata.pid ]; then P=$(cat {wd}/strata.pid 2>/dev/null); \
+               if [ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null; then PIDS=\"$PIDS $P\"; fi; fi; \
+             for pid in $(pgrep -f 'strata.*launch' 2>/dev/null); do PIDS=\"$PIDS $pid\"; done; \
+             for pid in $(pgrep -f 'strata_control.runtime' 2>/dev/null); do PIDS=\"$PIDS $pid\"; done; \
+             PIDS=$(printf '%s\\n' $PIDS | sort -u); \
+             if [ -z \"$PIDS\" ]; then echo stopped; exit 0; fi; \
+             kill -TERM $PIDS 2>/dev/null || true; sleep 3; \
+             kill -KILL $PIDS 2>/dev/null || true; sleep 1; \
+             STILL=''; for P in $PIDS; do if kill -0 \"$P\" 2>/dev/null; then STILL=\"$STILL $P\"; fi; done; \
+             if [ -n \"$STILL\" ]; then echo \"still-running:$STILL\"; exit 1; fi; \
+             rm -f {wd}/strata.pid 2>/dev/null || true; echo stopped"
+        );
+        let out = remote::ssh_exec(target, &script, 90)?;
+        if out.contains("still-running") {
+            return Err(MnError::Network {
+                stage: "停止 Strata 进程".to_string(),
+                reason: format!("strata 在 TERM 与 KILL 之后仍在运行: {out}"),
+            });
+        }
+        Ok(())
+    }
+
+    /// 启动失败诊断：tail strata.log 末尾 30 行。
+    fn start_diagnostics(
+        &self,
+        target: &SshTarget,
+        workdir: &str,
+        port: u16,
+    ) -> MnResult<String> {
+        let wd = workdir.trim_end_matches('/');
+        let log = format!("{wd}/strata.log");
+        let tail = remote::ssh_exec(
+            target,
+            &format!("tail -30 {log} 2>/dev/null || echo '(日志文件不存在)'"),
+            30,
+        )
+        .unwrap_or_else(|_| "(远端诊断失败)".to_string());
+        Ok(format!(
+            "Strata 未就绪（端口 {port}），远端日志尾部：\n{tail}"
+        ))
     }
 
     fn is_running(&self, target: &SshTarget, workdir: &str, port: u16) -> MnResult<bool> {
         let wd = workdir.trim_end_matches('/');
-        remote::engine_process_running_on_port(target, wd, "strata", port)
-            .or_else(|_| remote::engine_process_running_on_port(target, wd, "strata", 8080))
+        // Strata 三路并集：pid 文件存活 → 进程名匹配 → 端口监听
+        let pid_file = format!("{wd}/strata.pid");
+        let out = remote::ssh_exec(
+            target,
+            &format!(
+                "if [ -f {pid_file} ] && kill -0 $(cat {pid_file}) 2>/dev/null; then echo yes; exit 0; fi; \
+                 if pgrep -f 'strata_control.runtime|serve.server' >/dev/null 2>&1; then echo yes; exit 0; fi; \
+                 if {listen}; then echo yes; else echo no; fi",
+                listen = remote::listening_probe(port)
+            ),
+            60,
+        )?;
+        Ok(out.trim() == "yes")
     }
 
     fn tls_ready(&self, _target: &SshTarget, _workdir: &str) -> bool {

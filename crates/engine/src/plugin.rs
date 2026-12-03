@@ -190,77 +190,50 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
         )))
     }
 
-    /// 停止远端节点上本引擎的进程（保留节点）。
+    /// 停止远端节点上**指定端口**的引擎进程（保留节点）。
     ///
-    /// 默认实现按端口/进程名兜底；引擎有专属停止命令（如
-    /// `strata launch --stop`）时覆写。
-    fn stop(&self, target: &crate::remote::SshTarget, workdir: &str) -> MnResult<()> {
-        let caps = self.capabilities();
-        crate::remote::stop_engine_process(target, workdir, caps.pid_name, None)
-    }
-
-    /// 按模型名停止远端进程（共享实例场景，不误伤同节点其它模型）。
+    /// 端口与大模型强绑定且全局唯一（2026-12-02 用户裁决）：
+    /// 卸载时按 `engine_port` 精确定位进程即可，不需要按模型名
+    /// 模糊匹配——后者在多模型共节点/文件名相似时反而可能误伤。
     ///
-    /// 默认实现退化为 [`Self::stop`]（引擎无法按模型名区分时全量停止，
-    /// 由上层端口占用检查保证不误伤）；能按模型名精确停止的引擎
-    /// （如 llama.cpp 的 `--model <path>` 锚点）覆写此方法。
-    fn stop_by_model(
-        &self,
-        target: &crate::remote::SshTarget,
-        workdir: &str,
-        model_name: &str,
-    ) -> MnResult<()> {
-        let _ = model_name;
-        self.stop(target, workdir)
-    }
-
-    /// 停止指定端口上的引擎进程（端口是共享实例的最终落点）。
-    ///
-    /// 默认实现退化为 [`Self::stop`]；按端口精确停止的引擎覆写。
+    /// 各引擎必须自行实现：llama.cpp 用 pid 文件 + 端口监听三路并集；
+    /// Strata 用 `strata launch --stop` + 进程名兜底。
     fn stop_on_port(
         &self,
         target: &crate::remote::SshTarget,
         workdir: &str,
         port: u16,
-    ) -> MnResult<()> {
-        let _ = port;
-        self.stop(target, workdir)
-    }
+    ) -> MnResult<()>;
 
-    /// 启动失败时的引擎专属诊断（P1 修复，2026-11-25）。
+    /// 停止远端节点上本引擎的全部进程（不带端口约束）。
     ///
-    /// 默认实现返回通用摘要（tail 引擎日志）；有专属诊断的引擎
-    /// （如 llama.cpp 的 pid/日志/端口三件套）覆写此方法。
+    /// 用于「节点级清理」（如卸载整个节点、销毁前清场）场景；
+    /// 单模型卸载主链路走 [`Self::stop_on_port`]。
+    ///
+    /// 各引擎必须自行实现：llama.cpp 全量按 pid 文件 + 进程名清理；
+    /// Strata 用 `strata launch --stop`。
+    fn stop(&self, target: &crate::remote::SshTarget, workdir: &str) -> MnResult<()>;
+
+    /// 启动失败时的引擎专属诊断。
+    ///
+    /// 各引擎必须自行实现：llama.cpp 返回 pid/日志/端口三件套；
+    /// Strata 返回日志尾部。
     fn start_diagnostics(
         &self,
         target: &crate::remote::SshTarget,
         workdir: &str,
         port: u16,
-    ) -> MnResult<String> {
-        let caps = self.capabilities();
-        let log_file = format!("{workdir}/{}.log", caps.pid_name);
-        let tail_out = crate::remote::ssh_exec(
-            target,
-            &format!("tail -30 {log_file} 2>/dev/null || echo '(日志文件不存在)'"),
-            30,
-        )
-        .unwrap_or_else(|_| "(远端诊断失败)".to_string());
-        Ok(format!(
-            "引擎 {} 未就绪（端口 {}），远端日志尾部：\n{}",
-            caps.pid_name, port, tail_out
-        ))
-    }
+    ) -> MnResult<String>;
 
     /// 指定端口上的引擎进程是否仍在运行。
+    ///
+    /// 各引擎必须自行实现：llama.cpp 三路并集判据；Strata 进程名 + 端口监听。
     fn is_running(
         &self,
         target: &crate::remote::SshTarget,
         workdir: &str,
         port: u16,
-    ) -> MnResult<bool> {
-        let caps = self.capabilities();
-        crate::remote::engine_process_running_on_port(target, workdir, caps.pid_name, port)
-    }
+    ) -> MnResult<bool>;
 
     /// TLS 协商（多态，2026-11-23 用户裁决）：调用方传入台账里记录的
     /// `tls` 意图，插件返回该引擎**实际**是否启用 TLS。
