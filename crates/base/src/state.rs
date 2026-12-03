@@ -402,11 +402,12 @@ impl StateStore {
             .find(|r| r.plan.id == id)
             .ok_or_else(|| MnError::bad_request(format!("部署 `{id}` 未登记")))?;
         let old_status = rec.status;
+        // 脱敏（问题4）：error 原文可能含 IP / token / 密码，先脱敏再打日志。
         eprintln!(
             "[state] set_status: id={id} old={:?} new={:?} error={:?} path={:?}",
             old_status,
             next,
-            error,
+            error.as_deref().map(mangosteen_core::privacy::redact_error),
             self.path()
         );
         rec.transition(next)?;
