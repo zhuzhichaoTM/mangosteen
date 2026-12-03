@@ -16,12 +16,13 @@
 //! 「推理进程已就绪」，而不是一个漫长的黑盒等待。
 
 use super::*;
-use crate::progress::{stage_done, stage_done_warn, stage_enter, DeployStage};
+use crate::progress::{stage_done, stage_done_warn, stage_enter, stage_fail, DeployStage};
 use mangosteen_engine::remote::SshTarget;
 use std::process::Command;
 
 use crate::deployment::DeviceTarget;
 use crate::perf::DeployPerfTrace;
+use mangosteen_core::privacy::{redact_error, redact_ip, redact_node, redact_ssh};
 
 impl Orchestrator {
     /// 生成任务级 API Key（safety 分支，改动点 2）。
@@ -294,12 +295,21 @@ impl Orchestrator {
                 sink(
                     DeployStage::Selecting,
                     StageOutcome::Done,
-                    format!("节点创建完成，节点 IP：{}", p.ssh.host),
+                    format!(
+                        "节点创建完成：{}",
+                        redact_node(&p.ssh.host, p.ssh.port)
+                    ),
                 );
                 sink(
                     DeployStage::Configuring,
                     StageOutcome::Done,
-                    format!("节点配置完成：{}@{}:{}", p.ssh.user, p.ssh.host, p.ssh.port),
+                    format!(
+                        "节点配置完成：{}",
+                        redact_ssh(&format!(
+                            "{}@{}:{}",
+                            p.ssh.user, p.ssh.host, p.ssh.port
+                        ))
+                    ),
                 );
                 Ok(PreparedDeployment::Cloud(Box::new(p)))
             }
@@ -506,6 +516,15 @@ impl Orchestrator {
             ));
         }
         let total = manifest.len();
+        stage_enter(
+            sink,
+            DeployStage::Downloading,
+            format!(
+                "准备下载 {} 个文件（主模型 + {} 个辅助模型）",
+                total,
+                cloud_plan.auxiliary_downloads.len()
+            ),
+        );
         // 主模型路径（P2 加密后回写用）：加密后主模型路径变为 .enc，
         // 回写 cloud_plan.model_path，供启动前检查与 launch_config 使用。
         let main_model_path = cloud_plan.model_path.clone();
@@ -722,13 +741,16 @@ impl Orchestrator {
         stage_enter(
             sink,
             DeployStage::Starting,
-            format!("正在连接自建节点 {}:{}", device.ssh.host, device.ssh.port),
+            format!(
+                "正在连接自建节点 {}",
+                redact_node(&device.ssh.host, device.ssh.port)
+            ),
         );
         let ssh = mangosteen_provider::orchestrator::configure_existing_ssh_access(&device.ssh)?;
         stage_done(
             sink,
             DeployStage::Starting,
-            format!("节点 SSH 已就绪：{}", device.ssh.host),
+            format!("节点 SSH 已就绪：{}", redact_node(&device.ssh.host, device.ssh.port)),
         );
 
         let mut cloud_plan = plan
@@ -738,16 +760,15 @@ impl Orchestrator {
 
         // 端口对已在 prepare_inner 统一分配（local_port + engine_port 绑定），
         // 此处不再重新分配，直接使用 cloud_plan 中的值。
-        sink(
-            crate::progress::DeployStage::Selecting,
-            crate::progress::StageOutcome::Done,
-            format!("节点已连接，节点 IP：{}", device.ssh.host),
+        stage_done(
+            sink,
+            DeployStage::Selecting,
+            format!(
+                "节点已连接：{}",
+                redact_node(&device.ssh.host, device.ssh.port)
+            ),
         );
-        sink(
-            crate::progress::DeployStage::Configuring,
-            crate::progress::StageOutcome::Running,
-            "正在配置目标节点的运行环境".to_string(),
-        );
+        stage_enter(sink, DeployStage::Configuring, "正在配置目标节点的运行环境");
         let cfg = self.config();
         // GPU 型号感知由引擎插件内部处理（2026-11-27 下沉）：编排层不再做
         // is_legacy_gpu 判断，只传递 gpu_model 给插件，由插件决定 URL/SHA256。
@@ -757,15 +778,21 @@ impl Orchestrator {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
             .or_else(|| cloud_plan.gpu_model_for_install());
-        mangosteen_provider::orchestrator::configure_node(
+        let engine_url_binding = cfg
+            .cloud
+            .engine_install_url_for_gpu(cloud_plan.engine.engine, gpu_model.as_deref());
+        let engine_url = engine_url_binding.as_deref();
+        if let Err(e) = mangosteen_provider::orchestrator::configure_node(
             &ssh,
             &device.workdir,
             cloud_plan.engine.engine,
-            Some(cfg.cloud.llama_server_url.as_str()),
+            engine_url,
             &cfg.cloud.github_proxy,
             Some(&cfg.cloud.llama_server_sha256),
             gpu_model.as_deref(),
-        )?;
+        ) {
+            return Err(stage_fail(sink, DeployStage::Configuring, e.to_string()));
+        }
         // Installing：引擎二进制已就绪（configure_node 内已完成下载 + test -x）
         stage_enter(
             sink,
@@ -787,22 +814,23 @@ impl Orchestrator {
         // 成功后」统一加固——下载/启动/健康检查期间 root 通道保持可用
         // （失败修复、依赖补装可能需要），部署成功才是真正的加固时机。
         // 节点配置完成后才开始模型下载。
-        sink(
-            crate::progress::DeployStage::Configuring,
-            crate::progress::StageOutcome::Done,
-            format!("节点配置完成：{}", device.ssh.host),
+        stage_done(
+            sink,
+            DeployStage::Configuring,
+            format!(
+                "节点配置完成：{}",
+                redact_node(&device.ssh.host, device.ssh.port)
+            ),
         );
-        sink(
-            crate::progress::DeployStage::Downloading,
-            crate::progress::StageOutcome::Running,
-            "开始在目标节点下载模型".to_string(),
-        );
+        // Downloading 的 enter 由 download_all_node_models 统一发出（此处不再重复 Running）。
         // 预下载模式（全引擎统一）：mangosteen 负责下载 GGUF 到 models/，
         // Strata 启动时复用已下载的文件（文件已存在则秒过）。
         // 引擎自管存储（Strata/Ollama）的文件检查与显存预检在启动阶段跳过
         // （supports_model_path=false），但下载阶段仍走预下载链路，
         // 保证下载进度可见、断点续传可控（2026-11-22 用户裁决）。
-        self.download_all_node_models(&ssh, &mut cloud_plan, progress, sink)?;
+        if let Err(e) = self.download_all_node_models(&ssh, &mut cloud_plan, progress, sink) {
+            return Err(stage_fail(sink, DeployStage::Downloading, e.to_string()));
+        }
 
         // 端口对已在 prepare_inner 统一分配（local_port + engine_port 绑定），
         // 此处不再重新分配，直接使用 cloud_plan 中的值。
@@ -902,16 +930,18 @@ impl Orchestrator {
             .unwrap_or_else(|| "未知 IP".to_string());
         let node_ssh_port = instance.network.ssh_port.unwrap_or(22);
         perf.note(&format!(
-            "实例已 Running: {}:{} · {}",
-            node_ip, node_ssh_port, instance.id
+            "实例已 Running: {} · {}",
+            redact_node(&node_ip, node_ssh_port),
+            instance.id
         ));
         perf.leave("实例创建完成");
         stage_done(
             sink,
             DeployStage::Starting,
             format!(
-                "节点已就绪：{}:{} · 实例 {}",
-                node_ip, node_ssh_port, instance.id
+                "节点已就绪：{} · 实例 {}",
+                redact_node(&node_ip, node_ssh_port),
+                instance.id
             ),
         );
         perf.enter("节点配置(依赖安装+引擎准备)");
@@ -926,20 +956,21 @@ impl Orchestrator {
             .unwrap_or_else(|| "未知 IP".to_string());
         let node_ssh_port = instance.network.ssh_port.unwrap_or(22);
         // provider 已等待实例进入 Running；先把正式 IP 告知 UI，再进行节点配置。
-        sink(
-            crate::progress::DeployStage::Selecting,
-            crate::progress::StageOutcome::Done,
+        stage_done(
+            sink,
+            DeployStage::Selecting,
             format!(
-                "GPU 节点实例已创建并运行：{}:{} · {}",
-                node_ip, node_ssh_port, instance.id
+                "GPU 节点实例已创建并运行：{} · 实例 {}",
+                redact_node(&node_ip, node_ssh_port),
+                instance.id
             ),
         );
-        sink(
-            crate::progress::DeployStage::Configuring,
-            crate::progress::StageOutcome::Running,
+        stage_enter(
+            sink,
+            DeployStage::Configuring,
             format!(
-                "正在配置节点 {}:{}：准备推理框架与运行环境",
-                node_ip, node_ssh_port
+                "正在配置节点 {}：准备推理框架与运行环境",
+                redact_node(&node_ip, node_ssh_port)
             ),
         );
 
@@ -973,50 +1004,21 @@ impl Orchestrator {
                     .to_string_lossy()
                     .to_string(),
             );
-            // Bug 4 修复：`assessed_detail` 用本机 assess 结果（本机无 GPU 时为
-            // 纯 CPU），对云端部署误导。远端实例 GPU 信息已回填，此处追加
-            // 一条明确日志覆盖前文，让用户看到真实远端加速卡型号与显存。
-            let gib = c.vram_bytes_per_gpu as f64 / (1024.0 * 1024.0 * 1024.0);
-            sink(
-                crate::progress::DeployStage::Selecting,
-                crate::progress::StageOutcome::Done,
-                format!(
-                    "云端落位：{} × {}（{:.0} GiB 显存，远端 GPU 推理）",
-                    c.gpu_model, c.gpu_count, gib
-                ),
-            );
+            // 远端 GPU 型号与显存已由 apply_selection（上方）回填进 plan.cloud，
+            // 供节点选择与 UI 读取，此处不再单独上报重复 Done。
         }
         plan.origin = ComputeOrigin::Cloud {
             provider: instance.provider.clone(),
-            instance_id: instance.id.clone(),
+            instance_id: instance.id,
         };
         self.state.update_plan(id, plan.clone())?;
-        sink(
-            crate::progress::DeployStage::Selecting,
-            crate::progress::StageOutcome::Done,
-            format!(
-                "GPU 节点创建完成，SSH 登录已确认：{}:{} · 实例 {}",
-                node_ip, node_ssh_port, instance.id
-            ),
-        );
-        sink(
-            crate::progress::DeployStage::Configuring,
-            crate::progress::StageOutcome::Running,
-            format!(
-                "进入节点配置环境：{}:{}，开始 SSH 密码与免密登录配置",
-                node_ip, node_ssh_port
-            ),
-        );
-        // 直接复用 `provision_resources` 已经建立并验证过的 SSH 通道。
-        //
-        // 这里曾调用 `configure_ssh_access(&instance)` 重新走一遍
-        // 「重置密码 → 装公钥 → 确认密钥登录」。那是纯粹的重复劳动，而且
-        // 有害：配置里若带 `ssh_password`，这一遍会**再次重置 root 密码**，
-        // 前面刚确认可用的密钥信任关系随之作废，紧随其后的依赖安装、模型
-        // 下载全部连接失败——报错还会被包装成「隧道建立前退出」。
-        //
+        // SSH 登录已在 provision_resources 中验证并上报（Selecting Done，上方），
+        // 此处不再重复上报同阶段 Done，避免前端步骤条重复闪烁。
+        // 直接复用 `provision_resources` 已经建立并验证过的 SSH 通道：
         // `ProvisionedResources.ssh` 正是 `ensure_key_target` 的产物
         // （已验证 `identity_file` 可登录），这里用它就是「一次验证、处处复用」。
+        // 不要重新调用 `configure_ssh_access`——那会再次重置 root 密码，
+        // 作废刚建立的密钥信任关系，导致后续依赖安装/下载全部连接失败。
         let ssh = p.ssh.clone();
         // 节点配置内部严格执行：依赖安装与验证 → 引擎二进制准备与可执行性验证。
         // 只有整个函数成功返回，才允许推进到模型下载。
@@ -1034,15 +1036,21 @@ impl Orchestrator {
             .or_else(|| cloud_plan.gpu_model_for_install());
         // GPU 型号感知由引擎插件内部处理（2026-11-27 下沉）：编排层不再做
         // is_legacy_gpu 判断，只传递 gpu_model 给插件，由插件决定 URL/SHA256。
-        mangosteen_provider::orchestrator::configure_node(
+        let engine_url_binding = cfg
+            .cloud
+            .engine_install_url_for_gpu(cloud_plan.engine.engine, gpu_model.as_deref());
+        let engine_url = engine_url_binding.as_deref();
+        if let Err(e) = mangosteen_provider::orchestrator::configure_node(
             &ssh,
             &p.workdir,
             cloud_plan.engine.engine,
-            Some(cfg.cloud.llama_server_url.as_str()),
+            engine_url,
             &cfg.cloud.github_proxy,
             Some(&cfg.cloud.llama_server_sha256),
             gpu_model.as_deref(),
-        )?;
+        ) {
+            return Err(stage_fail(sink, DeployStage::Configuring, e.to_string()));
+        }
         // Installing：引擎二进制已就绪（configure_node 内已完成下载 + test -x）
         stage_enter(
             sink,
@@ -1053,30 +1061,25 @@ impl Orchestrator {
             sink,
             DeployStage::Installing,
             format!(
-                "引擎 {} 安装确认完成：{}:{}",
-                engine_name, node_ip, node_ssh_port
+                "引擎 {} 安装确认完成：{}",
+                engine_name,
+                redact_node(&node_ip, node_ssh_port)
             ),
         );
         // sshd 加固不在此处执行（2026-11-18 用户裁决）：调整到「模型部署
         // 成功后」统一加固——与 deploy_instance 路径一致，下载/启动/健康
         // 检查期间 root 通道保持可用。
         perf.leave("节点配置完成");
-        sink(
-            crate::progress::DeployStage::Configuring,
-            crate::progress::StageOutcome::Done,
+        stage_done(
+            sink,
+            DeployStage::Configuring,
             format!(
-                "节点配置完成：依赖已验证，{} 引擎可执行程序已确认：{}:{}",
-                engine_name, node_ip, node_ssh_port
+                "节点配置完成：依赖已验证，{} 引擎可执行程序已确认：{}",
+                engine_name,
+                redact_node(&node_ip, node_ssh_port)
             ),
         );
-        sink(
-            crate::progress::DeployStage::Downloading,
-            crate::progress::StageOutcome::Running,
-            format!(
-                "{} 引擎配置完成，立即进入模型下载：{}",
-                engine_name, cloud_plan.model_path
-            ),
-        );
+        // Downloading 的 enter 由 download_all_node_models 统一发出（此处不再重复 Running）。
         perf.enter("模型下载");
         // 引擎自管模型存储（Strata/Ollama，supports_model_path=false）：
         // 预下载模式（全引擎统一）：mangosteen 负责下载 GGUF 到 models/，
@@ -1084,7 +1087,9 @@ impl Orchestrator {
         // 引擎自管存储的文件检查与显存预检在启动阶段跳过
         // （supports_model_path=false），但下载阶段仍走预下载链路，
         // 保证下载进度可见、断点续传可控（2026-11-22 用户裁决）。
-        self.download_all_node_models(&ssh, &mut cloud_plan, progress, sink)?;
+        if let Err(e) = self.download_all_node_models(&ssh, &mut cloud_plan, progress, sink) {
+            return Err(stage_fail(sink, DeployStage::Downloading, e.to_string()));
+        }
         perf.leave("模型下载完成");
         perf.finish(true);
 
@@ -1129,15 +1134,9 @@ impl Orchestrator {
         prepared: PreparedCloud,
         sink: crate::progress::ProgressSink<'_>,
     ) -> MnResult<DeploymentPlan> {
-        let result = self.commit_cloud_inner(prepared, sink);
-        if let Err(e) = &result {
-            sink(
-                crate::progress::DeployStage::Failed,
-                crate::progress::StageOutcome::Failed,
-                format!("{e}"),
-            );
-        }
-        result
+        // 失败兜底收敛（2026-12-03）：具体阶段的失败由 stage_fail 上报，
+        // 终态 Failed 由 deploy_with_progress 统一兜底，这里不再重复补 Failed。
+        self.commit_cloud_inner(prepared, sink)
     }
 
     fn commit_cloud_inner(
@@ -1158,6 +1157,7 @@ impl Orchestrator {
             .cloud
             .clone()
             .ok_or_else(|| MnError::bad_request("部署方案缺少云端参数".to_string()))?;
+        stage_enter(sink, DeployStage::Launching, "正在启动推理引擎并等待健康检查");
         // Strata 启动前：如果预下载的模型文件已存在，用 --model-path 替代
         // --family/--model，让 Strata 直接复用已下载文件，避免重新下载
         //（2026-11-22 用户裁决：预下载 + Strata 复用，不重复下载）。
@@ -1555,7 +1555,7 @@ impl Orchestrator {
                 reason: format!("{e}\n远端启动诊断：\n{diagnostic}"),
             };
             self.rollback_failed_cloud(&id, &ssh, &workdir, &plan.origin, &e);
-            return Err(e);
+            return Err(stage_fail(sink, DeployStage::Launching, e.to_string()));
         }
         perf.leave("健康检查通过");
         // ---- Validating：模型会话测试（隧道健康检查通过后、set Ready 前）----
@@ -1598,8 +1598,9 @@ impl Orchestrator {
         // `ssh` 即 ProvisionedResources.ssh（deploy 密钥 target，带 privilege_password）。
         if let Err(e) = mangosteen_provider::orchestrator::harden_sshd_after_node_config(&ssh) {
             eprintln!(
-                "[cloud] ⚠ 实例 {} sshd 加固失败（安全降级，不影响部署）：{e}",
-                ssh.host
+                "[cloud] ⚠ 实例 {} sshd 加固失败（安全降级，不影响部署）：{}",
+                redact_ip(&ssh.host),
+                redact_error(&e.to_string())
             );
         }
 
@@ -1646,10 +1647,9 @@ impl Orchestrator {
             sink,
             DeployStage::Launching,
             format!(
-                "推理进程已就绪（{} 通过）· 节点 {}@{}",
+                "推理进程已就绪（{} 通过）· 节点 {}",
                 cloud_plan.engine.engine.capabilities().health_path,
-                ssh.user,
-                ssh.host
+                redact_ssh(&format!("{}@{}", ssh.user, ssh.host))
             ),
         );
         // 隧道建立完成后再落一次节点信息：此后 UI 展示的 IP／端口

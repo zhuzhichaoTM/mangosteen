@@ -3,6 +3,7 @@
 //! 这些类型属于第三层编排契约，网关只负责把 HTTP/CLI 请求收口到它们。
 
 use crate::assess::Evaluated;
+use mangosteen_core::estimate::Placement;
 use mangosteen_core::plan::ComputeOrigin;
 
 /// 「准备」阶段的产物。
@@ -154,14 +155,33 @@ pub fn first_line(msg: &str) -> String {
 ///
 /// 用 [`ResourceRequirement::describe`] 而不是自己拼：那个函数已被 CLI
 /// 复用，两处格式一旦分叉，用户会看到同一份数据两种说法。
+///
+/// 额外补充模型量化、层数、上下文长度与 vram/ram/disk 三项汇总（问题1）：
+/// - `vram`：显存需求（纯 CPU / 不可行落位时为 0）；
+/// - `ram`：系统内存需求（= 总需求）；
+/// - `disk`：磁盘需求（模型文件 × 2，下载一份 + 工作副本一份）。
 pub fn assessed_detail(evaluated: &Evaluated) -> String {
     let a = &evaluated.assessment;
+    let r = &a.requirement;
+    // 显存需求按落位形态判定：纯 CPU / 不可行时显存需求为 0。
+    let vram = match a.placement {
+        Placement::FullGpu | Placement::PartialOffload { .. } => r.vram_bytes(),
+        Placement::CpuOnly | Placement::Impossible => 0,
+    };
+    let ram = r.memory_bytes();
+    let disk = r.disk_bytes(evaluated.spec.file_size_bytes);
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     format!(
-        "{} · {} · ctx={} · {}",
+        "{} · {} · {} 层 · ctx={} · {} · {} · vram={:.2} GiB · ram={:.2} GiB · disk={:.2} GiB",
         evaluated.spec.name,
-        a.placement.describe(evaluated.spec.n_layers),
+        evaluated.spec.quant,
+        evaluated.spec.n_layers,
         a.context_len,
-        a.requirement.describe(),
+        a.placement.describe(evaluated.spec.n_layers),
+        r.describe(),
+        gib(vram),
+        gib(ram),
+        gib(disk),
     )
 }
 
@@ -361,5 +381,72 @@ pub fn sanitize(s: &str) -> String {
         "model".to_string()
     } else {
         trimmed.chars().take(32).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mangosteen_core::estimate::{Assessment, KvCacheType, ResourceRequirement};
+    use mangosteen_core::model::{ModelSpec, Quantization};
+    use std::path::PathBuf;
+
+    fn sample_evaluated() -> Evaluated {
+        Evaluated {
+            spec: ModelSpec {
+                name: "qwen2.5-7b-instruct".into(),
+                alias: None,
+                params_b: 7.615,
+                quant: Quantization::Q4KM,
+                n_layers: 28,
+                n_heads: 28,
+                n_kv_heads: 4,
+                embedding_dim: 3584,
+                vocab_size: 152_064,
+                native_context: 32_768,
+                file_size_bytes: 4_683_073_024,
+            },
+            model_path: PathBuf::from("/models/qwen.gguf"),
+            assessment: Assessment {
+                placement: Placement::FullGpu,
+                requirement: ResourceRequirement {
+                    weights_bytes: 4_683_073_024,
+                    kv_cache_bytes: 256 * 1024 * 1024,
+                    compute_buffer_bytes: 256 * 1024 * 1024,
+                    runtime_overhead_bytes: 400 * 1024 * 1024,
+                },
+                context_len: 4096,
+                kv_cache: KvCacheType::F16,
+                quant: Quantization::Q4KM,
+                threads: 8,
+                batch_size: 512,
+                accelerator_budget_bytes: 8 * 1024 * 1024 * 1024,
+                host_budget_bytes: 24 * 1024 * 1024 * 1024,
+                warnings: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn assessed_detail_includes_model_params_and_resource_summary() {
+        // 问题1（T2）：done 输出须含模型名/量化/层数/上下文 + 四项分解 + vram/ram/disk 三项。
+        let d = assessed_detail(&sample_evaluated());
+        assert!(d.contains("qwen2.5-7b-instruct"), "detail={d}");
+        assert!(d.contains("Q4_K_M"), "detail={d}");
+        assert!(d.contains("28 层"), "detail={d}");
+        assert!(d.contains("ctx=4096"), "detail={d}");
+        assert!(d.contains("权重"), "detail={d}");
+        assert!(d.contains("vram="), "detail={d}");
+        assert!(d.contains("ram="), "detail={d}");
+        assert!(d.contains("disk="), "detail={d}");
+    }
+
+    #[test]
+    fn assessed_detail_cpu_only_has_zero_vram() {
+        // CpuOnly 落位时 vram 应为 0。
+        let mut e = sample_evaluated();
+        e.assessment.placement = Placement::CpuOnly;
+        let d = assessed_detail(&e);
+        assert!(d.contains("vram=0.00 GiB"), "detail={d}");
     }
 }

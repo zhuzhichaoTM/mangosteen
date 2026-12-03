@@ -54,15 +54,9 @@ impl Orchestrator {
     ) -> MnResult<PreparedDeployment> {
         // 部署记录永久保留，不可删除（用户裁决：台账记录用于审查）。
         // 不再调用 prune_inactive()。
-        let result = self.prepare_inner(evaluated, req, sink);
-        if let Err(e) = &result {
-            sink(
-                crate::progress::DeployStage::Failed,
-                crate::progress::StageOutcome::Failed,
-                format!("{e}"),
-            );
-        }
-        result
+        // 失败兜底收敛（2026-12-03）：具体阶段的失败由 stage_fail 上报，
+        // 终态 Failed 由 deploy_with_progress 统一兜底，这里不再重复补 Failed。
+        self.prepare_inner(evaluated, req, sink)
     }
     /// 执行部署，并在每个阶段上报进度。
     ///
@@ -96,21 +90,17 @@ impl Orchestrator {
         req: &DeploymentRequest,
         sink: crate::progress::ProgressSink<'_>,
     ) -> MnResult<DeploymentPlan> {
-        use crate::progress::{DeployStage, StageOutcome};
+        use crate::progress::DeployStage;
 
         // 部署记录永久保留，不可删除（用户裁决：台账记录用于审查）。
         // 不再调用 prune_inactive()。
         let evaluated = self.evaluate(req)?;
-        sink(
+        stage_enter(
+            sink,
             DeployStage::Assessing,
-            StageOutcome::Running,
-            "正在解析模型元数据并评估所需算力资源".to_string(),
+            "正在解析模型元数据并评估所需算力资源",
         );
-        sink(
-            DeployStage::Assessing,
-            StageOutcome::Done,
-            assessed_detail(&evaluated),
-        );
+        stage_done(sink, DeployStage::Assessing, assessed_detail(&evaluated));
 
         match self.prepare_with_progress(evaluated, req, sink)? {
             PreparedDeployment::Cloud(prepared) => self.commit_cloud(*prepared, sink),
@@ -267,11 +257,7 @@ impl Orchestrator {
         // ---- 2. 决策：远端节点（云端/已保存设备）----
         //
         // 产品层面仅部署到远端节点（本地推理交给 Ollama）。
-        sink(
-            DeployStage::Selecting,
-            StageOutcome::Running,
-            "正在选择部署节点（已保存设备优先）".to_string(),
-        );
+        stage_enter(sink, DeployStage::Selecting, "正在选择部署节点（已保存设备优先）");
 
         let reason = LOCAL_REMOVED.to_string();
         let mut cloud_plan = match self.scheduler().build_cloud_plan(&evaluated, req, &reason) {
