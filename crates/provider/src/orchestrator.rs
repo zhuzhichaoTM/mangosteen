@@ -1072,7 +1072,9 @@ impl CloudOrchestrator {
         // 只能走 askpass 密码认证，macOS 后台进程策略拦截（Brokered program
         // policy check unavailable）→ 隧道反复断 → 部署突然不可用。
         // 密钥认证无交互/无 askpass，守护进程也能稳定重建。
-        let ssh = ensure_key_target(instance, &self.config, None)?;
+        // 引擎感知（2026-11-26 修复）：传 engine 使 Strata 等
+        // supports_model_path=false 的引擎在引导链跳过 llama-server 预下载。
+        let ssh = ensure_key_target_with_engine(instance, &self.config, Some(plan.engine.engine))?;
         Ok(TunnelSpec {
             ssh_host: ssh.host,
             ssh_port: ssh.port,
@@ -1589,14 +1591,26 @@ fn bootstrap_deploy_target(
     // 经 ssh_exec_with_sudo（su -c，root 密码经 stdin）提权安装。保留节点源更新
     //（apt-get update / dnf makecache），包列表去掉 sudo（不装 sudo，不配 NOPASSWD，
     // 避免扩大提权面）。缺失即失败，不静默降级，防止后续模型下载退化为单连接。
+    //
+    // 快速路径：全部依赖已存在时跳过 apt-get update，避免在重试/复用实例上重复
+    // 拉取软件包索引（全新实例首次仍会走 apt，但已装过的节点即秒过）。
     {
         let deps_cmd = "export DEBIAN_FRONTEND=noninteractive; \
-            (apt-get update -y >/dev/null 2>&1 || true); \
-            (apt-get install -y aria2 curl wget tar unzip 2>/dev/null || \
-             dnf install -y aria2 curl wget tar unzip 2>/dev/null || \
-             yum install -y aria2 curl wget tar unzip 2>/dev/null || true); \
-            printf 'deps:'; \
-            for c in aria2c curl wget tar unzip; do command -v $c >/dev/null 2>&1 && printf \" $c\"; done; echo";
+            if command -v aria2c >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 && \
+               command -v wget >/dev/null 2>&1 && command -v tar >/dev/null 2>&1 && \
+               command -v unzip >/dev/null 2>&1; then \
+              printf 'deps:'; \
+              for c in aria2c curl wget tar unzip; do printf \" $c\"; done; \
+              echo ' (cached)'; \
+            else \
+              (apt-get update -y >/dev/null 2>&1 || true); \
+              (apt-get install -y aria2 curl wget tar unzip 2>/dev/null || \
+               dnf install -y aria2 curl wget tar unzip 2>/dev/null || \
+               yum install -y aria2 curl wget tar unzip 2>/dev/null || true); \
+              printf 'deps:'; \
+              for c in aria2c curl wget tar unzip; do command -v $c >/dev/null 2>&1 && printf \" $c\"; done; \
+              echo; \
+            fi";
         let deps_out = mangosteen_engine::remote::ssh_exec_with_sudo(&target, deps_cmd, 600)
             .map_err(|e| MnError::Network {
                 stage: "节点配置环境 / 安装基础软件包".to_string(),
@@ -2038,32 +2052,17 @@ pub fn harden_sshd_after_node_config(
 ) -> MnResult<()> {
     let ssh_host = &deploy_target.host;
 
-    // P1 swap 关闭（2026-11-19）：~~解密后的模型明文驻留 /dev/shm（tmpfs）~~。
-    // 模型加密已取消（用户裁决），Strata/llama.cpp 均直接读明文 GGUF，
-    // 不存在「解密模型换出」风险。Strata 三级存储依赖 pinned memory + 按需换入，
-    // 与 swap 无关；llama.cpp 直接读明文文件，swap 也不影响正确性。
-    // 关闭 swap 反而可能减少系统可用内存（swap 是虚拟内存扩展）。
-    // 因此 swapoff 对 Strata 引擎跳过，对 llama.cpp 保留（防 OOM killer 误杀推理进程）。
-    let engine_caps = mangosteen_core::config::InferenceEngine::Strata.capabilities();
-    let skip_swapoff = !engine_caps.supports_model_path; // Strata: true, llama.cpp: false
-    if !skip_swapoff {
-        let swapoff_cmd = "swapoff -a 2>/dev/null && echo swap-off || echo swap-skip";
-        match mangosteen_engine::remote::ssh_exec_with_sudo(deploy_target, swapoff_cmd, 15) {
-            Ok(out) if out.contains("swap-off") => {
-                eprintln!("[cloud] ✓ 实例 {ssh_host} swap 已关闭（防解密模型换出）");
-            }
-            _ => eprintln!("[cloud] ⚠ 实例 {ssh_host} swap 关闭跳过（无权限或无 swap）"),
-        }
-    } else {
-        eprintln!("[cloud] ✓ 实例 {ssh_host} swap 保持开启（Strata 引擎不需要 swapoff）");
-    }
+    // swap 处理已移除（2026-12-03 用户裁决）：llama.cpp 不主动关闭系统 swap，
+    // mlock 由用户通过配置 local.mlock 显式开启（默认 false）。原 swap 关闭
+    // 分支及引擎专属说明一并清除，避免硬编码引擎造成误导。
     mangosteen_engine::remote::ssh_exec_with_sudo(deploy_target, &sshd_harden_cmd(), 30)?;
     // 加固语义（2026-11-17 用户裁决最终版）：root 的密码与密钥**全部**
     // 禁止（PermitRootLogin no 拒绝一切 root 登录方式），实例上唯一
     // 登录通道 = deploy 密钥认证。root 密码仅存内存（instance.network
     // .ssh_password），供 ssh_exec_with_sudo 的 su 提权使用。
     eprintln!(
-        "[cloud] ✓ 实例 {ssh_host} sshd 加固完成：root 密码与密钥均已禁用，仅保留 deploy 密钥认证（su 提权可用）"
+        "[cloud] ✓ 实例 {} sshd 加固完成：root 密码与密钥均已禁用，仅保留 deploy 密钥认证（su 提权可用）",
+        mangosteen_core::privacy::redact_ip(ssh_host)
     );
     Ok(())
 }
@@ -3012,7 +3011,13 @@ impl CloudOrchestrator {
                 eprintln!("[cloud] ✓ 实例 {} 强制重启检查完成", instance.id);
                 restore_login_credential(driver, &mut instance, &self.config);
                 // 先把本机公钥装进节点，隧道才走密钥认证（密码 askpass 极易失手）
-                let ssh = ensure_key_target(&instance, &self.config, None)?;
+                // 引擎感知（2026-11-26 修复）：传 engine 使 Strata 等
+                // supports_model_path=false 的引擎跳过 llama-server 预下载。
+                let ssh = ensure_key_target_with_engine(
+                    &instance,
+                    &self.config,
+                    Some(plan.engine.engine),
+                )?;
                 eprintln!(
                     "[cloud] ✓ 实例 {} SSH 连接已就绪（{}）",
                     instance.id,
@@ -3093,7 +3098,10 @@ impl CloudOrchestrator {
         let result = (|| -> MnResult<ProvisionedResources> {
             // 确认实例 Running 后立刻安装公钥：后续下载、启动、隧道全部走密钥，
             // 不再依赖密码 askpass（它对时序极敏感，是本模块最脆的一环）。
-            let ssh = ensure_key_target(&instance, &self.config, None)?;
+            // 引擎感知（2026-11-26 修复）：传 engine 使 Strata 等
+            // supports_model_path=false 的引擎跳过 llama-server 预下载。
+            let ssh =
+                ensure_key_target_with_engine(&instance, &self.config, Some(plan.engine.engine))?;
             eprintln!(
                 "[cloud] ✓ 实例 {} SSH 连接已就绪（{}）",
                 instance.id,
@@ -4806,6 +4814,36 @@ E srv  server_run_i: exiting due to model loading error\n";
         assert!(
             cmd.contains("99-mangosteen.conf"),
             "缺少 sshd_config.d 路径"
+        );
+    }
+
+    /// 问题5（T5）：sshd 加固命令不再包含 swapoff。
+    #[test]
+    fn sshd_harden_cmd_does_not_contain_swapoff() {
+        let cmd = sshd_harden_cmd();
+        assert!(
+            !cmd.contains("swapoff"),
+            "sshd 加固命令不应再执行 swapoff"
+        );
+    }
+
+    /// 问题5（T5）：harden_sshd_after_node_config 不再执行 swapoff、不再硬编码 Strata。
+    #[test]
+    fn harden_sshd_after_node_config_removes_swapoff_and_strata() {
+        let src = include_str!("orchestrator.rs");
+        let start = src
+            .find("pub fn harden_sshd_after_node_config")
+            .expect("函数应存在");
+        let body = &src[start..];
+        let end = body.find("\npub fn ").unwrap_or(body.len());
+        let body = &body[..end];
+        assert!(
+            !body.contains("swapoff"),
+            "harden_sshd_after_node_config 不应再执行 swapoff"
+        );
+        assert!(
+            !body.contains("Strata"),
+            "harden_sshd_after_node_config 不应再硬编码 Strata"
         );
     }
 
