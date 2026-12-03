@@ -38,110 +38,6 @@ pub const OLLAMA_PORT: u16 = 11434;
 /// 把隧道转发到 11434——那里根本没有服务，隧道建好了也连不上。
 pub const LLAMA_CPP_PORT: u16 = 8080;
 
-/// 设备执行目标：本地进程或远端节点。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeviceTarget {
-    /// 本机执行
-    Local,
-    /// 远端节点执行（由 provider 创建并给出连接信息）
-    Remote(SshTarget),
-}
-
-/// 统一的设备运行时契约。
-///
-/// 本地与云端共用同一套模型准备 / 引擎启停语义：本地实现直接拉起进程，
-/// 远端实现经 SSH 在节点内执行。上层只依赖本 trait，不区分目标形态。
-pub trait DeviceRuntime: Send + Sync {
-    /// 目标描述。
-    fn target(&self) -> &DeviceTarget;
-
-    /// 确保推理引擎二进制可用，返回可执行路径。
-    fn ensure_engine(&self, workdir: &str, download_url: &str) -> MnResult<String>;
-
-    /// 确保模型文件就位（远端按 URL 下载并校验大小）。
-    fn ensure_model(&self, url: &str, dest: &str, expected_bytes: Option<u64>) -> MnResult<u64>;
-
-    /// 拉起推理服务。
-    fn launch(&self, bin: &str, args: &[String], workdir: &str) -> MnResult<()>;
-
-    /// 服务是否在运行。
-    fn is_running(&self, workdir: &str) -> MnResult<bool>;
-
-    /// 停止服务（保留节点）。
-    fn stop(&self, workdir: &str) -> MnResult<()>;
-}
-
-/// 远端设备运行时：所有操作经 SSH 在节点内执行。
-#[derive(Debug, Clone)]
-pub struct RemoteRuntime {
-    target: DeviceTarget,
-    /// 远端工作目录（模型、二进制、日志）
-    workdir: String,
-}
-
-impl RemoteRuntime {
-    /// 构造。`target` 必须是 [`DeviceTarget::Remote`]。
-    pub fn new(target: DeviceTarget, workdir: impl Into<String>) -> Self {
-        Self {
-            target,
-            workdir: workdir.into().trim_end_matches('/').to_string(),
-        }
-    }
-
-    fn ssh(&self) -> MnResult<&SshTarget> {
-        match &self.target {
-            DeviceTarget::Remote(t) => Ok(t),
-            DeviceTarget::Local => Err(MnError::bad_request("RemoteRuntime 需要远端节点连接信息")),
-        }
-    }
-}
-
-impl DeviceRuntime for RemoteRuntime {
-    fn target(&self) -> &DeviceTarget {
-        &self.target
-    }
-
-    fn ensure_engine(&self, workdir: &str, download_url: &str) -> MnResult<String> {
-        let workdir = if workdir.is_empty() {
-            self.workdir.as_str()
-        } else {
-            workdir
-        };
-        // github_proxy 空串：trait 直连场景无代理配置，由具体调用方传入
-        crate::llama_cpp::ensure_llama_server(self.ssh()?, workdir, download_url, "", "")
-    }
-
-    fn ensure_model(&self, url: &str, dest: &str, expected_bytes: Option<u64>) -> MnResult<u64> {
-        download_model_remote(self.ssh()?, url, dest, expected_bytes)
-    }
-
-    fn launch(&self, bin: &str, args: &[String], workdir: &str) -> MnResult<()> {
-        let workdir = if workdir.is_empty() {
-            self.workdir.as_str()
-        } else {
-            workdir
-        };
-        crate::llama_cpp::start_llama_server(self.ssh()?, bin, args, workdir)
-    }
-
-    fn is_running(&self, workdir: &str) -> MnResult<bool> {
-        let workdir = if workdir.is_empty() {
-            self.workdir.as_str()
-        } else {
-            workdir
-        };
-        crate::llama_cpp::llama_server_running(self.ssh()?, workdir)
-    }
-
-    fn stop(&self, workdir: &str) -> MnResult<()> {
-        let workdir = if workdir.is_empty() {
-            self.workdir.as_str()
-        } else {
-            workdir
-        };
-        crate::llama_cpp::stop_llama_server(self.ssh()?, workdir)
-    }
-}
 
 /// 一次 HTTP 调用的结果。
 #[derive(Debug, Clone)]
@@ -500,7 +396,7 @@ pub struct SshTarget {
     /// 密码（`None` 表示走密钥/agent）。**仅用于 SSH 登录认证**——
     /// 密钥认证场景必须为 `None`，否则 `base_opts` 会禁用公钥认证。
     pub password: Option<String>,
-    /// 提权密码（`su -c` / `sudo -S` 经 stdin 喂给 root 的密码）。
+    /// 提权密码（`su -c` 经 stdin 喂给 root 的密码）。
     ///
     /// 与 `password` 分离的原因：deploy 用户走**密钥认证**登录
     /// （`password=None`），但提权需要 root 密码——`password` 字段
@@ -1237,85 +1133,81 @@ fn ssh_exec_with_stdin_capture(
     Ok(out)
 }
 
-/// 普通用户提权执行指令（sudo / su 提权）。
+/// 普通用户提权执行指令（su 提权）。
 ///
 /// ## 使用场景
 /// 远端 SSH 以普通用户（如 deploy）登录，安装系统依赖（curl/wget/aria2c/tar 等）
 /// 需要 root 权限。此函数封装「提权」逻辑，供各调用方复用。
 ///
-/// ## 提权策略（按优先级）
-/// 1. **sudo -n**（免密 sudo）：尝试直接执行，适用于已配置 NOPASSWD 的场景
-/// 2. **su -c**（root 密码 su）：`privilege_password`/`password` 存在时，经 stdin
-///    传 root 密码。覆盖**无 sudo 命令/无 sudo 权限**的精简节点
-///    （实测 deploy 用户无 sudo，但 `echo pass | su -c 'cmd'` 可正常提权）
-/// 3. **sudo -S**（密码 sudo）：同上密码源，通过 stdin 传密码，兜底
-/// 4. 失败：返回错误，调用方记录告警并继续（不阻塞部署）
+/// ## 提权策略
+/// **su -c**（root 密码 su）：`privilege_password`/`password` 存在时，经 stdin
+/// 传 root 密码。覆盖**无 sudo 命令/无 sudo 权限**的精简节点
+/// （实测 deploy 用户无 sudo，但 `echo pass | su -c 'cmd'` 可正常提权）。
+///
+/// 故意**不再**走 sudo 路径（`sudo -n` 免密 sudo、`sudo -S` 密码 sudo）：
+/// 精简节点通常不预装 sudo，且配置 NOPASSWD sudoers 会扩大提权面，存在
+/// 安全风险。su -c 仅经 stdin 喂给 root 密码，密码不出现在 argv、不出现在
+/// 远端进程列表、不写任何日志。
 ///
 /// ## 密码源（2026-12-02）
 ///
 /// 提权密码优先取 `privilege_password`（deploy 密钥登录场景的 root 密码），
 /// 其次 `password`（自建设备密码登录场景，登录密码即提权密码）。
-/// 两者都 None 时只有 sudo -n 一条路。
+/// 两者都 None 时无法提权，直接返回错误。
 ///
 /// ## 密码安全
-/// su/sudo 的密码都通过 stdin 传递，**密码不出现在 argv、不出现在远端进程列表、
+/// su 的密码都通过 stdin 传递，**密码不出现在 argv、不出现在远端进程列表、
 /// 不写任何日志**。
 pub fn ssh_exec_with_sudo(target: &SshTarget, cmd: &str, timeout_secs: u64) -> MnResult<String> {
     // 提权密码源：优先 privilege_password（deploy 密钥登录场景的 root 密码），
     // 其次 password（自建设备密码登录场景，登录密码即提权密码）。
-    // 两者都 None 时只有 sudo -n 一条路。
     let priv_pw = target
         .privilege_password
         .as_deref()
         .or(target.password.as_deref())
         .filter(|p| !p.is_empty());
 
-    // 第一步：尝试 sudo -n（免密 sudo，最快路径）
-    let sudo_n_cmd = format!("sudo -n bash -c {}", shell_quote(cmd));
-    match ssh_exec(target, &sudo_n_cmd, timeout_secs) {
-        Ok(out) => return Ok(out),
-        Err(_) => {
-            // sudo 不存在或无免密权限，继续尝试 su 提权
-        }
-    }
+    let Some(password) = priv_pw else {
+        return Err(MnError::Network {
+            stage: "远端执行命令（su 提权）".to_string(),
+            reason:
+                "提权失败：privilege_password/password 均为空，无法提供 root 密码"
+                    .to_string(),
+        });
+    };
 
-    // 第二步：尝试 su -c（root 密码，经 stdin 喂给 su；覆盖无 sudo 的节点）
-    if let Some(password) = priv_pw {
-        // su -c 的参数是单个 shell 命令串；cmd 已是完整 shell 命令，整体加引号。
-        // stdin 内容 = "密码\n"：su 从 stdin 读密码行，命令不读剩余 stdin（apt 安全）。
-        let su_cmd = format!("su -c {}", shell_quote(cmd));
-        let mut stdin_data = password.as_bytes().to_vec();
-        stdin_data.push(b'\n');
-        match ssh_exec_with_stdin_capture(target, &su_cmd, stdin_data, timeout_secs) {
-            Ok((status, stdout, stderr)) => {
-                if status.success() {
-                    return Ok(stdout);
-                }
+    // su -c（root 密码，经 stdin 喂给 su；覆盖无 sudo 的精简节点）。
+    // su -c 的参数是单个 shell 命令串；cmd 已是完整 shell 命令，整体加引号。
+    // stdin 内容 = "密码\n"：su 从 stdin 读密码行，命令不读剩余 stdin（apt 安全）。
+    let su_cmd = format!("su -c {}", shell_quote(cmd));
+    let mut stdin_data = password.as_bytes().to_vec();
+    stdin_data.push(b'\n');
+    match ssh_exec_with_stdin_capture(target, &su_cmd, stdin_data, timeout_secs) {
+        Ok((status, stdout, stderr)) => {
+            if status.success() {
+                Ok(stdout)
+            } else {
                 // su 认证失败/命令失败
-                eprintln!(
-                    "[ssh] su 提权失败（退出码 {:?}）：{}",
-                    status.code(),
-                    stderr
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .last()
-                        .unwrap_or("")
-                );
-            }
-            Err(e) => {
-                eprintln!("[ssh] su 提权执行异常：{e}");
+                Err(MnError::Network {
+                    stage: "远端执行命令（su 提权）".to_string(),
+                    reason: format!(
+                        "su 提权失败（退出码 {:?}）：{}",
+                        status.code(),
+                        stderr
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .last()
+                            .unwrap_or("")
+                    ),
+                })
             }
         }
+        Err(e) => Err(MnError::Network {
+            stage: "远端执行命令（su 提权）".to_string(),
+            reason: format!("su 提权执行异常：{e}"),
+        }),
     }
-
-    // 第三步：无密码可用，返回错误
-    Err(MnError::Network {
-        stage: "远端执行命令（sudo/su 提权）".to_string(),
-        reason:
-            "提权失败：无免密 sudo 权限，且 privilege_password/password 均为空，无法提供 root 密码"
-                .to_string(),
-    })
 }
 
 /// 执行一次（无重试）。
@@ -2559,131 +2451,9 @@ pub fn remote_file_gguf_architecture(target: &SshTarget, path: &str) -> MnResult
 /// 密钥不进文件/argv，而是作为进程环境变量注入（`env` 参数）。
 /// 进程以 `setsid nohup` 脱离 SSH 会话，pid 写入 `{workdir}/{pid_name}.pid`。
 
-/// 通用远端进程停止：pid 文件 → TERM → KILL → 确认。
-///
-/// `extra_pid_file` 可追加一个候选 pid 路径（如插件自定义命名）。
-/// 与 llama.cpp 的删除-等待-确认-重试同语义，避免「报停止成功但进程还在」。
-pub fn stop_engine_process(
-    target: &SshTarget,
-    workdir: &str,
-    pid_name: &str,
-    extra_pid_file: Option<&str>,
-) -> MnResult<()> {
-    let wd = workdir.trim_end_matches('/');
-    let pid_main = format!("{wd}/{pid_name}.pid");
-    let pid_candidates = match extra_pid_file {
-        Some(p) => format!("{pid_main} {p}"),
-        None => pid_main,
-    };
-    let script = format!(
-        "PIDS=''; \
-         for f in {pid_candidates}; do \
-           if [ -f \"$f\" ]; then P=$(cat \"$f\" 2>/dev/null); \
-             if [ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null; then PIDS=\"$PIDS $P\"; fi; \
-           fi; \
-         done; \
-         if [ -z \"$PIDS\" ]; then echo stopped; exit 0; fi; \
-         kill -TERM $PIDS 2>/dev/null || true; sleep 3; \
-         kill -KILL $PIDS 2>/dev/null || true; sleep 1; \
-         STILL=''; for P in $PIDS; do if kill -0 \"$P\" 2>/dev/null; then STILL=\"$STILL $P\"; fi; done; \
-         if [ -n \"$STILL\" ]; then echo \"still-running:$STILL\"; exit 1; fi; \
-         rm -f {pid_candidates} 2>/dev/null || true; echo stopped"
-    );
-    let out = ssh_exec(target, &script, 90)?;
-    if out.contains("still-running") {
-        return Err(MnError::Network {
-            stage: "停止推理进程".to_string(),
-            reason: format!("{pid_name} 在 TERM 与 KILL 之后仍在运行: {out}"),
-        });
-    }
-    Ok(())
-}
-
-/// 通用判据：`{pid_name}` 进程是否在指定端口上运行。
-
 /// 最小 shell 单引号转义（防注入）。
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-///
-/// `port_probe` 为 Some 时，启动后最多观察 60s 等待端口监听；
-/// 为 None（引擎未就绪也允许，由调用方健康检查兜底）时只看进程存活。
-pub fn start_engine_process(
-    target: &SshTarget,
-    workdir: &str,
-    pid_name: &str,
-    bin: &str,
-    args: &[String],
-    env: &[(String, String)],
-    port_probe: Option<u16>,
-) -> MnResult<()> {
-    let wd = workdir.trim_end_matches('/');
-    let quoted: Vec<String> = args.iter().map(|a| shell_quote(a)).collect();
-    let env_prefix = env
-        .iter()
-        .map(|(k, v)| format!("{k}={}", shell_quote(v)))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let pid_file = format!("{wd}/{pid_name}.pid");
-    let log = format!("{wd}/{pid_name}.log");
-    let listen = port_probe.map(listening_probe);
-    let wait_logic = match &listen {
-        Some(l) => format!(
-            "started=0; i=0; while [ $i -lt 120 ]; do i=$((i+1)); sleep 0.5; \
-             if ! kill -0 $(cat {pid_file}) 2>/dev/null; then break; fi; \
-             if {l}; then started=1; break; fi; done; \
-             if [ $started -eq 1 ]; then echo started; exit 0; fi"
-        ),
-        None => "echo started; exit 0".to_string(),
-    };
-    let script = format!(
-        "set -e; mkdir -p {wd}; \
-         if [ -f {pid_file} ] && kill -0 $(cat {pid_file}) 2>/dev/null; then \
-           echo '已在运行，跳过启动'; exit 0; \
-         fi; \
-         setsid env {env_prefix} sh -c 'echo $$ > {pid_file}; exec {bin} {args}' \
-           >> {log} 2>&1 < /dev/null & \
-         sleep 1; \
-         if ! kill -0 $(cat {pid_file}) 2>/dev/null; then \
-           echo '--- 启动失败，关键日志 ---' >&2; tail -20 {log} >&2 || true; exit 1; \
-         fi; \
-         {wait_logic} || {{ echo '--- 启动超时/退出，关键日志 ---' >&2; tail -20 {log} >&2 || true; exit 1; }}",
-        args = quoted.join(" "),
-    );
-    let out = ssh_exec(target, &script, 180)?;
-    if out.contains("已在运行") || out.contains("started") {
-        Ok(())
-    } else {
-        Err(MnError::Network {
-            stage: format!("启动 {pid_name} 进程"),
-            reason: format!("远端启动失败：{out}"),
-        })
-    }
-}
-///
-/// 三路并集（与 llama_server_running_on_port 同思路）：
-/// pid 文件存活 → 命令行端口匹配 → 端口监听。
-pub fn engine_process_running_on_port(
-    target: &SshTarget,
-    workdir: &str,
-    pid_name: &str,
-    port: u16,
-) -> MnResult<bool> {
-    let wd = workdir.trim_end_matches('/');
-    let pid_file = format!("{wd}/{pid_name}.pid");
-    let out = ssh_exec(
-        target,
-        &format!(
-            "if [ -f {pid_file} ] && kill -0 $(cat {pid_file}) 2>/dev/null; then echo yes; exit 0; fi; \
-             if ps -eo comm=,args= 2>/dev/null | awk -v n='{pid_name}' -v p='--port {port}' \
-                  '$1==n && index($0,p)>0' | grep -q .; then echo yes; exit 0; fi; \
-             if {listen}; then echo yes; else echo no; fi",
-            listen = listening_probe(port)
-        ),
-        60,
-    )?;
-    Ok(out.trim() == "yes")
 }
 
 /// 端口监听探测片段。

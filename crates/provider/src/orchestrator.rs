@@ -32,6 +32,7 @@ use mangosteen_core::plan::{CloudPlan, EngineLaunchConfig};
 use mangosteen_core::policy::{NodeSelector, ScoredCandidate, SelectionConstraints};
 use mangosteen_core::{MnError, MnResult};
 
+use super::compshare::retcode::codes as vendor_codes;
 use super::net::TunnelManager;
 
 /// 候选快照：`(候选规格, 各服务商探测到的延迟毫秒)`。
@@ -567,12 +568,14 @@ impl CloudOrchestrator {
                             // 重试必然再失败——直接快速失败并告诉用户去处理，
                             // 不浪费 300s 空等后报 start_timeout（掩盖真实原因）。
                             if let MnError::Provider { code, .. } = &e {
-                                let non_retryable = matches!(
-                                    code.as_str(),
-                                    "226601" |  // 欠费
-                                    "226602" |  // 过期
-                                    "226606" |  // 未实名
-                                    "8919" // 未支付订单
+                                let non_retryable = vendor_code_is(
+                                    code,
+                                    &[
+                                        vendor_codes::ARREARS,
+                                        vendor_codes::EXPIRED,
+                                        vendor_codes::NOT_VERIFIED,
+                                        vendor_codes::UNPAID_ORDER,
+                                    ],
                                 );
                                 if non_retryable {
                                     return Err(MnError::Provider {
@@ -776,29 +779,30 @@ impl CloudOrchestrator {
     /// 与 [`Self::teardown`] 的区别见 `remote::stop_llama_server` 的说明——
     /// 这里**不销毁实例**，所以仍在计费。上层必须把这一点告诉用户。
     ///
-    /// ## 按模型名匹配（用户要求）
-    ///
-    /// 端口是分配资源、会漂移；pid 文件可能陈旧。模型文件名
-    /// （命令行 `--model <path>`）是远端进程最稳定的锚点。实例按 GPU
-    /// 型号复用、同节点可并存多个部署时，按模型名才能精确停掉「这一个
-    /// 模型」的进程，不误伤同节点其它模型。
+    /// 端口与大模型强绑定且全局唯一（2026-12-02 用户裁决）：
+    /// 按 `engine_port` 精确定位进程即可，不再按模型名模糊匹配。
     pub fn stop_service(
         &self,
         provider: &str,
         instance_id: &str,
         model_name: &str,
+        engine_port: u16,
     ) -> MnResult<()> {
-        self.stop_service_with_engine(provider, instance_id, model_name, None)
+        self.stop_service_with_engine(provider, instance_id, model_name, engine_port, None)
     }
 
     /// 带引擎参数的停止（2026-11-25 修复）：Strata 引擎走
-    /// `strata launch --stop`（官方优雅停止），llama.cpp 走进程名匹配。
+    /// `strata launch --stop`（官方优雅停止），llama.cpp 走端口+进程名匹配。
     /// `engine=None` 时保持旧行为（llama.cpp 路径，向后兼容）。
+    ///
+    /// 注：端口与大模型强绑定且全局唯一（2026-12-02 用户裁决），
+    /// 按端口停止即可精确定位；model_name 仅用于日志。
     pub fn stop_service_with_engine(
         &self,
         provider: &str,
         instance_id: &str,
         model_name: &str,
+        engine_port: u16,
         engine: Option<mangosteen_core::config::InferenceEngine>,
     ) -> MnResult<()> {
         // 快速通道：实例未运行 → 无进程可停（避免对已关机实例做
@@ -817,10 +821,8 @@ impl CloudOrchestrator {
             }
         }
         let target = self.service_target(provider, instance_id)?;
-        // 多态分发（2026-11-25 用户裁决）：按引擎标识查插件，调用插件
-        // 的 stop_by_model——不再在编排层写 match 分支，llama.cpp 的
-        // 模型名匹配已下沉到 LlamaCppEngine::stop_by_model。
-        // engine=None（旧台账/未知引擎）回落 LlamaCpp 插件（历史行为）。
+        // 多态分发（2026-12-02 用户裁决）：端口与大模型强绑定且全局唯一，
+        // 统一走 stop_on_port——不再按模型名模糊匹配。
         let engine = engine.unwrap_or(mangosteen_core::config::InferenceEngine::LlamaCpp);
         let plugin = mangosteen_engine::builtin_plugin(engine);
         let result = plugin.map_or_else(
@@ -828,7 +830,7 @@ impl CloudOrchestrator {
                 // 未注册引擎：保守判断，不停止
                 Ok(())
             },
-            |p| p.stop_by_model(&target, &self.config.remote_workdir, model_name),
+            |p| p.stop_on_port(&target, &self.config.remote_workdir, engine_port),
         );
         match &result {
             Ok(()) => eprintln!(
@@ -1362,7 +1364,7 @@ fn deploy_key_target(instance: &Instance) -> Option<mangosteen_engine::remote::S
         password: None,
         // 提权密码：deploy 密钥登录场景的 root 密码（厂商下发或
         // restore_login_credential 重置值）。ssh_exec_with_sudo 的
-        // su/sudo -S 分支经 stdin 消费，用于装依赖/chown 等提权操作。
+        // su -c 分支经 stdin 消费，用于装依赖/chown 等提权操作。
         privilege_password: instance
             .network
             .ssh_password
@@ -1413,42 +1415,11 @@ fn bootstrap_deploy_target(
         // 2026-12-02 改造：root 密码 SSH 通道已随 sshd 加固关闭，
         // 改用 deploy 密钥 + su 提权（ssh_exec_with_sudo）执行 chown。
         // privilege_password 来自 instance.network.ssh_password（内存态
-        // root 密码），不可得时 ssh_exec_with_sudo 只剩 sudo -n——
+        // root 密码）；不可得时 ssh_exec_with_sudo 直接返回错误——
         // 失败静默跳过（workdir 属主问题在新引导链已不存在）。
         let chown_cmd =
             format!("chown -R {DEPLOY_USER}:{DEPLOY_USER} {workdir} 2>/dev/null || true");
         let _ = mangosteen_engine::remote::ssh_exec_with_sudo(&target, &chown_cmd, 15);
-        // sudo NOPASSWD 幂等补配（2026-12-02 用户裁决）：存量实例可能
-        // 缺 sudo 或 NOPASSWD 配置——用 ssh_exec_with_sudo（su 提权，
-        // root 密码在内存）执行 sudoers 配置；密码不可得时 su -c 仍
-        // 可用，sudo -n 命中与否不影响部署（su -c 兜底）。
-        let sudoers_cmd = format!(
-            "mkdir -p /etc/sudoers.d && \
-             echo '{DEPLOY_USER} ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/99-mangosteen-deploy && \
-             chmod 440 /etc/sudoers.d/99-mangosteen-deploy && \
-             visudo -c -f /etc/sudoers.d/99-mangosteen-deploy >/dev/null 2>&1 || \
-             (rm -f /etc/sudoers.d/99-mangosteen-deploy && echo sudoers-invalid)"
-        );
-        match mangosteen_engine::remote::ssh_exec_with_sudo(&target, &sudoers_cmd, 15) {
-            Ok(out) if out.contains("sudoers-invalid") => {
-                eprintln!(
-                    "[cloud] ⚠ 实例 {} sudoers 配置校验失败（已删除），提权走 su -c",
-                    instance.id
-                );
-            }
-            Ok(_) => {
-                eprintln!(
-                    "[cloud] ✓ 实例 {} sudo NOPASSWD 已配置（deploy 用户免密 sudo）",
-                    instance.id
-                );
-            }
-            Err(e) => {
-                eprintln!(
-                    "[cloud] ⚠ 实例 {} sudoers 配置失败（{}），提权走 su -c",
-                    instance.id, e
-                );
-            }
-        }
         // sshd 加固幂等补跑（2026-12-02）：bootstrap 已把加固前移到
         // deploy 密钥验证后，但存量实例（加固功能上线前引导）可能仍
         // 未加固——deploy 密钥已就绪，用 su 提权补加固（密钥不受影响，
@@ -1477,42 +1448,6 @@ fn bootstrap_deploy_target(
                     "[cloud] ✓ 实例 {} 模型加密密钥已就绪（幂等补齐）",
                     instance.id
                 );
-            }
-        }
-        // aria2c 检查（2026-11-25 用户裁决）：所有模型统一使用 aria2c
-        // 提前预下载（Strata 后续直接使用）。
-        //
-        // 2026-12-02：依赖缺失不再仅告警——调用 `ensure_node_download_dependencies`
-        // 统一走 sudo→su 退避补装；失败会阻断进入模型下载（防止静默退化为
-        // curl 单连接导致大模型超时判死）。此处只做快速存在性检查，若缺失
-        // 立即返回错误，让用户在实例配置阶段就能看到明确原因。
-        let aria_cmd = "command -v aria2c >/dev/null 2>&1 || echo aria2-missing";
-        if let Ok(out) = mangosteen_engine::remote::ssh_exec(&target, aria_cmd, 15) {
-            if out.trim() == "aria2-missing" {
-                return Err(MnError::Network {
-                    stage: "节点配置环境 / 下载依赖检查".to_string(),
-                    reason: format!(
-                        "实例 {} aria2c 缺失。ensure_node_download_dependencies 已尝试安装但未成功；\n\
-                         请检查远端提权（sudo -n / su 密码）是否可用，\n\
-                         或手动执行：apt-get update && apt-get install -y aria2",
-                        instance.id
-                    ),
-                });
-            }
-        }
-        // sudo 检查：ssh_exec_with_sudo 的主路径，缺失即提权退化为 su -c，
-        // 产生 stderr 噪音；缺失即失败，中断部署。
-        let sudo_cmd = "command -v sudo >/dev/null 2>&1 || echo sudo-missing";
-        if let Ok(out) = mangosteen_engine::remote::ssh_exec(&target, sudo_cmd, 15) {
-            if out.trim() == "sudo-missing" {
-                return Err(MnError::Network {
-                    stage: "节点配置环境 / 下载依赖检查".to_string(),
-                    reason: format!(
-                        "实例 {} sudo 缺失。存量实例幂等分支未能配置 sudo NOPASSWD，\n\
-                         ssh_exec_with_sudo 无法走免密 sudo 主路径，部署中断",
-                        instance.id
-                    ),
-                });
             }
         }
         // TLS 证书幂等生成（P1）：存量实例（引导早于证书逻辑）补齐；
@@ -1617,84 +1552,76 @@ fn bootstrap_deploy_target(
     mangosteen_engine::remote::ssh_exec(&root, &root_key_cmd, 15)
         .map_err(|e| describe_bootstrap_error(instance, "配置 root 密钥通道", &e))?;
 
-    // 4d. 外部依赖安装（2026-11-17 用户裁决：root 密码登录成功后立即执行）。
-    //
-    // 依赖（aria2 等）必须在 root 密码可用时装好——deploy 用户没有
-    // apt-get 权限（旧实现 deploy 静默装 aria2 失败后静默回退 curl
-    // 单连接，600MB 下十几分钟，用户实测「非常缓慢」）。现在 root
-    // 引导时一次装齐：aria2（多连接下载器，唯一下载路径）+ curl/wget/
-    // tar/unzip（node-config 验证用）+ sudo（2026-12-02 用户裁决：
-    // 精简镜像无 sudo，ssh_exec_with_sudo 的 sudo -n 主路径必然失败，
-    // 只能回落 su -c；装好 sudo + NOPASSWD 后 sudo -n 直接命中）。
-    // 幂等可重入。
-    let deps_cmd = "export DEBIAN_FRONTEND=noninteractive; \
-        (apt-get update -y >/dev/null 2>&1 || true); \
-        (apt-get install -y aria2 curl wget tar unzip sudo 2>/dev/null || \
-         dnf install -y aria2 curl wget tar unzip sudo 2>/dev/null || \
-         yum install -y aria2 curl wget tar unzip sudo 2>/dev/null || true); \
-        printf 'deps:'; \
-        for c in aria2c curl wget tar unzip sudo; do command -v $c >/dev/null 2>&1 && printf \" $c\"; done; echo";
-    let deps_out = mangosteen_engine::remote::ssh_exec(&root, deps_cmd, 300)
-        .map_err(|e| describe_bootstrap_error(instance, "安装外部依赖", &e))?;
-    // aria2c 是模型/引擎下载的唯一通道，缺失即失败（不静默降级）
-    if !deps_out.contains("aria2c") {
-        return Err(MnError::Network {
-            stage: "deploy 引导".to_string(),
-            reason: format!(
-                "实例 {} 外部依赖安装后 aria2c 仍缺失（输出：{}）。请检查节点软件源后重试",
-                instance.id,
-                deps_out.trim()
-            ),
-        });
-    }
-    // sudo 是 ssh_exec_with_sudo 的主路径，缺失即意味着提权退化为 su -c，
-    // 产生 stderr 噪音；缺失即失败，不静默降级。
-    if !deps_out.contains("sudo") {
-        return Err(MnError::Network {
-            stage: "deploy 引导".to_string(),
-            reason: format!(
-                "实例 {} 外部依赖安装后 sudo 仍缺失（输出：{}）。ssh_exec_with_sudo 将无法走免密 sudo 主路径，部署中断",
-                instance.id,
-                deps_out.trim()
-            ),
-        });
+
+    // 5. 验证 deploy 密钥（公钥认证必须成功）。
+    //    2026-12-02 用户裁决：deploy 密钥一旦验证成功，**立即**执行
+    //    sshd 加固（禁 root 密码/密钥登录）——root 登录面不再等
+    //    设备配置完成，部署全程 root 无 SSH 通道。后续所有下载/安装/
+    //    模型部署都在 deploy 账号下进行，提权走 su -c（root 密码经
+    //    stdin，见 ssh_exec_with_sudo）。
+    let target = deploy_key_target(instance).ok_or_else(|| MnError::Network {
+        stage: "deploy 引导".to_string(),
+        reason: format!(
+            "实例 {} deploy 密钥登录仍失败——请检查实例 authorized_keys",
+            instance.id
+        ),
+    })?;
+    // 5b. sshd 加固（立即执行，不等设备配置）：deploy 密钥已就绪，
+    //     用 root 密码 target（引导期唯一可用的 root 通道）写
+    //     sshd_config.d 并 reload。失败仅告警——deploy 密钥不受影响，
+    //     但 root 登录面保持开启（安全降级）。
+    match mangosteen_engine::remote::ssh_exec(&root, &sshd_harden_cmd(), 30) {
+        Ok(_) => eprintln!(
+            "[cloud] ✓ 实例 {} sshd 加固完成：root 密码与密钥均已禁用，仅保留 deploy 密钥认证（su 提权可用）",
+            instance.id
+        ),
+        Err(e) => eprintln!(
+            "[cloud] ⚠ 实例 {} sshd 加固失败（安全降级，root 登录面保持开启）：{e}",
+            instance.id
+        ),
     }
     eprintln!(
-        "[cloud] ✓ 实例 {} 外部依赖就绪：{}",
-        instance.id,
-        deps_out.trim()
+        "[cloud] ✓ 实例 {} deploy 引导完成：密钥认证就绪，root SSH 已禁用",
+        instance.id
     );
 
-    // 4d-1. sudo NOPASSWD 配置（2026-12-02 用户裁决）：deploy 用户免密 sudo，
-    // 让 ssh_exec_with_sudo 的 sudo -n 主路径直接命中，不再回落 su -c。
-    // sudoers.d 文件属 root（440），deploy 不可修改；visudo -c 校验语法，
-    // 失败则删除文件避免 sudo 全挂。root 密码不进 sudoers。
-    let sudoers_cmd = format!(
-        "mkdir -p /etc/sudoers.d && \
-         echo '{DEPLOY_USER} ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/99-mangosteen-deploy && \
-         chmod 440 /etc/sudoers.d/99-mangosteen-deploy && \
-         visudo -c -f /etc/sudoers.d/99-mangosteen-deploy >/dev/null 2>&1 || \
-         (rm -f /etc/sudoers.d/99-mangosteen-deploy && echo sudoers-invalid)"
-    );
-    match mangosteen_engine::remote::ssh_exec(&root, &sudoers_cmd, 15) {
-        Ok(out) if out.contains("sudoers-invalid") => {
-            eprintln!(
-                "[cloud] ⚠ 实例 {} sudoers 配置校验失败（已删除），提权走 su -c",
-                instance.id
-            );
+    // 5c. 基础软件包安装（设备配置环节·deploy 账号 + su 提权，2026-12-03 用户裁决）：
+    // 加固后 root SSH 已禁用，基础包不再用 root 密码通道装——改由 deploy 身份
+    // 经 ssh_exec_with_sudo（su -c，root 密码经 stdin）提权安装。保留节点源更新
+    //（apt-get update / dnf makecache），包列表去掉 sudo（不装 sudo，不配 NOPASSWD，
+    // 避免扩大提权面）。缺失即失败，不静默降级，防止后续模型下载退化为单连接。
+    {
+        let deps_cmd = "export DEBIAN_FRONTEND=noninteractive; \
+            (apt-get update -y >/dev/null 2>&1 || true); \
+            (apt-get install -y aria2 curl wget tar unzip 2>/dev/null || \
+             dnf install -y aria2 curl wget tar unzip 2>/dev/null || \
+             yum install -y aria2 curl wget tar unzip 2>/dev/null || true); \
+            printf 'deps:'; \
+            for c in aria2c curl wget tar unzip; do command -v $c >/dev/null 2>&1 && printf \" $c\"; done; echo";
+        let deps_out = mangosteen_engine::remote::ssh_exec_with_sudo(&target, deps_cmd, 600)
+            .map_err(|e| MnError::Network {
+                stage: "节点配置环境 / 安装基础软件包".to_string(),
+                reason: format!(
+                    "实例 {} deploy 身份经 su 提权安装基础包失败：{e}\n\
+                     建议：确认节点软件源可用，且 root 密码（su 提权密码）正确。",
+                    instance.id
+                ),
+            })?;
+        if !deps_out.contains("aria2c") {
+            return Err(MnError::Network {
+                stage: "节点配置环境 / 安装基础软件包".to_string(),
+                reason: format!(
+                    "实例 {} 基础包安装后 aria2c 仍缺失（输出：{}）。aria2c 是模型/引擎下载唯一通道，缺失即失败。",
+                    instance.id,
+                    deps_out.trim()
+                ),
+            });
         }
-        Ok(_) => {
-            eprintln!(
-                "[cloud] ✓ 实例 {} sudo NOPASSWD 已配置（deploy 用户免密 sudo）",
-                instance.id
-            );
-        }
-        Err(e) => {
-            eprintln!(
-                "[cloud] ⚠ 实例 {} sudoers 配置失败（{}），提权走 su -c",
-                instance.id, e
-            );
-        }
+        eprintln!(
+            "[cloud] ✓ 实例 {} 基础软件包已就绪（deploy + su 提权）：{}",
+            instance.id,
+            deps_out.trim()
+        );
     }
 
     // 4d-4. 引擎包下载安装（2026-12-02 改造：root 密码 SSH → deploy 身份）。
@@ -1724,10 +1651,9 @@ fn bootstrap_deploy_target(
             let plugin = mangosteen_engine::builtin_plugin(engine.unwrap_or_default());
             // gpu_model 从 instance.spec.gpu.model 获取（Instance.spec 是 InstanceSpec）
             let gpu_model = Some(instance.spec.gpu.model.as_str()).filter(|s| !s.trim().is_empty());
-            // deploy target：4c 已把本机公钥写入 deploy 的 authorized_keys，
-            // 此刻密钥登录应可用；探测失败回落 root 密码 target（加固前
-            // 窗口期仍可用，行为与旧实现一致）。
-            let dl_target = deploy_key_target(instance).unwrap_or_else(|| root.clone());
+            // deploy target：4c 已把本机公钥写入 deploy 的 authorized_keys，加固后
+            // root SSH 已禁用，统一走 deploy 身份（密钥认证）下载。
+            let dl_target = target.clone();
             match plugin
                 .map(|p| {
                     p.download_engine(
@@ -1803,7 +1729,7 @@ fn bootstrap_deploy_target(
                echo tls-unavailable; \
              fi"
         );
-        match mangosteen_engine::remote::ssh_exec(&root, &tls_cmd, 30) {
+        match mangosteen_engine::remote::ssh_exec(&target, &tls_cmd, 30) {
             Ok(out) if out.contains("tls-ready") => {
                 eprintln!("[cloud] ✓ 实例 {} TLS 证书已就绪（llama-server 将启用 https）", instance.id);
                 // P0 TLS 证书钉扎（2026-11-19）：服务器证书拉回本地
@@ -1819,7 +1745,7 @@ fn bootstrap_deploy_target(
                 } else {
                     let local_cert = local_tls_dir.join(format!("{}.crt", instance.id));
                     match mangosteen_engine::remote::ssh_exec(
-                        &root,
+                        &target,
                         &format!("cat {workdir}/tls/server.crt"),
                         30,
                     ) {
@@ -1870,7 +1796,7 @@ fn bootstrap_deploy_target(
         chown {DEPLOY_USER}:{DEPLOY_USER} /home/deploy/mangosteen/tls/.model_key 2>/dev/null || true; \
         echo model-key-ready";
     let model_key_cmd = model_key_cmd.replace("{DEPLOY_USER}", DEPLOY_USER);
-    match mangosteen_engine::remote::ssh_exec(&root, &model_key_cmd, 20) {
+    match mangosteen_engine::remote::ssh_exec(&target, &model_key_cmd, 20) {
         Ok(out) if out.contains("model-key-ready") => {
             eprintln!("[cloud] ✓ 实例 {} 模型加密密钥已就绪", instance.id);
         }
@@ -1900,7 +1826,7 @@ fn bootstrap_deploy_target(
           \"$(touch {shm_tmp}/.w 2>/dev/null && echo writable && rm -f {shm_tmp}/.w || echo unavailable)\""
         .replace("{shm_tmp}", "/dev/shm/mangosteen")
         .replace("{DEPLOY_USER}", DEPLOY_USER);
-    match mangosteen_engine::remote::ssh_exec(&root, &host_harden_cmd, 20) {
+    match mangosteen_engine::remote::ssh_exec_with_sudo(&target, &host_harden_cmd, 20) {
         Ok(out) => eprintln!("[cloud] ✓ 实例 {} 加固检查：{}", instance.id, out.trim()),
         Err(e) => eprintln!(
             "[cloud] ⚠ 实例 {} 加固检查失败（安全降级，不影响部署）：{}",
@@ -1908,37 +1834,6 @@ fn bootstrap_deploy_target(
         ),
     }
 
-    // 5. 验证 deploy 密钥（公钥认证必须成功）。
-    //    2026-12-02 用户裁决：deploy 密钥一旦验证成功，**立即**执行
-    //    sshd 加固（禁 root 密码/密钥登录）——root 登录面不再等
-    //    设备配置完成，部署全程 root 无 SSH 通道。后续所有下载/安装/
-    //    模型部署都在 deploy 账号下进行，提权走 su -c（root 密码经
-    //    stdin，见 ssh_exec_with_sudo）。
-    let target = deploy_key_target(instance).ok_or_else(|| MnError::Network {
-        stage: "deploy 引导".to_string(),
-        reason: format!(
-            "实例 {} deploy 密钥登录仍失败——请检查实例 authorized_keys",
-            instance.id
-        ),
-    })?;
-    // 5b. sshd 加固（立即执行，不等设备配置）：deploy 密钥已就绪，
-    //     用 root 密码 target（引导期唯一可用的 root 通道）写
-    //     sshd_config.d 并 reload。失败仅告警——deploy 密钥不受影响，
-    //     但 root 登录面保持开启（安全降级）。
-    match mangosteen_engine::remote::ssh_exec(&root, &sshd_harden_cmd(), 30) {
-        Ok(_) => eprintln!(
-            "[cloud] ✓ 实例 {} sshd 加固完成：root 密码与密钥均已禁用，仅保留 deploy 密钥认证（su 提权可用）",
-            instance.id
-        ),
-        Err(e) => eprintln!(
-            "[cloud] ⚠ 实例 {} sshd 加固失败（安全降级，root 登录面保持开启）：{e}",
-            instance.id
-        ),
-    }
-    eprintln!(
-        "[cloud] ✓ 实例 {} deploy 引导完成：密钥认证就绪，root SSH 已禁用",
-        instance.id
-    );
     // P0/P1 SSH host key 钉扎（2026-11-19）：引导成功时 ssh-keyscan
     // 记录实例指纹到 {config_dir}/ssh_known_hosts——此后 base_opts 用
     // StrictHostKeyChecking=yes + 钉扎文件强校验（防中间人，指纹不符
@@ -2042,12 +1937,12 @@ fn sshd_harden_cmd() -> String {
 /// 旧实现用 `root_key_target_on`（root 密钥）执行加固——但 bootstrap
 /// 已把加固前移到 deploy 密钥验证后，`PermitRootLogin no` 使 root 密钥
 /// 通道失效。本函数改为经 **deploy 密钥 target + `ssh_exec_with_sudo`**
-/// （sudo -n → su -c → sudo -S）执行：deploy 密钥登录不受影响，
+/// （su -c，root 密码经 stdin）执行：deploy 密钥登录不受影响，
 /// su 用 `privilege_password`（root 密码）经 stdin 提权。
 ///
 /// 调用方需保证传入的 `deploy_target` 已带 `privilege_password`
 /// （`deploy_key_target` 产物天然带，来自 `instance.network.ssh_password`）。
-/// 密码不可得时 `ssh_exec_with_sudo` 只剩 `sudo -n`——失败返回错误，
+/// 密码不可得时 `ssh_exec_with_sudo` 直接返回错误——
 /// 调用方按「安全降级不阻断」处理。
 pub fn harden_sshd_after_node_config(
     deploy_target: &mangosteen_engine::remote::SshTarget,
@@ -2877,13 +2772,15 @@ impl CloudOrchestrator {
                 }
                 Err(e) => {
                     if let MnError::Provider { code, .. } = &e {
-                        let non_retryable = matches!(
-                            code.as_str(),
-                            "226601" |  // 欠费
-                            "226602" |  // 过期
-                            "226604" |  // 无库存
-                            "226606" |  // 未实名
-                            "8919" // 未支付订单
+                        let non_retryable = vendor_code_is(
+                            code,
+                            &[
+                                vendor_codes::ARREARS,
+                                vendor_codes::EXPIRED,
+                                vendor_codes::RESOURCE_NOT_ENOUGH,
+                                vendor_codes::NOT_VERIFIED,
+                                vendor_codes::UNPAID_ORDER,
+                            ],
                         );
                         if non_retryable {
                             return Err(MnError::Provider {
@@ -2966,13 +2863,15 @@ impl CloudOrchestrator {
                         // 账户类/库存类错误快速失败（同 reuse 分支）：
                         // 重试 600s 必然再失败，立即报真实原因。
                         if let MnError::Provider { code, .. } = &e {
-                            let non_retryable = matches!(
-                                code.as_str(),
-                                "226601" |  // 欠费
-                                "226602" |  // 过期
-                                "226604" |  // 无库存
-                                "226606" |  // 未实名
-                                "8919" // 未支付订单
+                            let non_retryable = vendor_code_is(
+                                code,
+                                &[
+                                    vendor_codes::ARREARS,
+                                    vendor_codes::EXPIRED,
+                                    vendor_codes::RESOURCE_NOT_ENOUGH,
+                                    vendor_codes::NOT_VERIFIED,
+                                    vendor_codes::UNPAID_ORDER,
+                                ],
                             );
                             if non_retryable {
                                 return Err(MnError::Provider {
@@ -3662,11 +3561,9 @@ pub fn start_node_engine(
     engine: mangosteen_core::config::InferenceEngine,
 ) -> MnResult<()> {
     let workdir = workdir.trim_end_matches('/').to_string();
-    let plugin = mangosteen_engine::builtin_plugin(engine).ok_or_else(|| {
-        MnError::Network {
-            stage: "启动云端推理服务".to_string(),
-            reason: format!("引擎 {:?} 未注册插件，无法启动远端进程", engine),
-        }
+    let plugin = mangosteen_engine::builtin_plugin(engine).ok_or_else(|| MnError::Network {
+        stage: "启动云端推理服务".to_string(),
+        reason: format!("引擎 {:?} 未注册插件，无法启动远端进程", engine),
     })?;
     match plugin.start(target, &workdir, launch) {
         Ok(()) => Ok(()),
@@ -3797,6 +3694,19 @@ fn is_retryable_create_error(e: &MnError) -> bool {
         "resource not enough",
     ];
     PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+/// 厂商返回码是否在给定集合中（用于「账户/库存类错误快速失败」判定）。
+///
+/// `code` 来自 `MnError::Provider { code }`，通常是字符串形式的厂商数字码
+/// （如 "226601"）。解析失败按不匹配处理（保守：宁可重试也不误判为不可重试）。
+///
+/// 集合成员应全部来自 `crate::compshare::retcode::codes`——本函数只做
+/// 「字符串 → i64 → 集合成员」的机械判定，码表本身的唯一权威在 retcode.rs。
+fn vendor_code_is(code: &str, candidates: &[i64]) -> bool {
+    code.parse::<i64>()
+        .map(|c| candidates.contains(&c))
+        .unwrap_or(false)
 }
 
 /// 在错误消息里附加「资源清理结果」。
@@ -4714,10 +4624,7 @@ mod tests {
         let args = vec!["--model".to_string(), "/x.gguf".to_string()];
         assert_eq!(port_from_launch_args(&args), 8080);
         // --port 后是非法值也回落
-        let bad = vec![
-            "--port".to_string(),
-            "not-a-number".to_string(),
-        ];
+        let bad = vec!["--port".to_string(), "not-a-number".to_string()];
         assert_eq!(port_from_launch_args(&bad), 8080);
         // --port 是最后一个参数（无值）也回落
         let missing = vec!["--port".to_string()];
@@ -4750,7 +4657,8 @@ mod tests {
     /// 全是 WARNING/DEPRECATED 噪音时返回 None（调用方退回完整诊断）。
     #[test]
     fn extract_root_cause_returns_none_for_noise_only() {
-        let diag = "DEPRECATED: --foo is deprecated\nWARNING: something benign\ninfo: loading model...";
+        let diag =
+            "DEPRECATED: --foo is deprecated\nWARNING: something benign\ninfo: loading model...";
         assert_eq!(extract_engine_root_cause(diag), None);
     }
 
