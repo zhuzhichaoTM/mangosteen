@@ -421,6 +421,47 @@ mod tests {
         .expect("应能等到服务就绪");
         assert!(d < Duration::from_secs(5));
     }
+
+    /// 网络瞬断类（连接被远端拆掉 / 握手超时 / Broken pipe / 退出码 255）
+    /// 必须判为可重试——基础包安装正是靠这条判定补一次重试，避免一次厂商
+    /// 网关抖动就降级到已禁用的 root 认证而死锁。
+    #[test]
+    fn transient_network_failures_are_retryable() {
+        for reason in [
+            "su 提权失败（退出码 Some(255)）：Password: client_loop: send disconnect: Broken pipe",
+            "网络操作失败（远端执行命令）：`su -c ...` 失败（退出码 Some(255)）：\nConnection closed by remote host",
+            "su 提权执行异常：网络操作失败（远端执行命令）：Connection reset by peer",
+            "Connection timed out during banner exchange",
+            "SSH 连接层中断（退出码 255），远端命令未执行完",
+        ] {
+            let e = MnError::Network {
+                stage: "远端执行命令（su 提权）".into(),
+                reason: reason.into(),
+            };
+            assert!(is_transient_network_failure(&e), "应可重试：{reason}");
+        }
+    }
+
+    /// 认证失败、命令类失败、TCP 不可达、提权密码缺失都是确定性失败，
+    /// 重试无意义——必须判为不可重试，立即报错。
+    #[test]
+    fn deterministic_network_failures_are_not_retryable() {
+        for reason in [
+            "su 提权失败（退出码 Some(1)）：su: Authentication failure",
+            "su 提权失败（退出码 Some(1)）：apt-get 失败：Unable to locate package aria2",
+            "提权失败：privilege_password/password 均为空，无法提供 root 密码",
+            "网络操作失败（远端执行命令）：`true` 失败：root@1.2.3.4: Permission denied (publickey).",
+            "ssh: connect to host 1.2.3.4 port 23: Connection timed out",
+        ] {
+            let e = MnError::Network {
+                stage: "远端执行命令".into(),
+                reason: reason.into(),
+            };
+            assert!(!is_transient_network_failure(&e), "不应重试：{reason}");
+        }
+        // 非 Network 错误一律不重试
+        assert!(!is_transient_network_failure(&MnError::bad_request("x")));
+    }
 }
 
 // ------------------------------------------------------------------ SSH 执行
@@ -1439,6 +1480,49 @@ fn is_deterministic_ssh_error(line: &str) -> bool {
         return UNREACHABLE_HINTS.iter().any(|h| line.contains(h));
     }
     false
+}
+
+/// 判断一个错误是否为「网络瞬断」类——可安全重试一次。
+///
+/// 面向已经包装成 [`MnError`] 的错误（如 [`ssh_exec_with_sudo`] 的返回）：
+/// 其 `reason` 里携带了 ssh/su 的 stderr 摘要（可能内嵌多行）。逐行复用
+/// [`is_deterministic_ssh_error`] 排除认证/配置/TCP 不可达类确定性失败，
+/// 命中「连接被远端拆掉 / 握手超时 / Broken pipe / 连接层中断（退出码
+/// 255）」等瞬态特征才返回 `true`。
+///
+/// ## 用途
+///
+/// 基础软件包安装等环节「失败即触发上层降级」：一次厂商共享转发网关抖动
+/// （`Broken pipe` / `client_loop: send disconnect`）就让 su 提权安装失败，
+/// 而 sshd 加固后 root 通道已禁用，上层「降级 root 密码认证」会死锁。用本
+/// 函数把「值得重试的网络瞬断」与「重试无意义的确定性失败」区分开，只对
+/// 前者补一次重试。
+pub fn is_transient_network_failure(e: &MnError) -> bool {
+    let MnError::Network { reason, .. } = e else {
+        return false;
+    };
+    is_transient_network_reason(reason)
+}
+
+/// [`is_transient_network_failure`] 的字符串判定核心（便于单测直接喂 reason）。
+fn is_transient_network_reason(reason: &str) -> bool {
+    // 认证/配置/TCP 不可达类：逐行复用 ssh 的确定性判定，命中即不重试。
+    if reason.lines().any(is_deterministic_ssh_error) {
+        return false;
+    }
+    // 连接被远端拆掉 / 握手阶段超时 / 连接层中断：瞬态，可重试。
+    const TRANSIENT_HINTS: [&str; 9] = [
+        "Broken pipe",
+        "client_loop",
+        "send disconnect",
+        "Connection closed",
+        "Connection reset",
+        "Connection to",
+        "SSH 连接层中断",
+        "退出码 Some(255)",
+        "banner exchange",
+    ];
+    TRANSIENT_HINTS.iter().any(|h| reason.contains(h))
 }
 
 /// 把本地文件传到远端（用 `scp`）。

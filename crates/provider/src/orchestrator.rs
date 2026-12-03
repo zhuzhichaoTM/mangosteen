@@ -1611,30 +1611,72 @@ fn bootstrap_deploy_target(
               for c in aria2c curl wget tar unzip; do command -v $c >/dev/null 2>&1 && printf \" $c\"; done; \
               echo; \
             fi";
-        let deps_out = mangosteen_engine::remote::ssh_exec_with_sudo(&target, deps_cmd, 600)
-            .map_err(|e| MnError::Network {
-                stage: "节点配置环境 / 安装基础软件包".to_string(),
-                reason: format!(
-                    "实例 {} deploy 身份经 su 提权安装基础包失败：{e}\n\
-                     建议：确认节点软件源可用，且 root 密码（su 提权密码）正确。",
-                    instance.id
-                ),
-            })?;
-        if !deps_out.contains("aria2c") {
-            return Err(MnError::Network {
-                stage: "节点配置环境 / 安装基础软件包".to_string(),
-                reason: format!(
-                    "实例 {} 基础包安装后 aria2c 仍缺失（输出：{}）。aria2c 是模型/引擎下载唯一通道，缺失即失败。",
-                    instance.id,
-                    deps_out.trim()
-                ),
-            });
+        // 网络瞬断重试（2026-12-03 用户裁决）：基础包安装经 su 提权走一条
+        // 全新 SSH 连接，厂商共享转发网关抖动（Broken pipe / 连接被拆）会让
+        // 首次安装失败；而 sshd 加固后 root 通道已禁用，上层「降级 root 密码
+        // 认证」会死锁。故对基础包安装单独补一次重试——仅在网络瞬断类失败
+        // （见 is_transient_network_failure）时触发；认证失败、命令类确定性
+        // 失败立即报错，不做无谓重试。aria2c 缺失（apt 内部 `|| true` 吞掉
+        // 网络错误后整体退出 0）同样按瞬断处理，补一次重试。
+        const MAX_ATTEMPTS: u32 = 2;
+        let mut deps_out: Option<String> = None;
+        let mut last_err: Option<MnError> = None;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let attempt_result =
+                mangosteen_engine::remote::ssh_exec_with_sudo(&target, deps_cmd, 600)
+                    .map_err(|e| MnError::Network {
+                        stage: "节点配置环境 / 安装基础软件包".to_string(),
+                        reason: format!(
+                            "实例 {} deploy 身份经 su 提权安装基础包失败：{e}\n\
+                             建议：确认节点软件源可用，且 root 密码（su 提权密码）正确。",
+                            instance.id
+                        ),
+                    })
+                    .and_then(|out| {
+                        if out.contains("aria2c") {
+                            Ok(out)
+                        } else {
+                            Err(MnError::Network {
+                                stage: "节点配置环境 / 安装基础软件包".to_string(),
+                                reason: format!(
+                                    "实例 {} 基础包安装后 aria2c 仍缺失（输出：{}）。\
+                                     aria2c 是模型/引擎下载唯一通道，缺失即失败。",
+                                    instance.id,
+                                    out.trim()
+                                ),
+                            })
+                        }
+                    });
+            match attempt_result {
+                Ok(out) => {
+                    deps_out = Some(out);
+                    break;
+                }
+                Err(e) => {
+                    let transient = mangosteen_engine::remote::is_transient_network_failure(&e);
+                    if transient && attempt < MAX_ATTEMPTS {
+                        eprintln!(
+                            "[cloud] ⚠ 实例 {} 基础包安装遭遇网络瞬断（第 {attempt}/{MAX_ATTEMPTS} 次）：{e}\n\
+                             5s 后重试",
+                            instance.id
+                        );
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                    } else {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
         }
-        eprintln!(
-            "[cloud] ✓ 实例 {} 基础软件包已就绪（deploy + su 提权）：{}",
-            instance.id,
-            deps_out.trim()
-        );
+        match (deps_out, last_err) {
+            (Some(out), _) => eprintln!(
+                "[cloud] ✓ 实例 {} 基础软件包已就绪（deploy + su 提权）：{}",
+                instance.id,
+                out.trim()
+            ),
+            (None, Some(e)) => return Err(e),
+            (None, None) => unreachable!("基础包安装循环必然产出结果"),
+        }
     }
 
     // 4d-4. 引擎包下载安装（2026-12-02 改造：root 密码 SSH → deploy 身份）。
