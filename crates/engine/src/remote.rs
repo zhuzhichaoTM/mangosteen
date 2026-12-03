@@ -38,7 +38,6 @@ pub const OLLAMA_PORT: u16 = 11434;
 /// 把隧道转发到 11434——那里根本没有服务，隧道建好了也连不上。
 pub const LLAMA_CPP_PORT: u16 = 8080;
 
-
 /// 一次 HTTP 调用的结果。
 #[derive(Debug, Clone)]
 pub struct HttpReply {
@@ -117,10 +116,31 @@ pub fn http_with_key_full(
     }
     // https 上游（P1 TLS）：优先用钉扎证书 --cacert 强校验；
     // 证书缺失/无效时降级 --insecure（自签证书，无第三方 CA 可校验）。
+    //
+    // 证书 CN/hostname 校验修复（2026-12-03 实测 curl (60) 根因）：
+    // 引导链自签证书的 CN 是 `llama-server`，而健康检查 URL 走隧道回环
+    // `https://127.0.0.1:port`——curl --cacert 会同时校验 hostname，
+    // 报「certificate subject name 'llama-server' does not match target
+    // host name '127.0.0.1'」。与 probe_https_local / upstream.rs /
+    // relay.rs 同款修复：URL host 改写为证书 CN `llama-server`，
+    // 再用 `--resolve llama-server:{port}:127.0.0.1` 映射回本机回环——
+    // 证书链钉扎与 hostname 校验同时成立。
+    //
+    // 仅当 URL host 是回环地址（127.0.0.1 / localhost / ::1）时才改写：
+    // 远端探测命令模板已自带 `--resolve llama-server:port:127.0.0.1`
+    // 且 URL host 就是 `llama-server`，不需要也不能二次改写。
+    let mut resolved_url = url.to_string();
     if url.starts_with("https://") {
         match cacert {
             Some(cert) if cert.is_file() => {
                 cmd.arg("--cacert").arg(cert);
+                if let Some((host, port)) = url_host_port(url) {
+                    if is_loopback_host(&host) {
+                        resolved_url = format!("https://llama-server:{port}{}", url_path(url));
+                        cmd.arg("--resolve")
+                            .arg(format!("llama-server:{port}:127.0.0.1"));
+                    }
+                }
             }
             _ => {
                 cmd.arg("--insecure");
@@ -133,7 +153,7 @@ pub fn http_with_key_full(
             .arg("--data-binary")
             .arg(b);
     }
-    cmd.arg(url);
+    cmd.arg(&resolved_url);
 
     let out = cmd
         .stdin(Stdio::null())
@@ -161,6 +181,34 @@ pub fn http_with_key_full(
         });
     }
     Ok(HttpReply { status, body })
+}
+
+/// 解析 `scheme://host:port/path` 中的 `(host, port)`；解析失败返回 None。
+fn url_host_port(url: &str) -> Option<(String, String)> {
+    let rest = url.split("://").nth(1)?;
+    let authority = rest.split('/').next()?;
+    // 兼容 IPv6 `[::1]:port`：取最后一个冒号后的端口
+    let (host, port) = authority.rsplit_once(':')?;
+    Some((
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string(),
+        port.to_string(),
+    ))
+}
+
+/// URL path 部分（含 `?query`），无 path 时返回 `/`。
+fn url_path(url: &str) -> String {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    match rest.find('/') {
+        Some(i) => rest[i..].to_string(),
+        None => "/".to_string(),
+    }
+}
+
+/// host 是否为本机回环地址（隧道健康检查固定打这里）。
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 
 /// 轮询直到 `url` 返回 2xx（或超时）。
@@ -615,7 +663,7 @@ fn authorized_keys_append_cmd(pub_text: &str) -> String {
 ///    与我们自己的参数无关，无法通过调参规避。
 ///    改成「本地读公钥 → ssh 追加到远端 authorized_keys」这条只用
 ///    ssh 一条链路的方式，行为完全可控。
-/// 本机 SSH 用户目录（`~/.ssh`）。
+/// 3. **本机 SSH 用户目录（`~/.ssh`）**。
 ///
 /// Windows 没有 `HOME`，必须回退到 `USERPROFILE`；两者都取不到就明确报错，
 /// 而不是默默把密钥生成到进程的当前目录。
@@ -1170,9 +1218,7 @@ pub fn ssh_exec_with_sudo(target: &SshTarget, cmd: &str, timeout_secs: u64) -> M
     let Some(password) = priv_pw else {
         return Err(MnError::Network {
             stage: "远端执行命令（su 提权）".to_string(),
-            reason:
-                "提权失败：privilege_password/password 均为空，无法提供 root 密码"
-                    .to_string(),
+            reason: "提权失败：privilege_password/password 均为空，无法提供 root 密码".to_string(),
         });
     };
 
@@ -1196,8 +1242,7 @@ pub fn ssh_exec_with_sudo(target: &SshTarget, cmd: &str, timeout_secs: u64) -> M
                         stderr
                             .lines()
                             .map(str::trim)
-                            .filter(|l| !l.is_empty())
-                            .last()
+                            .rfind(|l| !l.is_empty())
                             .unwrap_or("")
                     ),
                 })
@@ -1780,6 +1825,7 @@ exit "$status"
 ///
 /// 支持镜像源降级：若主源（如 hf-mirror.com）返回错误，自动尝试备用源
 ///（如 huggingface.co），避免单点故障导致部署失败。
+#[allow(clippy::too_many_arguments)] // 参数与 download_single_url 对齐，便于镜像降级复用
 pub fn download_model_remote_with_progress(
     target: &SshTarget,
     url: &str,
@@ -1827,6 +1873,7 @@ pub fn download_model_remote_with_progress(
 }
 
 /// 下载单个 URL 的内部实现。
+#[allow(clippy::too_many_arguments)] // 与 download_model_remote_with_progress 参数对齐
 fn download_single_url(
     target: &SshTarget,
     url: &str,
@@ -1867,7 +1914,7 @@ fn download_single_url(
 
     // 构建多行下载脚本：候选源由脚本内部测速选择（hf-mirror ↔ huggingface.co），
     // 写入方式用 heredoc 消除嵌套 shell 转义（消除 Syntax error: ";" unexpected）。
-    let script = build_download_script(dest, url, expected_sha256, hf_token, &proxy_env);
+    let script = build_download_script(dest, url, expected_sha256, hf_token, proxy_env);
     let script_path = format!("{dest}.download.sh");
     let q_script = shell_quote(&script_path);
 
@@ -2450,7 +2497,7 @@ pub fn remote_file_gguf_architecture(target: &SshTarget, path: &str) -> MnResult
 /// 与 llama.cpp 的 [`start_llama_server_with_key`] 不同：
 /// 密钥不进文件/argv，而是作为进程环境变量注入（`env` 参数）。
 /// 进程以 `setsid nohup` 脱离 SSH 会话，pid 写入 `{workdir}/{pid_name}.pid`。
-
+///
 /// 最小 shell 单引号转义（防注入）。
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -2513,7 +2560,7 @@ mod ssh_e2e_tests {
             port: password_target.port,
             user: password_target.user,
             password: None,
-            privilege_password: password_target.privilege_password.clone(),
+            privilege_password: password_target.privilege_password,
             identity_file: Some(key),
         };
         let out = ssh_exec(&key_target, "echo KEY_AUTH_OK; id -u; uname -s", 5)
@@ -3244,7 +3291,7 @@ mod download_script_tests {
         };
         assert_eq!(sha.len(), 64, "应得 64 位 hex sha256：{sha}");
 
-        let port = spawn_file_server(body.clone());
+        let port = spawn_file_server(body);
         let base = format!("/tmp/mn-dl-sha-ok-{}", std::process::id());
         std::fs::create_dir_all(&base).unwrap();
         let dest = format!("{base}/model.gguf");

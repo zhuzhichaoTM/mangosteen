@@ -6,7 +6,7 @@
 //! 供 `build_cloud_plan` 使用。独立成模块是为了让 `scheduler.rs` 的改动
 //! 收敛成一行调用，而不是把解析逻辑塞进已很长的方案构造函数。
 
-use mangosteen_core::template::{self, ModelDeploySpec};
+use mangosteen_core::template::{self, ModelDeploySpec, ModelSpecParams};
 use mangosteen_core::MnResult;
 
 use crate::assess::DeploymentRequest;
@@ -90,6 +90,7 @@ pub(crate) fn legacy_spec(
             resource_vram_bytes: None,
             resource_memory_bytes: None,
             resource_disk_bytes: None,
+            model_params: ModelSpecParams::default(),
             mmproj: None,
             draft_model: None,
             draft_gpu_layers: None,
@@ -140,6 +141,7 @@ pub(crate) fn legacy_spec(
         resource_vram_bytes: None,
         resource_memory_bytes: None,
         resource_disk_bytes: None,
+        model_params: ModelSpecParams::default(),
         mmproj: None,
         draft_model: None,
         draft_gpu_layers: None,

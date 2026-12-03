@@ -102,6 +102,7 @@ pub type RefreshRoutesHook = Arc<dyn Fn() + Send + Sync>;
 /// 下载需要的东西（源、模型引用、选项、登记回调）都已由调用方在
 /// 持锁期间取好快照——**下载线程绝不持网关锁**，否则几 GB 的下载
 /// 期间所有 API 都会被阻塞（这个坑在引擎版本预热上已经踩过一次）。
+#[allow(clippy::too_many_arguments)] // 参数已按职责分组，便于审计
 pub fn spawn(
     jobs: PullJobs,
     job_id: String,

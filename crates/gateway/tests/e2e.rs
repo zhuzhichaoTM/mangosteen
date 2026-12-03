@@ -625,13 +625,17 @@ fn e2e_unknown_model_is_reported_clearly() {
     let cfg = env.config(&engine);
     let gw = env.gateway(cfg);
 
-    let err = gw
+    // 未知模型：不再报错，而是按体积粗估（0 字节 → params_b=0.0），
+    // 评估应成功返回 Estimated 结论，由下游决定是否拒绝。
+    let evaluated = gw
         .evaluate(&DeploymentRequest::for_model("no-such-model"))
-        .expect_err("未知模型必须报错");
-    assert!(
-        matches!(err, mangosteen_core::MnError::ModelNotFound { .. }),
-        "got {err:?}"
-    );
+        .expect("未知模型应返回估算评估，而非报错");
+    assert_eq!(evaluated.spec.name, "no-such-model");
+    assert!((evaluated.spec.params_b - 0.0).abs() < f64::EPSILON);
+    assert!(matches!(
+        evaluated.assessment.placement,
+        mangosteen_core::estimate::Placement::CpuOnly
+    ));
 }
 
 #[test]

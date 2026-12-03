@@ -338,7 +338,10 @@ impl Assessor {
 
     /// 评估一个**本地 GGUF 文件**。
     ///
-    /// 解析失败（文件损坏 / 非 GGUF）直接返回错误——不做猜测。
+    /// 已废弃：部署评估统一采用模板内置 `model_params`，不再读 GGUF 元数据。
+    /// 保留此方法仅为向后兼容，新代码应走 `evaluate_spec`（模板兜底）或
+    /// `evaluate_estimated`（纯粗估）。
+    #[deprecated(note = "使用 evaluate_spec（模板参数）或 evaluate_estimated（纯粗估）代替")]
     pub fn evaluate_file(&self, path: &Path, req: &DeploymentRequest) -> MnResult<Evaluated> {
         let info = gguf::parse_file(path)?;
         let spec = info.to_model_spec();
@@ -368,9 +371,10 @@ impl Assessor {
 
     /// 用**远端预取的 GGUF 元数据**评估（模型尚未下载到本地）。
     ///
-    /// 这是「下载前评估」的正路：部署流程用 HTTP `Range` 只取文件头部，
-    /// 解析出真实架构参数后走这里。`GgufInfo::to_model_spec` 会按
-    /// 文件大小与量化位宽反推参数量，因此结论与本地评估**等价**。
+    /// 已废弃：部署评估统一采用模板内置 `model_params`，不再读 GGUF 元数据。
+    /// 保留此方法仅为向后兼容，新代码应走 `evaluate_spec`（模板兜底）或
+    /// `evaluate_estimated`（纯粗估）。
+    #[deprecated(note = "使用 evaluate_spec（模板参数）或 evaluate_estimated（纯粗估）代替")]
     pub fn evaluate_remote(
         &self,
         info: &mangosteen_core::gguf::GgufInfo,
@@ -501,6 +505,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // 测试废弃方法的兼容性
     fn evaluates_real_gguf_file() {
         let d = tmpdir("file");
         let f = write_gguf(&d);
@@ -514,6 +519,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // 测试废弃方法的兼容性
     fn corrupt_file_returns_gguf_error() {
         let d = tmpdir("corrupt");
         let f = d.join("bad.gguf");
@@ -527,6 +533,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // 测试废弃方法的兼容性
     fn missing_file_returns_model_not_found() {
         let a = Assessor::new(hw(24, 64));
         let err = a

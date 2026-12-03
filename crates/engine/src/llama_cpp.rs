@@ -1186,7 +1186,6 @@ pub fn stop_llama_server(target: &SshTarget, workdir: &str) -> MnResult<()> {
     stop_llama_server_on_port(target, workdir, None)
 }
 
-
 /// 停掉指定远端端口对应的模型进程。
 ///
 /// `port` 为 `Some` 时只操作该部署的 PID/端口；`None` 走全量清理。

@@ -425,7 +425,7 @@ mod tests {
         for w in rs.windows(2) {
             assert!(w[0] <= w[1], "体积比例必须递增：{rs:?}");
         }
-        assert_eq!(QuantType::F16.size_ratio(), 1.0);
+        assert!((QuantType::F16.size_ratio() - 1.0).abs() < f64::EPSILON);
     }
 
     /// 探测结果必须可排查：报告搜过哪些位置，且报告的路径真实存在。

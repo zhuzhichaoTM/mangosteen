@@ -3,13 +3,17 @@
 //! 归属：第三层 · 编排调度核心（部署编排子模块）。
 
 use super::*;
+use mangosteen_core::model::ModelSpec;
+use mangosteen_core::template;
 
 impl Orchestrator {
     /// 用远端预取的 GGUF 元数据评估（模型尚未下载到本地）。
     ///
-    /// 供 [`the pull job manager`] 的「评估 → 选设备 → 配置 → 下载 → 启动」
-    /// 链路在**下载前**调用。`info` 由 `mangosteen_base::probe_remote_metadata`
-    /// 通过 HTTP `Range` 拿到文件头部后解析而来。
+    /// 已废弃：部署评估统一采用模板内置 `model_params`，不再读 GGUF 元数据。
+    /// 保留此方法仅为向后兼容，新代码应走 `evaluate`（模板优先）或
+    /// `evaluate_estimated`（纯粗估）。
+    #[deprecated(note = "使用 evaluate（模板优先）或 evaluate_estimated（纯粗估）代替")]
+    #[allow(deprecated)] // 内部调用已废弃方法，仅为兼容旧调用方
     pub fn evaluate_remote(
         &self,
         info: &mangosteen_core::gguf::GgufInfo,
@@ -31,74 +35,85 @@ impl Orchestrator {
             .evaluate_estimated(name, quant, file_size_bytes, req)
     }
     /// 评估：按模型 ID 查台账或按路径直接解析。
+    ///
+    /// 评估链路统一采用「模板优先」策略：
+    /// 1. 优先从 `config_template_text` / `config_template` / `model_id` 定位模板，
+    ///    解析出 `model_params`，构造 `ModelSpec` 后精确评估；
+    /// 2. 模板缺 `model_params` 或模型不在内置模板里时，降级为
+    ///    `evaluate_estimated`（按体积粗估，标注为估算）。
+    ///
+    /// 不再读取 GGUF 文件元数据。
     pub fn evaluate(&self, req: &DeploymentRequest) -> MnResult<Evaluated> {
-        // 1. 先按台账 ID / 名称查
-        if let Some(entry) = self.models.get(&req.model)? {
-            if let mangosteen_core::model::ModelLocation::Local { path } = &entry.location {
-                if path.is_file() {
-                    let mut evaluated = self.assessor.evaluate_file(path, req)?;
-                    // 别名填充：spec 已有别名时保留；否则用生效别名
-                    // （--alias > 模板 model_id > 用户输入名），默认激活简化模型名
+        // 路径 A：模板优先评估
+        if let Some(template_text) = self.resolve_template_text(req) {
+            if let Ok(spec) = template::resolve(&req.model, &template_text) {
+                let params = &spec.model_params;
+                if params.params_b.is_some() || params.n_layers.is_some() {
+                    let ms = ModelSpec {
+                        name: req.model.clone(),
+                        alias: req.effective_alias(),
+                        params_b: params.params_b.unwrap_or(0.0),
+                        quant: mangosteen_core::model::Quantization::Q4KM,
+                        n_layers: params.n_layers.unwrap_or(32),
+                        n_heads: params.n_heads.unwrap_or(32),
+                        n_kv_heads: params.n_kv_heads.unwrap_or(8),
+                        embedding_dim: params.embedding_dim.unwrap_or(4096),
+                        vocab_size: params.vocab_size.unwrap_or(152064),
+                        native_context: params.native_context.unwrap_or(32768),
+                        file_size_bytes: params.file_size_bytes.unwrap_or(0),
+                    };
+                    let mut evaluated = self.assessor.evaluate_spec(&ms, req);
                     if evaluated.spec.alias.is_none() {
                         evaluated.spec.alias = req.effective_alias();
                     }
                     return Ok(evaluated);
                 }
             }
-            // 云端模型或本地文件已丢失 → 用台账里的规格评估（不读盘）
-            let mut evaluated = self.assessor.evaluate_spec(&entry.spec, req);
-            // 别名填充：spec 已有别名时保留；否则用生效别名
-            if evaluated.spec.alias.is_none() {
-                evaluated.spec.alias = req.effective_alias();
-            }
-            return Ok(evaluated);
         }
 
-        // 2. 按模糊名查
-        let hits = self.models.find_by_name(&req.model)?;
-        if hits.len() == 1 {
-            if let mangosteen_core::model::ModelLocation::Local { path } = &hits[0].location {
-                if path.is_file() {
-                    let mut evaluated = self.assessor.evaluate_file(path, req)?;
-                    // 别名填充：spec 已有别名时保留；否则用生效别名
-                    if evaluated.spec.alias.is_none() {
-                        evaluated.spec.alias = req.effective_alias();
+        // 路径 B：估算兜底
+        let name = req.model.clone();
+        let quant = mangosteen_core::model::Quantization::Q4KM;
+        let file_size_bytes = req
+            .model_download
+            .as_ref()
+            .and_then(|d| d.expected_bytes)
+            .unwrap_or(0);
+
+        let mut evaluated = self
+            .assessor
+            .evaluate_estimated(&name, quant, file_size_bytes, req);
+        if evaluated.spec.alias.is_none() {
+            evaluated.spec.alias = req.effective_alias();
+        }
+        Ok(evaluated)
+    }
+
+    /// 解析部署请求中的模板正文。
+    ///
+    /// 优先级：`config_template_text`（正文全文）>
+    /// `config_template` + `model_id`（在 BUILTIN_TEMPLATES 查槽位）>
+    /// `builtin_default_template(model_id)`（默认槽位）。
+    fn resolve_template_text(&self, req: &DeploymentRequest) -> Option<String> {
+        // 1. 正文全文（UI 传来的模板编辑内容，最高优先级）
+        if let Some(t) = req.config_template_text.as_deref() {
+            if !t.trim().is_empty() {
+                return Some(t.to_string());
+            }
+        }
+        // 2. 槽位名 + model_id：在 BUILTIN_TEMPLATES 查匹配
+        if let Some(slot) = req.config_template.as_deref() {
+            if !slot.trim().is_empty() {
+                let model = req.model_id.as_deref().unwrap_or(&req.model);
+                for (m, s, _, text) in mangosteen_core::template::BUILTIN_TEMPLATES.iter() {
+                    if *m == model && *s == slot {
+                        return Some((*text).to_string());
                     }
-                    return Ok(evaluated);
                 }
             }
-            let mut evaluated = self.assessor.evaluate_spec(&hits[0].spec, req);
-            // 别名填充：spec 已有别名时保留；否则用生效别名
-            if evaluated.spec.alias.is_none() {
-                evaluated.spec.alias = req.effective_alias();
-            }
-            return Ok(evaluated);
         }
-        if hits.len() > 1 {
-            return Err(MnError::bad_request(format!(
-                "模型名 `{}` 匹配到 {} 个模型：{}。请使用完整 ID",
-                req.model,
-                hits.len(),
-                hits.iter()
-                    .map(|h| h.id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
-
-        // 3. 当作文件路径
-        let p = PathBuf::from(&req.model);
-        if p.is_file() {
-            let mut evaluated = self.assessor.evaluate_file(&p, req)?;
-            // 别名填充：文件路径部署默认不生成别名（路径名不适合做模型 ID）
-            // 如需简化名称，请显式传入 --alias
-            if evaluated.spec.alias.is_none() && req.alias.is_some() {
-                evaluated.spec.alias = req.alias.clone();
-            }
-            return Ok(evaluated);
-        }
-
-        Err(MnError::ModelNotFound { path: p })
+        // 3. 默认槽位
+        mangosteen_core::template::builtin_default_template(&req.model).map(|t| t.to_string())
     }
     /// 评估器引用（供上层在**不重入网关方法**时直接做一次评估）。
     ///

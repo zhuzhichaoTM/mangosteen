@@ -907,6 +907,22 @@ mod tests {
         }
     }
 
+    /// 测试辅助：比较两个 f64 是否近似相等（容忍浮点误差）。
+    /// 用于替代 assert_eq! 对 float 的严格比较。
+    #[cfg(test)]
+    fn assert_float_eq(actual: f64, expected: f64) {
+        if expected.is_nan() {
+            assert!(actual.is_nan(), "expected NaN, got {actual}");
+        } else if expected.is_infinite() {
+            assert_eq!(actual, expected);
+        } else {
+            assert!(
+                (actual - expected).abs() < f64::EPSILON,
+                "expected {expected}, got {actual}"
+            );
+        }
+    }
+
     #[test]
     fn has_any_and_extremes() {
         let e = entry(
@@ -1573,7 +1589,7 @@ mod tests {
             "got {}",
             opt.per_hour_cny
         );
-        assert_eq!(opt.raw_amount_cny, 720.0);
+        assert_float_eq(opt.raw_amount_cny, 720.0);
     }
 
     #[test]

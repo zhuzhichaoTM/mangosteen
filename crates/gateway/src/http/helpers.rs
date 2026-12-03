@@ -8,6 +8,7 @@
 /// 去掉 `.gguf` 后缀与量化尾缀，得到如 `qwen2.5-0.5b-instruct`。
 /// 量化尾缀写法多样（`-q4_k_m` / `.Q4_K_M`），复用 `ModelRef` 自己的
 /// 解析器，避免两处规则分叉。
+#[allow(dead_code)]
 pub(crate) fn model_name_for_estimate(model: &mangosteen_core::source::ModelRef) -> String {
     let f = model.local_file_name();
     let stem = f.strip_suffix(".gguf").unwrap_or(&f).to_string();
@@ -32,6 +33,7 @@ pub(crate) fn model_name_for_estimate(model: &mangosteen_core::source::ModelRef)
 }
 
 /// 取错误信息第一行（弹窗/阶段说明里只放一句能读懂的话）。
+#[allow(dead_code)]
 pub(crate) fn first_line(msg: &str) -> String {
     msg.lines()
         .find(|l| !l.trim().is_empty())

@@ -1621,7 +1621,7 @@ Tabs.register("deploy", (() => {
 // 模型评估完成后直接跳转到云端搜索（不再卡在「模型评估」阶段）
 // 这样用户就能看到「云端可用节点」和「本地已运行节点」，
 // 然后在「设备选择」中最终确认匹配 GPU 类型的设备。
-const stages = ["模型评估", "云端搜索", "设备选择", "设备配置", "模型下载", "启动模型", "建立隧道"];
+const stages = ["模型评估", "云端搜索", "设备选择", "节点启动", "节点配置", "引擎安装", "模型下载", "启动模型", "建立隧道", "模型会话测试"];
   let registry = {};
   let liveMap = {};
   // 轮询短暂失败时保留最后一个已确认阶段，不能把流程重置为模型评估。
@@ -1682,16 +1682,9 @@ const stages = ["模型评估", "云端搜索", "设备选择", "设备配置", 
   function stageIndex(stage) {
     const id = stage && stage.id;
     if (id === "ready") return stages.length;
-    // 后端阶段 → UI 步骤映射（UI 在「模型评估」后新增了「云端搜索」）：
-    //   assessing   → 0 模型评估
-    //   selecting   → 2 设备选择（云端搜索在 UI 索引 1，由前端 preview 请求时展示）
-    //   configuring → 3 设备配置
-    //   downloading → 4 模型下载
-    //   launching   → 5 启动模型
-    //   tunneling   → 6 建立隧道
-    const backend = ["assessing", "selecting", "configuring", "downloading", "launching", "tunneling"].indexOf(id);
-    if (backend < 0) return 0;
-    // selecting 及之后 +1（跳过 UI 的云端搜索位）；assessing 保持 0
+    // 后端阶段 → UI 步骤直接映射（10 阶段一一对应）：
+    const backend = ["assessing", "searching", "selecting", "starting", "configuring", "installing", "downloading", "launching", "tunneling", "validating"];
+    return backend.indexOf(id);
     return backend === 0 ? 0 : backend + 1;
   }
 

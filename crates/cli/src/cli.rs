@@ -255,9 +255,11 @@ pub fn run(argv: Vec<String>) -> MnResult<i32> {
             // 未指定命令（或未知命令）时打印顶层帮助。
             match args.pos(1) {
                 Some(target) if commands().iter().any(|(n, _)| *n == target) => {
-                    let mut sub = crate::cli::Args::default();
-                    sub.positionals = vec![target.to_string()];
-                    sub.flags = vec!["help".to_string()];
+                    let sub = crate::cli::Args {
+                        positionals: vec![target.to_string()],
+                        flags: vec!["help".to_string()],
+                        ..Default::default()
+                    };
                     match target {
                         "deploy" => crate::commands::deploy::run(sub),
                         "stop" => crate::commands::stop::run(sub),

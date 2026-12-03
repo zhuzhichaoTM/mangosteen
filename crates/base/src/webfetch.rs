@@ -314,7 +314,7 @@ pub fn html_to_text(html: &str) -> (Option<String>, String) {
             tag.push(n);
         }
         let is_close = tag.starts_with('/');
-        let name: String = tag
+        let name = tag
             .trim_start_matches('/')
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric())

@@ -94,6 +94,8 @@ pub struct DeployPerfTrace {
     current: Option<(&'static str, Instant)>,
     /// 整个部署的开始时间
     overall_start: Instant,
+    /// 是否已显式 finish（防止 Drop 重复输出汇总）
+    finished: bool,
 }
 
 impl DeployPerfTrace {
@@ -105,6 +107,7 @@ impl DeployPerfTrace {
             stages: Vec::new(),
             current: None,
             overall_start: Instant::now(),
+            finished: false,
         }
     }
 
@@ -149,6 +152,11 @@ impl DeployPerfTrace {
     /// 部署结束（成功或失败），输出全程汇总。
     pub fn finish(&mut self, ok: bool) {
         self.leave_current();
+        self.print_summary(ok);
+        self.finished = true;
+    }
+
+    fn print_summary(&self, ok: bool) {
         let total = self.overall_start.elapsed().as_secs_f64();
         eprintln!(
             "[perf] ═══ 部署耗时汇总 ({}) {} ═══",
@@ -156,6 +164,44 @@ impl DeployPerfTrace {
             if ok { "成功" } else { "失败" }
         );
         // 柱状图宽度基准：最长的阶段占 40 字符
+        let max = self
+            .stages
+            .iter()
+            .map(|(_, s)| *s)
+            .fold(0.0f64, f64::max)
+            .max(0.001);
+        for (label, secs) in &self.stages {
+            let bar_len = ((secs / max) * 40.0).round() as usize;
+            let bar = "█".repeat(bar_len);
+            eprintln!("[perf]   {label:<10} {:>8.1}s  {bar}", secs);
+        }
+        eprintln!("[perf]   {注:<10} {:>8.1}s", total, 注 = "总计");
+        eprintln!("[perf] ════════════════════════════");
+    }
+}
+
+impl Drop for DeployPerfTrace {
+    /// 兜底：若调用方在 finish 前提前 return（错误路径），
+    /// Drop 时自动结算当前阶段并输出失败汇总，避免部署日志缺失耗时统计。
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        eprintln!(
+            "[perf] ⚠ 部署未显式 finish，Drop 兜底输出失败汇总 ({})",
+            self.deploy_id
+        );
+        // 先结算当前阶段（与 finish 一致），再输出汇总。
+        if let Some((label, start)) = self.current.take() {
+            let secs = start.elapsed().as_secs_f64();
+            self.stages.push((label, secs));
+            eprintln!(
+                "[perf] ✓ 阶段 {} 耗时 {:.1}s ({})",
+                label, secs, self.deploy_id
+            );
+        }
+        let total = self.overall_start.elapsed().as_secs_f64();
+        eprintln!("[perf] ═══ 部署耗时汇总 ({}) 失败 ═══", self.deploy_id);
         let max = self
             .stages
             .iter()

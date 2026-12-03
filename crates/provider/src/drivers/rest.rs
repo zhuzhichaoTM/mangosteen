@@ -992,6 +992,22 @@ mod tests {
         RestDriver::new(profile(), Credentials::token("tok-abc-123"), mock).unwrap()
     }
 
+    /// 测试辅助：比较两个 f64 是否近似相等（容忍浮点误差）。
+    /// 用于替代 assert_eq! 对 float 的严格比较。
+    #[cfg(test)]
+    fn assert_float_eq(actual: f64, expected: f64) {
+        if expected.is_nan() {
+            assert!(actual.is_nan(), "expected NaN, got {actual}");
+        } else if expected.is_infinite() {
+            assert_eq!(actual, expected);
+        } else {
+            assert!(
+                (actual - expected).abs() < f64::EPSILON,
+                "expected {expected}, got {actual}"
+            );
+        }
+    }
+
     #[test]
     fn field_path_navigation() {
         let v: serde_json::Value =
@@ -1061,7 +1077,7 @@ mod tests {
         assert_eq!(specs[0].spec_id, "s1");
         assert_eq!(specs[0].spec.gpu.total_vram_bytes(), 24 << 30);
         assert_eq!(specs[0].spec.memory_bytes, 60 << 30);
-        assert_eq!(specs[0].price.per_hour_cny, 2.38);
+        assert_float_eq(specs[0].price.per_hour_cny, 2.38);
         assert_eq!(specs[1].spec.gpu.model, "RTX 5090");
         assert!(!specs[1].is_in_stock());
         assert!(specs[0].is_in_stock());
@@ -1143,7 +1159,7 @@ mod tests {
         assert_eq!(inst.spec.memory_bytes, 60 << 30);
         assert_eq!(inst.network.ssh_host.as_deref(), Some("10.0.0.u-1"));
         assert_eq!(inst.network.ssh_port, Some(22));
-        assert_eq!(inst.price.unwrap().per_hour_cny, 2.38);
+        assert_float_eq(inst.price.unwrap().per_hour_cny, 2.38);
         assert_eq!(inst.display_name.as_deref(), Some("mn-u-1"));
     }
 

@@ -147,7 +147,7 @@ impl GatewayServer {
 
         let cfg = {
             let gw = self.gateway.as_ref();
-            gw.config().clone()
+            gw.config()
         };
 
         let registry = match cfg.model_source_registry() {

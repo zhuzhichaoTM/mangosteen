@@ -448,9 +448,11 @@ pub fn download_model(
             urls.push(u.clone());
         }
     }
+    // url 变量在后续返回值中使用（Downloaded.url），clone 一份给 urls
+    let _ = &url;
 
     let mut last_err: Option<MnError> = None;
-    let mut used_url = url.clone();
+    let mut used_url = String::new();
     let mut ok = false;
     'candidates: for candidate in &urls {
         used_url = candidate.clone();
@@ -800,10 +802,10 @@ pub fn huggingface_candidates(model: &ModelRef) -> Vec<(String, String)> {
     let official = ModelSource::huggingface();
     let mut out = Vec::new();
     if let Ok(u) = mirror.download_url(model) {
-        out.push((mirror.name.clone(), u));
+        out.push((mirror.name, u));
     }
     if let Ok(u) = official.download_url(model) {
-        out.push((official.name.clone(), u));
+        out.push((official.name, u));
     }
     out
 }

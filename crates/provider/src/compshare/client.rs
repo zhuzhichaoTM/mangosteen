@@ -1113,6 +1113,22 @@ mod tests {
         CompshareClient::new(DEFAULT_ENDPOINT, cred(), mock, "cn-wlcb", "cn-wlcb-01").unwrap()
     }
 
+    /// 测试辅助：比较两个 f64 是否近似相等（容忍浮点误差）。
+    /// 用于替代 assert_eq! 对 float 的严格比较。
+    #[cfg(test)]
+    fn assert_float_eq(actual: f64, expected: f64) {
+        if expected.is_nan() {
+            assert!(actual.is_nan(), "expected NaN, got {actual}");
+        } else if expected.is_infinite() {
+            assert_eq!(actual, expected);
+        } else {
+            assert!(
+                (actual - expected).abs() < f64::EPSILON,
+                "expected {expected}, got {actual}"
+            );
+        }
+    }
+
     #[test]
     fn rejects_insecure_endpoint() {
         let e = CompshareClient::new(
@@ -1559,7 +1575,7 @@ mod tests {
             disk_size_gb: 100,
         };
         let r = c.price(&req).unwrap();
-        assert_eq!(r.price_details[0].total(), 2.5);
+        assert_float_eq(r.price_details[0].total(), 2.5);
         let body = c.transport().requests()[0].body.clone().unwrap();
         assert!(body.contains("Memory=65536"), "{body}");
         assert!(body.contains("ChargeType=Postpay"), "{body}");

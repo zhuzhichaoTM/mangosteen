@@ -241,7 +241,7 @@ impl GatewayServer {
     pub(crate) fn get_settings(&self) -> Response {
         let cfg = {
             let gw = self.gateway.as_ref();
-            gw.config().clone()
+            gw.config()
         };
 
         let providers: Vec<serde_json::Value> = cfg

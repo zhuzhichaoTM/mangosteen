@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use crate::http::request::REMOTE_HEADER_BYTES;
 use crate::http::server::*;
 use mangosteen_core::openai::ErrorResponse;
 use mangosteen_core::MnError;
@@ -140,7 +139,7 @@ impl GatewayServer {
         let (cfg, models, gw_for_deploy) = {
             let gw = self.gateway.as_ref();
             (
-                gw.config().clone(),
+                gw.config(),
                 // ModelStore 是 Clone 的（内部只有路径 + 策略）。
                 // 克隆一份给闭包用，下载线程全程不持网关锁。
                 gw.models().clone(),
@@ -300,23 +299,14 @@ impl GatewayServer {
             };
             // 远端元数据预取所需：源、模型引用、下载选项快照。
             // 这一份给 prepare 阶段用（HTTP Range 只取头部）。
-            let probe_source = source.clone();
-            let probe_model = model.clone();
-            let probe_opts = opts.clone();
-            // 模型名与量化用于「预取失败」时的粗估兜底
-            let est_name = model_name_for_estimate(&model);
-            let est_quant = model
-                .quant_from_filename()
-                .unwrap_or(mangosteen_core::model::Quantization::Q4KM);
-            let est_size = opts.expected_bytes.unwrap_or(0);
+            // 注意：source/model/opts 在外层 spawn 中仍被使用，这里用引用计算 dl_spec。
 
             // ---- 第 1 段：准备（评估 → 选设备 → 配置）----
-            let jobs_p = jobs.clone();
             let jid_p = jid.clone();
+            let jobs_p = jobs.clone();
             let gw_p = Arc::clone(&gw);
             // 本地已存在的最终文件路径：优先读它做精确评估。
             // 远端预取要走网络（实测 5 秒），文件就在本地时没必要绕这一圈。
-            let local_final_path = final_path.clone();
 
             // 云端直连下载所需的「从哪下、多大」。
             //
@@ -327,10 +317,10 @@ impl GatewayServer {
             // 地址用与本地下载完全相同的 `download_url` 规则拼出，
             // 保证云端拿到的就是用户选的那个文件。
             let dl_spec: Option<mangosteen_orchestration::assess::ModelDownloadSpec> =
-                match probe_source.download_url(&probe_model) {
+                match source.download_url(&model) {
                     Ok(url) => Some(mangosteen_orchestration::assess::ModelDownloadSpec {
                         url,
-                        expected_bytes: probe_opts.expected_bytes,
+                        expected_bytes: opts.expected_bytes,
                         expected_sha256: None,
                     }),
                     Err(e) => {
@@ -368,68 +358,25 @@ impl GatewayServer {
                     "正在解析模型元数据并评估模型加载所需算力资源".to_string(),
                 );
 
-                let evaluated = if local_final_path.is_file() {
-                    // 本地已有 → 读盘解析，最准且零网络延迟
-                    let g = gw_p.as_ref();
-                    let ev = g.assessor_public().evaluate_file(&local_final_path, &req);
-                    match ev {
-                        Ok(ev) => {
-                            jobs_p.set_stage(
-                                &jid_p,
-                                mangosteen_orchestration::progress::DeployStage::Assessing,
-                                mangosteen_orchestration::progress::StageOutcome::Done,
-                                "模型评估完成，已输出模型加载所需算力资源".to_string(),
-                            );
-                            ev
-                        }
-                        Err(e) => {
-                            // 本地文件坏了 → 也会失败，但给准确原因
-                            jobs_p.set_stage(
-                                &jid_p,
-                                mangosteen_orchestration::progress::DeployStage::Assessing,
-                                mangosteen_orchestration::progress::StageOutcome::Failed,
-                                format!("本地模型文件无法解析：{e}"),
-                            );
-                            return Err(e);
-                        }
-                    }
-                } else {
-                    match mangosteen_base::download::probe_remote_metadata(
-                        &probe_source,
-                        &probe_model,
-                        &probe_opts,
-                        REMOTE_HEADER_BYTES,
-                    ) {
-                        Ok(meta) => {
-                            let g = gw_p.as_ref();
-                            let ev = g.evaluate_remote(&meta.info, &req);
-                            jobs_p.set_stage(
-                                &jid_p,
-                                mangosteen_orchestration::progress::DeployStage::Assessing,
-                                mangosteen_orchestration::progress::StageOutcome::Done,
-                                "模型评估完成，已输出模型加载所需算力资源（远端元数据）"
-                                    .to_string(),
-                            );
-                            ev
-                        }
-                        Err(e) => {
-                            // 预取失败不阻断部署，但必须如实标注为估算。
-                            let g = gw_p.as_ref();
-                            let ev = g.evaluate_estimated(&est_name, est_quant, est_size, &req);
-                            jobs_p.set_stage(
-                                &jid_p,
-                                mangosteen_orchestration::progress::DeployStage::Assessing,
-                                mangosteen_orchestration::progress::StageOutcome::Done,
-                                format!(
-                                    "模型评估完成，使用估算值输出模型加载所需算力资源：{}",
-                                    first_line(&e.to_string())
-                                ),
-                            );
-                            ev
-                        }
+                let g = gw_p.as_ref();
+                let evaluated = match g.evaluate(&req) {
+                    Ok(ev) => ev,
+                    Err(e) => {
+                        jobs_p.set_stage(
+                            &jid_p,
+                            mangosteen_orchestration::progress::DeployStage::Assessing,
+                            mangosteen_orchestration::progress::StageOutcome::Failed,
+                            format!("模型评估失败：{e}"),
+                        );
+                        return Err(e);
                     }
                 };
-
+                jobs_p.set_stage(
+                    &jid_p,
+                    mangosteen_orchestration::progress::DeployStage::Assessing,
+                    mangosteen_orchestration::progress::StageOutcome::Done,
+                    "模型评估完成，已输出模型加载所需算力资源".to_string(),
+                );
                 // 阶段 2/6、3/6 由 prepare_with_progress 内部上报
                 let sink_jobs = jobs_p.clone();
                 let sink_id = jid_p.clone();
@@ -479,8 +426,8 @@ impl GatewayServer {
             });
 
             let gw_rs = Arc::clone(&gw_for_abort);
-            let jobs_rs = jobs.clone();
-            let jid_rs = jid.clone();
+            let jobs_rs = jobs;
+            let jid_rs = jid;
             let resume: crate::pulljobs::ResumeHook = Arc::new(move |dep_id| {
                 let sink_jobs = jobs_rs.clone();
                 let sink_id = jid_rs.clone();
@@ -538,19 +485,14 @@ impl GatewayServer {
                             origin_label: record.plan.origin.label(),
                             api_key: record.plan.cloud.as_ref().and_then(|c| c.api_key.clone()),
                             tls: record.plan.cloud.as_ref().map(|c| c.tls).unwrap_or(false),
-                            tls_cert_path: record
-                                .plan
-                                .origin
-                                .instance_id()
-                                .map(|id| {
-                                    let p = mangosteen_platform::paths::config_dir(
-                                        &mangosteen_platform::paths::real_env,
-                                    )
-                                    .join("tls")
-                                    .join(format!("{id}.crt"));
-                                    p.is_file().then(|| p.to_string_lossy().to_string())
-                                })
-                                .flatten(),
+                            tls_cert_path: record.plan.origin.instance_id().and_then(|id| {
+                                let p = mangosteen_platform::paths::config_dir(
+                                    &mangosteen_platform::paths::real_env,
+                                )
+                                .join("tls")
+                                .join(format!("{id}.crt"));
+                                p.is_file().then(|| p.to_string_lossy().to_string())
+                            }),
                         },
                     );
                 }

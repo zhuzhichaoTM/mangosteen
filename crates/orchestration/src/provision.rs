@@ -16,6 +16,7 @@
 //! 「推理进程已就绪」，而不是一个漫长的黑盒等待。
 
 use super::*;
+use crate::progress::{stage_done, stage_done_warn, stage_enter, DeployStage};
 use mangosteen_engine::remote::SshTarget;
 use std::process::Command;
 
@@ -477,14 +478,15 @@ impl Orchestrator {
         // 六元组：(path, url, bytes, sha256, required, kind)。
         // required=true 的分片（如 flash-next 的 00002）下载失败必须阻断部署，
         // required=false 的可选辅助（mmproj/MTP）失败跳过不阻断。
-        let mut manifest: Vec<(
+        type ManifestEntry = (
             String,
             Option<String>,
             Option<u64>,
             Option<String>,
             bool,
             String,
-        )> = vec![(
+        );
+        let mut manifest: Vec<ManifestEntry> = vec![(
             cloud_plan.model_path.clone(),
             cloud_plan.download_url.clone(),
             cloud_plan.download_bytes,
@@ -716,7 +718,18 @@ impl Orchestrator {
         // 自定义节点不重置远端密码，但节点配置阶段仍必须完成 SSH 免密：
         // 先用用户保存的原始密码安装公钥，确认密钥登录成功后，后续
         // 依赖安装、引擎准备、模型下载和隧道全部改用密钥认证。
+        // Starting：SSH 免密 + 访问可达确认
+        stage_enter(
+            sink,
+            DeployStage::Starting,
+            format!("正在连接自建节点 {}:{}", device.ssh.host, device.ssh.port),
+        );
         let ssh = mangosteen_provider::orchestrator::configure_existing_ssh_access(&device.ssh)?;
+        stage_done(
+            sink,
+            DeployStage::Starting,
+            format!("节点 SSH 已就绪：{}", device.ssh.host),
+        );
 
         let mut cloud_plan = plan
             .cloud
@@ -753,6 +766,23 @@ impl Orchestrator {
             Some(&cfg.cloud.llama_server_sha256),
             gpu_model.as_deref(),
         )?;
+        // Installing：引擎二进制已就绪（configure_node 内已完成下载 + test -x）
+        stage_enter(
+            sink,
+            DeployStage::Installing,
+            format!(
+                "引擎 {} 已就绪，确认可执行",
+                cloud_plan.engine.engine.display_name()
+            ),
+        );
+        stage_done(
+            sink,
+            DeployStage::Installing,
+            format!(
+                "引擎 {} 安装确认完成",
+                cloud_plan.engine.engine.display_name()
+            ),
+        );
         // sshd 加固不在此处执行（2026-11-18 用户裁决）：调整到「模型部署
         // 成功后」统一加固——下载/启动/健康检查期间 root 通道保持可用
         // （失败修复、依赖补装可能需要），部署成功才是真正的加固时机。
@@ -846,6 +876,15 @@ impl Orchestrator {
         // 端口对已在 prepare_inner 统一分配（local_port + engine_port 绑定），
         // 此处直接使用 cloud_plan 中的值，不再重新分配。
         let local_port = cloud_plan.local_port;
+        // Starting：创建/启动云侧节点，确保节点可用、访问可达
+        stage_enter(
+            sink,
+            DeployStage::Starting,
+            format!(
+                "正在创建云侧节点，规格约束：显存≥{} GiB",
+                constraints.min_vram_bytes as f64 / (1 << 30) as f64
+            ),
+        );
         let p = orchestrator.provision_resources(
             &constraints,
             &cloud_plan,
@@ -867,6 +906,14 @@ impl Orchestrator {
             node_ip, node_ssh_port, instance.id
         ));
         perf.leave("实例创建完成");
+        stage_done(
+            sink,
+            DeployStage::Starting,
+            format!(
+                "节点已就绪：{}:{} · 实例 {}",
+                node_ip, node_ssh_port, instance.id
+            ),
+        );
         perf.enter("节点配置(依赖安装+引擎准备)");
         let instance = p
             .instance
@@ -996,6 +1043,20 @@ impl Orchestrator {
             Some(&cfg.cloud.llama_server_sha256),
             gpu_model.as_deref(),
         )?;
+        // Installing：引擎二进制已就绪（configure_node 内已完成下载 + test -x）
+        stage_enter(
+            sink,
+            DeployStage::Installing,
+            format!("引擎 {} 已就绪，确认可执行", engine_name),
+        );
+        stage_done(
+            sink,
+            DeployStage::Installing,
+            format!(
+                "引擎 {} 安装确认完成：{}:{}",
+                engine_name, node_ip, node_ssh_port
+            ),
+        );
         // sshd 加固不在此处执行（2026-11-18 用户裁决）：调整到「模型部署
         // 成功后」统一加固——与 deploy_instance 路径一致，下载/启动/健康
         // 检查期间 root 通道保持可用。
@@ -1060,23 +1121,15 @@ impl Orchestrator {
     }
 
     /// **启动模型阶段**：拉起引擎并等待 `/health`。
+    ///
+    /// perf trace 由 `commit_cloud_inner` 统一管理，避免嵌套实例导致
+    /// 输出两次 `[perf] ═══ 部署耗时汇总`（2026-12-03 修复）。
     pub fn commit_cloud(
         &self,
         prepared: PreparedCloud,
         sink: crate::progress::ProgressSink<'_>,
     ) -> MnResult<DeploymentPlan> {
-        // 性能统计：启动模型阶段全程计时
-        let mut perf = DeployPerfTrace::new(&prepared.id);
-        perf.enter("启动模型(拉引擎+健康检查)");
         let result = self.commit_cloud_inner(prepared, sink);
-        perf.leave("启动模型完成");
-        match &result {
-            Ok(_) => perf.finish(true),
-            Err(e) => {
-                perf.note(&format!("启动失败: {e}"));
-                perf.finish(false);
-            }
-        }
         if let Err(e) = &result {
             sink(
                 crate::progress::DeployStage::Failed,
@@ -1092,7 +1145,7 @@ impl Orchestrator {
         prepared: PreparedCloud,
         sink: crate::progress::ProgressSink<'_>,
     ) -> MnResult<DeploymentPlan> {
-        use crate::progress::{DeployStage, StageOutcome};
+        use crate::progress::DeployStage;
 
         let PreparedCloud {
             id,
@@ -1134,8 +1187,9 @@ impl Orchestrator {
         }
 
         let launch_config = self.cloud_launch_config(&cloud_plan)?;
-        // 性能统计：启动模型子阶段全程计时
+        // 性能统计：启动模型子阶段全程计时（唯一 perf 实例，避免嵌套汇总）
         let mut perf = DeployPerfTrace::new(&id);
+        perf.enter("启动模型(拉引擎+健康检查)");
         //
         // 云厂商实例在创建时已由 `SelectionConstraints.min_vram_bytes` 按规格
         // 保证显存，不需要也不应该再走一次 SSH 查询——SSH 一时不可用
@@ -1281,13 +1335,28 @@ impl Orchestrator {
             let ready_cmd = probe.command_template.clone();
             // 部署去重（2026-11-25 用户要求）：启动前检查端口是否已监听，
             // 已监听则跳过启动（模型可能已部署）。
+            // scheme 必须与就绪探测一致（tls_on 决定 http/https）——
+            // 硬编码 http 对 TLS 引擎（llama.cpp --ssl-*）永远探测失败，
+            // 会把「已在跑的实例」误判成未运行而重复拉起第二个进程。
             let model_name = cloud_plan
                 .model_path
                 .rsplit('/')
                 .next()
                 .unwrap_or(&cloud_plan.model_path);
+            // TLS 引擎自签证书 CN=llama-server，hostname 校验需 --resolve
+            // 映射回环（与 probe_ready 的 command_template 同款）。
+            let dedup_curl_opts = if tls_on {
+                format!("--insecure --resolve llama-server:{engine_port}:127.0.0.1")
+            } else {
+                String::new()
+            };
+            let dedup_url = if tls_on {
+                format!("https://llama-server:{engine_port}{health_path}")
+            } else {
+                format!("http://127.0.0.1:{engine_port}{health_path}")
+            };
             let dedup_probe = format!(
-                "curl -fsS --max-time 3 http://127.0.0.1:{engine_port}{health_path} 2>/dev/null | grep -q '{model_name}' && echo already_running || echo not_running"
+                "curl -fsS --max-time 3 {dedup_curl_opts} '{dedup_url}' 2>/dev/null | grep -q '{model_name}' && echo already_running || echo not_running"
             );
             let mut already_running = false;
             if let Ok(out) = mangosteen_engine::remote::ssh_exec(&ssh, &dedup_probe, 15) {
@@ -1489,6 +1558,36 @@ impl Orchestrator {
             return Err(e);
         }
         perf.leave("健康检查通过");
+        // ---- Validating：模型会话测试（隧道健康检查通过后、set Ready 前）----
+        stage_enter(sink, DeployStage::Validating, "正在进行模型会话质量评估...");
+        let validation = crate::validate::validate_model_session(
+            local_port,
+            &crate::validate::validating_model_name(&cloud_plan),
+            cloud_plan.engine.api_key.as_deref(),
+            cloud_plan.tls,
+            cloud_plan
+                .tls_cert_path
+                .as_deref()
+                .map(std::path::Path::new),
+        );
+        match validation {
+            Ok(v) if v.usable => {
+                stage_done(sink, DeployStage::Validating, v.detail);
+            }
+            Ok(v) => {
+                // 会话测试未通过：不回滚，标记 warning，继续流向 Ready
+                stage_done_warn(sink, DeployStage::Validating, v.detail.clone());
+                // 将 warning 写入台账，供 deployments() 接口透出
+                if let Some(mut rec) = self.state.get(&id)? {
+                    rec.validation_warning = Some(v.detail);
+                    let _ = self.state.upsert(rec);
+                }
+            }
+            Err(e) => {
+                stage_done_warn(sink, DeployStage::Validating, format!("会话测试异常：{e}"));
+            }
+        }
+
         // sshd 加固（2026-11-18 用户裁决：root 密码与密钥的禁止时机调整到
         // 「模型部署成功后」）：部署完全成功（健康检查通过）才禁用 root——
         // 下载/启动/健康检查期间 root 通道保持可用（失败修复、依赖补装、
@@ -1503,25 +1602,14 @@ impl Orchestrator {
                 ssh.host
             );
         }
-        // 性能统计：启动阶段完成
-        perf.finish(true);
 
-        self.state.set_status(&id, DeploymentStatus::Ready, None)?;
-        sink(
-            DeployStage::Launching,
-            StageOutcome::Done,
-            format!(
-                "推理进程已就绪（{} 通过）· 节点 {}@{}",
-                cloud_plan.engine.engine.capabilities().health_path,
-                ssh.user,
-                ssh.host
-            ),
-        );
-        // 启动阶段通过引导隧道完成健康检查；此处确认同一条本地网关到
-        // 远端模型通道仍然可用，并将其作为独立的业务阶段上报。
-        sink(
+        // 隧道复核健康检查（2026-12-03 修复）：启动阶段通过引导隧道完成
+        // 健康检查；此处确认同一条本地网关到远端模型通道仍然可用。
+        // 移到 perf.finish 之前并纳入「隧道复核」子阶段计时，
+        // 避免汇总表遗漏这 ~10s 的防御性检查。
+        stage_enter(
+            sink,
             DeployStage::Tunneling,
-            StageOutcome::Running,
             format!("正在建立本地网关到远端模型的隧道：127.0.0.1:{local_port}"),
         );
         // 隧道健康检查：llama.cpp /health 也需要 Bearer（与启动检查一致），
@@ -1530,6 +1618,7 @@ impl Orchestrator {
             .tls_cert_path
             .as_deref()
             .map(std::path::Path::new);
+        perf.enter("隧道复核");
         if let Err(e) = mangosteen_engine::remote::wait_http_ready_full(
             &health,
             Duration::from_secs(10),
@@ -1537,22 +1626,46 @@ impl Orchestrator {
             cloud_plan.engine.api_key.as_deref(),
             cacert,
         ) {
+            perf.leave("隧道复核失败");
             self.rollback_failed_cloud(&id, &ssh, &workdir, &plan.origin, &e);
+            perf.finish(false);
             return Err(e);
         }
-        sink(
+        perf.leave("隧道复核通过");
+        stage_done(
+            sink,
             DeployStage::Tunneling,
-            StageOutcome::Done,
             format!("本地网关已接通远端模型：127.0.0.1:{local_port}"),
+        );
+
+        // 性能统计：启动阶段完成（含隧道复核）
+        perf.finish(true);
+
+        self.state.set_status(&id, DeploymentStatus::Ready, None)?;
+        stage_done(
+            sink,
+            DeployStage::Launching,
+            format!(
+                "推理进程已就绪（{} 通过）· 节点 {}@{}",
+                cloud_plan.engine.engine.capabilities().health_path,
+                ssh.user,
+                ssh.host
+            ),
         );
         // 隧道建立完成后再落一次节点信息：此后 UI 展示的 IP／端口
         // 就是「当前真正可连的地址」，而不是 prepare 阶段的占位值。
+        // 同时把 TLS 协商结果（cloud_plan.tls / tls_cert_path）一并
+        // 写回台账——下游 runprobe 探活、网关 rebuild_snapshot 路由
+        // 都读台账的 tls 标记决定 http/https，协商值不落账则下游
+        // 会按 prepare 阶段旧值走错 scheme（2026-12-03 修复）。
         if let Some(mut rec) = self.state.get(&id)? {
             if let Some(c) = rec.plan.cloud.as_mut() {
                 c.node_ip = Some(ssh.host.clone());
                 c.node_ssh_port = Some(ssh.port);
                 c.node_ssh_user = Some(ssh.user);
                 c.local_port = local_port;
+                c.tls = cloud_plan.tls;
+                c.tls_cert_path = cloud_plan.tls_cert_path.clone();
             }
             self.state.upsert(rec)?;
         }

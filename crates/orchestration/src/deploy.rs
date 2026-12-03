@@ -4,7 +4,8 @@
 //! `Orchestrator` 的字段在 `super` 中定义，子模块可直接访问。
 
 use super::*;
-use mangosteen_core::plan::DeploymentPlan;
+use crate::progress::{stage_done, stage_enter, stage_fail};
+use mangosteen_core::plan::{DeploymentPlan, SearchCandidate};
 
 #[path = "provision.rs"]
 mod cloud;
@@ -248,6 +249,21 @@ impl Orchestrator {
             )));
         }
 
+        // ---- 1. Searching：云端搜索（按价格升序输出可用 GPU 规格）----
+        stage_enter(sink, DeployStage::Searching, "正在查询可用云端 GPU 规格...");
+        let candidates = match self.cloud_searching(&evaluated, req, sink) {
+            Ok(c) => c,
+            Err(e) => {
+                stage_fail(sink, DeployStage::Searching, e.to_string());
+                return Err(e);
+            }
+        };
+        stage_done(
+            sink,
+            DeployStage::Searching,
+            format!("云端可用候选 {} 个，已按价格升序排列", candidates.len()),
+        );
+
         // ---- 2. 决策：远端节点（云端/已保存设备）----
         //
         // 产品层面仅部署到远端节点（本地推理交给 Ollama）。
@@ -265,6 +281,7 @@ impl Orchestrator {
                 return Err(e);
             }
         };
+        cloud_plan.search_candidates = Some(candidates);
 
         // ---- 端口对分配：local_port + engine_port 绑定 ----
         //
@@ -351,5 +368,64 @@ impl Orchestrator {
             mangosteen_core::time::now_unix_millis(),
             seq & 0xfff
         ) + &format!("-{}", sanitize(display_name))
+    }
+
+    /// Searching 阶段：调本地已配置云厂商驱动查询可用 GPU 规格，
+    /// 按价格升序排列输出候选列表。
+    ///
+    /// 仅列出候选、不创建资源。结果供后续 Starting/Selecting 复用，
+    /// 避免重复调用厂商 API。
+    fn cloud_searching(
+        &self,
+        evaluated: &Evaluated,
+        req: &DeploymentRequest,
+        _sink: crate::progress::ProgressSink<'_>,
+    ) -> MnResult<Vec<SearchCandidate>> {
+        let cloud = self.cloud();
+        let Some(orchestrator) = cloud.as_ref() else {
+            // 没有配置云服务商：返回空候选，Searching 阶段正常结束，
+            // 后续 Selecting 会尝试已保存设备（若无也会失败）。
+            return Ok(Vec::new());
+        };
+
+        let (all, _latencies) = match orchestrator.collect_candidates() {
+            Ok(v) => v,
+            Err(_) => return Ok(Vec::new()), // 厂商查询全部失败：返回空候选
+        };
+
+        // 构造约束：从评估结果和请求中提取资源需求
+        let constraints = SelectionConstraints {
+            min_vram_bytes: evaluated
+                .assessment
+                .requirement
+                .total_bytes()
+                .saturating_div(2), // 粗略按一半作为显存下限，避免过度过滤
+            min_memory_bytes: evaluated.assessment.requirement.total_bytes(),
+            min_disk_bytes: evaluated
+                .spec
+                .file_size_bytes
+                .saturating_mul(2)
+                .max(50 << 30),
+            max_price_per_hour: req.max_price_per_hour,
+            allowed_providers: Vec::new(),
+            allowed_regions: Vec::new(),
+            require_stock: self.config().scheduler.require_stock,
+        };
+
+        // 按价格升序排序（满足硬约束的候选）
+        let ordered = constraints.cheapest_first(&all);
+
+        Ok(ordered
+            .into_iter()
+            .map(|(provider, spec)| SearchCandidate {
+                provider,
+                spec_id: spec.spec_id.clone(),
+                gpu_model: spec.spec.gpu.model.clone(),
+                region: spec.region.clone(),
+                price_per_hour: spec.price.per_hour_cny,
+                vram_bytes: spec.spec.gpu.total_vram_bytes(),
+                stock: spec.stock,
+            })
+            .collect())
     }
 }

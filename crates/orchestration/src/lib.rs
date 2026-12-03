@@ -34,6 +34,7 @@ pub mod perf;
 pub mod progress;
 pub mod scheduler;
 mod template_plan;
+pub mod validate;
 
 pub use assess::{Assessor, ComputeTarget, DeploymentRequest, Evaluated, ModelDownloadSpec};
 pub use backend::BackendTarget;

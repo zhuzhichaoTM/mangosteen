@@ -327,7 +327,6 @@ pub fn run(args: Args) -> MnResult<i32> {
     // 自动注入引擎 key，无网关鉴权 = 无成本推理）。
     // 持久化写回 config.toml（require_api_key=true + api_key），
     // 重启网关/重启机器后仍然生效。
-    let mut cfg = cfg;
     let mut auto_token_printed: Option<String> = None;
     {
         // 台账是否存在 ready 的云端部署（决定要不要自动开鉴权）

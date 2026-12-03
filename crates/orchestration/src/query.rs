@@ -473,6 +473,7 @@ mod tests {
                 device_id: None,
                 reuse_instance_id: None,
                 reuse_provider: None,
+                search_candidates: None,
 
                 engine_name: None,
                 engine_download_url: None,

@@ -432,19 +432,14 @@ pub(crate) fn rebuild_snapshot(
                             .unwrap_or(c.tls)
                     })
                     .unwrap_or(false),
-                tls_cert_path: record
-                    .plan
-                    .origin
-                    .instance_id()
-                    .map(|id| {
-                        let p = mangosteen_platform::paths::config_dir(
-                            &mangosteen_platform::paths::real_env,
-                        )
-                        .join("tls")
-                        .join(format!("{id}.crt"));
-                        p.is_file().then(|| p.to_string_lossy().to_string())
-                    })
-                    .flatten(),
+                tls_cert_path: record.plan.origin.instance_id().and_then(|id| {
+                    let p = mangosteen_platform::paths::config_dir(
+                        &mangosteen_platform::paths::real_env,
+                    )
+                    .join("tls")
+                    .join(format!("{id}.crt"));
+                    p.is_file().then(|| p.to_string_lossy().to_string())
+                }),
             },
         );
     }

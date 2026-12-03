@@ -84,6 +84,7 @@ pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[allow(dead_code)]
 pub(crate) const REMOTE_HEADER_BYTES: u64 = 8 * 1024 * 1024;
 
 /// 十六进制字符 → 数值。

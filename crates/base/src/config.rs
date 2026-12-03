@@ -367,7 +367,7 @@ mod tests {
 
         let s = ConfigStore::new(ConfigPaths {
             explicit: None,
-            user_config_dir: user.clone(),
+            user_config_dir: user,
             system_config_dir: Some(sys.clone()),
         });
         s.save_to(&minimal_config(), &sys.join("config.toml"))

@@ -21,10 +21,12 @@
 //! | [`resmon`] | 实时资源采样（CPU 占用率、可用内存、进程 RSS） |
 //! | [`docconv`] | 富文档转换命令选择（各平台工具差异收敛点） |
 //! | [`ssh`] | SSH 客户端适配：askpass 脚本、可执行名、`/dev/null` 等价物 |
+//! | [`json_store`] | 通用 JSON 单文件存储：原子写 + 私有权限 + 可选备份 |
 
 pub mod docconv;
 pub mod fs;
 pub mod hardware;
+pub mod json_store;
 pub mod paths;
 pub mod process;
 pub mod resmon;

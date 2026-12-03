@@ -214,6 +214,28 @@ pub struct AuxFile {
     pub required: bool,
 }
 
+/// 模板内置的模型架构规格参数，用于去 GGUF 依赖的评估与节点选择。
+/// 各字段来自模板正文的 `model_params:` 嵌套段，缺省为 None（走估算兜底）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelSpecParams {
+    /// 参数量（十亿，如 0.5 / 27.0）
+    pub params_b: Option<f64>,
+    /// Transformer 层数
+    pub n_layers: Option<u32>,
+    /// 注意力头数
+    pub n_heads: Option<u32>,
+    /// KV 头数（GQA/MQA 时可能少于 n_heads）
+    pub n_kv_heads: Option<u32>,
+    /// 隐藏维度
+    pub embedding_dim: Option<u32>,
+    /// 词表大小
+    pub vocab_size: Option<u32>,
+    /// 原生上下文上限（token 数）
+    pub native_context: Option<u32>,
+    /// 模型文件大小（字节）
+    pub file_size_bytes: Option<u64>,
+}
+
 /// 模板解释后的**统一部署规格**。
 ///
 /// 下游（`build_cloud_plan`、下载、引擎启动）只消费这个结构，不必知道
@@ -290,6 +312,9 @@ pub struct ModelDeploySpec {
     pub resource_vram_bytes: Option<u64>,
     pub resource_memory_bytes: Option<u64>,
     pub resource_disk_bytes: Option<u64>,
+    /// 模板内置的模型架构规格参数（用于去 GGUF 依赖的评估）。
+    /// 由三个 schema 从模板正文的 `model_params:` 嵌套段解析，缺省全 None。
+    pub model_params: ModelSpecParams,
 }
 
 impl ModelDeploySpec {
@@ -392,10 +417,10 @@ pub fn supported_models() -> Vec<&'static str> {
         .collect()
 }
 
-/// 内置配置模板：`(模型名, 槽位名, 显示名, 正文)`。
-///
-/// ## 为什么内置模板也放这里
-///
+// 内置配置模板：`(模型名, 槽位名, 显示名, 正文)`。
+//
+// ## 为什么内置模板也放这里
+//
 
 /* ------------------------------------------------------------ 通用单文件模型 */
 
@@ -456,6 +481,7 @@ impl ModelTemplateSchema for SimpleGgufSchema {
             draft_cache_v: None,
             spec_type: None,
             extra_args: extra_args_llama(raw),
+            model_params: parse_model_params(raw),
         })
     }
 }
@@ -649,6 +675,7 @@ impl ModelTemplateSchema for Qwen38Schema {
             draft_cache_v,
             spec_type,
             extra_args,
+            model_params: parse_model_params(raw),
         })
     }
 }
@@ -827,11 +854,44 @@ impl ModelTemplateSchema for QwenFlashNextSchema {
             draft_cache_v: None,
             spec_type: None,
             extra_args,
+            model_params: parse_model_params(raw),
         })
     }
 }
 
 /* -------------------------------------------------------------------- 工具 */
+
+/// 从模板正文的 `model_params:` 嵌套段解析模型架构规格参数。
+/// `parse_raw` 已支持一层嵌套，子键值均为字符串，这里手动 parse 数字类型。
+fn parse_model_params(raw: &RawTemplate) -> ModelSpecParams {
+    let nested = raw.nested.get("model_params");
+    ModelSpecParams {
+        params_b: nested
+            .and_then(|m| m.get("params_b"))
+            .and_then(|s| s.trim().parse::<f64>().ok()),
+        n_layers: nested
+            .and_then(|m| m.get("n_layers"))
+            .and_then(|s| s.trim().parse::<u32>().ok()),
+        n_heads: nested
+            .and_then(|m| m.get("n_heads"))
+            .and_then(|s| s.trim().parse::<u32>().ok()),
+        n_kv_heads: nested
+            .and_then(|m| m.get("n_kv_heads"))
+            .and_then(|s| s.trim().parse::<u32>().ok()),
+        embedding_dim: nested
+            .and_then(|m| m.get("embedding_dim"))
+            .and_then(|s| s.trim().parse::<u32>().ok()),
+        vocab_size: nested
+            .and_then(|m| m.get("vocab_size"))
+            .and_then(|s| s.trim().parse::<u32>().ok()),
+        native_context: nested
+            .and_then(|m| m.get("native_context"))
+            .and_then(|s| s.trim().parse::<u32>().ok()),
+        file_size_bytes: nested
+            .and_then(|m| m.get("file_size_bytes"))
+            .and_then(|s| s.trim().parse::<u64>().ok()),
+    }
+}
 
 fn require(raw: &RawTemplate, key: &str) -> MnResult<String> {
     raw.get(key)

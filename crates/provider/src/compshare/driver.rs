@@ -611,7 +611,6 @@ impl<T: Transport> CompshareDriver<T> {
             let handles: Vec<_> = candidates
                 .iter()
                 .map(|item| {
-                    let client = client;
                     let capacity_req = CapacityRequest {
                         gpu_type: item.name.clone(),
                         machine_type: self.config.machine_type.clone(),
@@ -902,11 +901,7 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
     ///
     /// 厂商要求「仅 `Stopped` 可删除」，所以这里自动完成
     /// 关机 → 等待 Stopped → 删除 的完整流程。
-
-    /// 销毁实例。
     ///
-    /// 厂商要求「仅 `Stopped` 可删除」，所以这里自动完成
-    /// 关机 → 等待 Stopped → 删除 的完整流程。
     /// 这是本驱动最重要的一个业务补偿：编排器回滚时直接调 `destroy`，
     /// 若这里不做补偿，运行中的实例永远删不掉，用户会一直被计费。
     fn destroy(&self, instance_id: &str) -> MnResult<()> {
@@ -987,7 +982,7 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
     /// `GetCompShareInstanceMonitor` 的 `Region` **必填且必须与实例所在地域一致**
     /// （这是这条链路最容易出错的地方）。如果直接用客户端配置的地域去查，
     /// 而实例其实建在别的地域，厂商会对该实例静默返回空 `List`——
-
+    ///
     fn instance_metrics(&self, instance_id: &str) -> MnResult<Option<InstanceMetrics>> {
         // 1. 定位实例真实地域（不限地域查询，避免误判）
         let raw = match self.describe_raw_any_scope(instance_id) {
@@ -1306,6 +1301,22 @@ mod tests {
         ])
     }
 
+    /// 测试辅助：比较两个 f64 是否近似相等（容忍浮点误差）。
+    /// 用于替代 assert_eq! 对 float 的严格比较。
+    #[cfg(test)]
+    fn assert_float_eq(actual: f64, expected: f64) {
+        if expected.is_nan() {
+            assert!(actual.is_nan(), "expected NaN, got {actual}");
+        } else if expected.is_infinite() {
+            assert_eq!(actual, expected);
+        } else {
+            assert!(
+                (actual - expected).abs() < f64::EPSILON,
+                "expected {expected}, got {actual}"
+            );
+        }
+    }
+
     #[test]
     fn list_specs_aggregates_types_capacity_and_price() {
         // 默认 max_gpu_count = 1（个人场景单卡），故只应得到 1 卡档
@@ -1313,7 +1324,7 @@ mod tests {
         let specs = d.list_available_specs().unwrap();
         assert_eq!(specs.len(), 1, "{specs:?}");
         assert_eq!(specs[0].spec_id, "4090/1x16c/64g");
-        assert_eq!(specs[0].price.per_hour_cny, 2.5);
+        assert_float_eq(specs[0].price.per_hour_cny, 2.5);
         assert_eq!(specs[0].stock, Some(1));
         assert_eq!(specs[0].spec.gpu.model, "RTX 4090");
         // A100 售罄（Status=SoldOut），不应出现
@@ -1355,7 +1366,7 @@ mod tests {
         assert_eq!(specs.len(), 2);
         let unpriced = specs
             .iter()
-            .filter(|s| s.price.per_hour_cny == f64::MAX)
+            .filter(|s| (s.price.per_hour_cny - f64::MAX).abs() < f64::EPSILON)
             .count();
         assert_eq!(unpriced, 1, "超预算的规格应标记为价格未知：{specs:?}");
     }

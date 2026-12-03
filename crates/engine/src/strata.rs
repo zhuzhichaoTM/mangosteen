@@ -472,12 +472,7 @@ impl EnginePlugin for StrataEngine {
     }
 
     /// 启动失败诊断：tail strata.log 末尾 30 行。
-    fn start_diagnostics(
-        &self,
-        target: &SshTarget,
-        workdir: &str,
-        port: u16,
-    ) -> MnResult<String> {
+    fn start_diagnostics(&self, target: &SshTarget, workdir: &str, port: u16) -> MnResult<String> {
         let wd = workdir.trim_end_matches('/');
         let log = format!("{wd}/strata.log");
         let tail = remote::ssh_exec(

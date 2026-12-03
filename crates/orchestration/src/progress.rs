@@ -37,6 +37,7 @@
 //! 模型量化属于独立的可选工具能力，不属于部署主链路；部署使用已经准备好的
 //! GGUF 文件，因此部署阶段列表不再包含“模型量化”。
 
+use mangosteen_core::MnError;
 /// 部署阶段。
 ///
 /// 顺序即 [`DeployStage::STEPS`] 的顺序；`Ready` / `Failed` 是终态，
@@ -45,16 +46,24 @@
 pub enum DeployStage {
     /// 模型评估：解析规格、估算资源需求、判断本地是否可承载
     Assessing,
+    /// 云端搜索：调本地已配置云厂商驱动查可用 GPU 规格，按价格升序输出。
+    Searching,
     /// 设备选择：本地还是云端，具体哪个设备
     Selecting,
-    /// 设备配置：上下文长度、线程数、端口、卸载策略
+    /// 节点启动：创建/启动云侧节点，确保节点可用、访问可达。
+    Starting,
+    /// 节点配置：远端依赖安装、工作目录准备。
     Configuring,
+    /// 引擎安装：推理引擎前置依赖下载、引擎下载、可执行性确认。
+    Installing,
     /// 模型下载：含 SHA 校验与台账登记
     Downloading,
     /// 启动模型：拉起引擎进程并等待健康检查
     Launching,
     /// 建立本地网关到远端模型的 SSH 隧道
     Tunneling,
+    /// 模型会话测试：响应质量评估，初步判断模型是否可用。
+    Validating,
     /// 已就绪
     Ready,
     /// 失败
@@ -67,11 +76,15 @@ impl DeployStage {
     /// 前端按这个数组渲染步骤条，所以**顺序即 UI 顺序**。
     pub const STEPS: &'static [DeployStage] = &[
         DeployStage::Assessing,
+        DeployStage::Searching,
         DeployStage::Selecting,
+        DeployStage::Starting,
         DeployStage::Configuring,
+        DeployStage::Installing,
         DeployStage::Downloading,
         DeployStage::Launching,
         DeployStage::Tunneling,
+        DeployStage::Validating,
     ];
 
     /// 稳定标识（JSON 字段值，前端按它匹配样式）。
@@ -80,11 +93,15 @@ impl DeployStage {
     pub fn id(&self) -> &'static str {
         match self {
             DeployStage::Assessing => "assessing",
+            DeployStage::Searching => "searching",
             DeployStage::Downloading => "downloading",
             DeployStage::Selecting => "selecting",
+            DeployStage::Starting => "starting",
             DeployStage::Configuring => "configuring",
+            DeployStage::Installing => "installing",
             DeployStage::Launching => "launching",
             DeployStage::Tunneling => "tunneling",
+            DeployStage::Validating => "validating",
             DeployStage::Ready => "ready",
             DeployStage::Failed => "failed",
         }
@@ -94,11 +111,15 @@ impl DeployStage {
     pub fn label(&self) -> &'static str {
         match self {
             DeployStage::Assessing => "模型评估",
+            DeployStage::Searching => "云端搜索",
             DeployStage::Downloading => "模型下载",
             DeployStage::Selecting => "设备选择",
-            DeployStage::Configuring => "设备配置",
+            DeployStage::Starting => "节点启动",
+            DeployStage::Configuring => "节点配置",
+            DeployStage::Installing => "引擎安装",
             DeployStage::Launching => "启动模型",
             DeployStage::Tunneling => "建立隧道",
+            DeployStage::Validating => "模型会话测试",
             DeployStage::Ready => "已就绪",
             DeployStage::Failed => "失败",
         }
@@ -200,6 +221,40 @@ pub type ProgressSink<'a> = &'a (dyn Fn(DeployStage, StageOutcome, String) + Sen
 /// 空实现（CLI 等不需要进度的调用方用）。
 pub fn noop_sink(_stage: DeployStage, _outcome: StageOutcome, _detail: String) {}
 
+/// 上报「进入阶段」，自动带 `[stage:<id>] enter` 关键词，并同时输出终端日志。
+pub fn stage_enter(sink: ProgressSink<'_>, stage: DeployStage, detail: impl Into<String>) {
+    let d = detail.into();
+    sink(stage, StageOutcome::Running, d.clone());
+    eprintln!("[stage:{}] enter {}", stage.id(), d);
+}
+
+/// 上报「阶段完成」，自动带 `[stage:<id>] done` 关键词，并同时输出终端日志。
+pub fn stage_done(sink: ProgressSink<'_>, stage: DeployStage, detail: impl Into<String>) {
+    let d = detail.into();
+    sink(stage, StageOutcome::Done, d.clone());
+    eprintln!("[stage:{}] done {}", stage.id(), d);
+}
+
+/// 上报「阶段完成但带警告」，自动带 `[stage:<id>] done` 关键词（详情中包含 warning 标识）。
+/// 用于 Validating 会话测试未通过但部署仍标 Ready 的场景。
+pub fn stage_done_warn(sink: ProgressSink<'_>, stage: DeployStage, detail: impl Into<String>) {
+    let d = format!("warning：{}", detail.into());
+    sink(stage, StageOutcome::Done, d.clone());
+    eprintln!("[stage:{}] done {}", stage.id(), d);
+}
+
+/// 上报「阶段失败」，自动带 `[stage:<id>] fail` 关键词，并返回 Err（供 `?` 链式用）。
+pub fn stage_fail(
+    sink: ProgressSink<'_>,
+    stage: DeployStage,
+    detail: impl Into<String>,
+) -> MnError {
+    let d = detail.into();
+    sink(stage, StageOutcome::Failed, d.clone());
+    eprintln!("[stage:{}] fail {}", stage.id(), d);
+    MnError::bad_request(format!("阶段 {} 失败：{}", stage.id(), d))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,10 +265,15 @@ mod tests {
         // 否则前端步骤条会漏掉一步。
         for s in [
             DeployStage::Assessing,
-            DeployStage::Downloading,
+            DeployStage::Searching,
             DeployStage::Selecting,
+            DeployStage::Starting,
             DeployStage::Configuring,
+            DeployStage::Installing,
+            DeployStage::Downloading,
             DeployStage::Launching,
+            DeployStage::Tunneling,
+            DeployStage::Validating,
         ] {
             assert!(DeployStage::STEPS.contains(&s), "{} 不在 STEPS 里", s.id());
         }

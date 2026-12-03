@@ -80,13 +80,14 @@ impl Orchestrator {
                 // 不应随 UI 重启而改变。CLI 和 UI 共用同一套底层实现，端口分配必须一致。
                 // 例外：若 establish 因端口占用/残留隧道被迫换端口，必须回写台账，
                 // 否则 runprobe 探测旧端口、业务路由也指向旧端口。
-                let local_port = match self.establish_tunnel_for(&id, &cloud_plan, provider, instance_id) {
-                    Ok(port) => port,
-                    Err(e) => {
-                        errors.push(format!("{id}：恢复隧道失败：{e}"));
-                        continue;
-                    }
-                };
+                let local_port =
+                    match self.establish_tunnel_for(&id, &cloud_plan, provider, instance_id) {
+                        Ok(port) => port,
+                        Err(e) => {
+                            errors.push(format!("{id}：恢复隧道失败：{e}"));
+                            continue;
+                        }
+                    };
                 // 回写台账：若 establish 换了端口，台账必须同步
                 if local_port != cloud_plan.local_port {
                     if let Ok(Some(mut rec)) = self.state.get(&id) {
@@ -1145,18 +1146,14 @@ impl Orchestrator {
                         // 必须让用户看到「实例仍在运行/计费」的事实
                         // （用户实测：stop 显示成功但实例 running 计费，
                         // 只能手动 cloud instances stop）。
+                        let port_list = busy_ports
+                            .iter()
+                            .map(|p| p.to_string())
+                            .collect::<Vec<_>>()
+                            .join("、");
                         eprintln!(
-                            "[cloud] ⚠ 实例 {}/{} 保留（未关机）：{}",
-                            provider,
-                            instance_id,
-                            format!(
-                                "引擎端口 {} 仍被占用（可能有其他模型在推理）",
-                                busy_ports
-                                    .iter()
-                                    .map(|p| p.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join("、")
-                            )
+                            "[cloud] ⚠ 实例 {}/{} 保留（未关机）：引擎端口 {} 仍被占用（可能有其他模型在推理）",
+                            provider, instance_id, port_list
                         );
                         eprintln!(
                             "[cloud]   本部署模型的推理进程已按模型名停止；实例仍在计费，如需彻底释放：先停掉占用端口的推理服务，或执行 `mangosteen cloud instances stop {}`（会中断实例上所有推理）",
@@ -1451,12 +1448,9 @@ impl Orchestrator {
                 // 1) 先停推理进程（按端口精确停，失败不致命——它可能
                 //    本来就没跑）。端口与模型强绑定全局唯一。
                 let engine = record.plan.cloud.as_ref().map(|c| c.engine.engine);
-                if let Err(e) = o.stop_service_on_port_with_engine(
-                    &provider,
-                    instance_id,
-                    engine_port,
-                    engine,
-                ) {
+                if let Err(e) =
+                    o.stop_service_on_port_with_engine(&provider, instance_id, engine_port, engine)
+                {
                     warnings.push(format!("停止推理进程：{e}"));
                 }
                 // P0 优化（2026-11-21）：stop_service 保留密文与密钥，
@@ -1939,7 +1933,22 @@ impl Orchestrator {
         }
     }
 
-    /// 启动成功后的公共收尾：等 `/health`、写台账、上报阶段。
+    /// 启动成功后的公共收尾：等引擎就绪、写台账、上报阶段。
+    ///
+    /// ## 就绪判定（2026-12-03 修复）
+    ///
+    /// 此前这里自拼 `http://127.0.0.1:{port}/health`：
+    /// - scheme 恒 http——llama.cpp 实际以 `--ssl-*` 起 HTTPS，引擎
+    ///   已监听 https 时明文探测必然失败；
+    /// - 路径硬编码 `/health`——能力表里 llama.cpp 的健康检查是
+    ///   `/v1/models`，`/health` 根本不是该引擎的探测端点；
+    /// - 证书钉扎/hostname 校验完全没做——就算侥幸走 https，
+    ///   `127.0.0.1` 与自签证书 CN `llama-server` 不匹配照样 curl(60)。
+    ///
+    /// 现统一走 `EnginePlugin::probe_ready`：与 provision.rs 部署链路
+    /// 同一判定入口，scheme/路径/预算全部由引擎插件给出，TLS 协商结果
+    /// 从台账 `cloud_plan.tls` 读（prepare/commit 阶段已回写）。
+    #[allow(clippy::too_many_arguments)] // 参数与部署计划字段一一对应，便于审计
     fn finish_start(
         &self,
         id: &str,
@@ -1953,24 +1962,73 @@ impl Orchestrator {
     ) -> MnResult<()> {
         use crate::progress::{DeployStage, StageOutcome};
 
-        // 健康检查路径由引擎插件决定
+        // 从台账读最新记录：prepare/commit 阶段已把 TLS 协商结果
+        // （tls 标记）、证书钉扎路径与 model.file_size_bytes 一并
+        // 落账，直接信台账而不是参数；一次读取同时取 cloud_plan 与
+        // 模型规模，避免重复查盘。
+        let record = self
+            .state
+            .get(id)?
+            .ok_or_else(|| MnError::bad_request(format!("部署 {id} 台账记录已丢失")))?;
+        let cloud_plan = record
+            .plan
+            .cloud
+            .clone()
+            .ok_or_else(|| MnError::bad_request(format!("部署 {id} 台账缺少云端方案")))?;
+
         let plugin = mangosteen_engine::builtin_plugin(engine);
-        let health_path = plugin.map_or("/health", |p| p.capabilities().health_path);
-        let health = format!("http://127.0.0.1:{local_port}{health_path}");
-        let timeout = Duration::from_secs(self.config().scheduler.launch_timeout_secs);
-        // Bug 3 修复：证书钉扎路径传入 wait_http_ready_full。
-        let cacert = tls_cert_path.map(std::path::Path::new);
+        // 模型规模决定就绪预算（小模型 60s / 大模型 300s），与 provision
+        // 的健康检查同一口径。直接用台账 plan.model.file_size_bytes——
+        // 部署方案里就有，不必再查模型台账；为 0（元数据未填）时按
+        // 大模型保守估计，避免预算过短误判超时。
+        let model_size = if record.plan.model.file_size_bytes > 0 {
+            record.plan.model.file_size_bytes
+        } else {
+            24 * 1024 * 1024 * 1024
+        };
+        let probe = plugin
+            .as_ref()
+            .map(|p| {
+                p.probe_ready(
+                    "127.0.0.1",
+                    local_port,
+                    cloud_plan.tls,
+                    model_size,
+                    api_key.or(cloud_plan.engine.api_key.as_deref()),
+                )
+            })
+            .unwrap_or_else(|| mangosteen_engine::plugin::ReadyProbe {
+                command_template: String::new(),
+                url: format!(
+                    "http://127.0.0.1:{local_port}{}",
+                    engine.capabilities().health_path
+                ),
+                ready_budget_secs: self.config().scheduler.launch_timeout_secs,
+                needs_api_key: api_key.is_some(),
+            });
+        // probe_ready 给出的 url 已是「隧道回环 + 正确 scheme + 正确路径」；
+        // TLS + 钉扎证书时 http_with_key_full 内部会把 host 改写为证书 CN
+        // `llama-server` 并 --resolve 回环（2026-12-03 修复）。
+        let cacert = tls_cert_path.map(std::path::Path::new).or_else(|| {
+            cloud_plan
+                .tls_cert_path
+                .as_deref()
+                .map(std::path::Path::new)
+        });
         mangosteen_engine::remote::wait_http_ready_full(
-            &health,
-            timeout,
+            &probe.url,
+            Duration::from_secs(probe.ready_budget_secs.max(1)),
             Duration::from_secs(2),
-            api_key,
+            api_key.or(cloud_plan.engine.api_key.as_deref()),
             cacert,
         )?;
         sink(
             DeployStage::Launching,
             StageOutcome::Done,
-            format!("推理进程已就绪（/health 通过）· 本地端口 {local_port}"),
+            format!(
+                "推理进程已就绪（{} 通过）· 本地端口 {local_port}",
+                engine.capabilities().health_path
+            ),
         );
 
         // 回写实际端口与节点信息：UI 展示的必须是「现在真能连的地址」
@@ -2226,10 +2284,7 @@ impl Orchestrator {
                                 provider,
                                 instance_id,
                                 port,
-                                rec.plan
-                                    .cloud
-                                    .as_ref()
-                                    .map(|c| c.engine.engine),
+                                rec.plan.cloud.as_ref().map(|c| c.engine.engine),
                             );
                             // 厂商实例：取 SSH 目标用于清理下载残留（失败不阻断）
                             if let Ok(t) = o.service_target(provider, instance_id) {

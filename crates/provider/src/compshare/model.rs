@@ -1228,6 +1228,22 @@ impl InstancePortsResponse {
 mod tests {
     use super::*;
 
+    /// 测试辅助：比较两个 f64 是否近似相等（容忍浮点误差）。
+    /// 用于替代 assert_eq! 对 float 的严格比较。
+    #[cfg(test)]
+    fn assert_float_eq(actual: f64, expected: f64) {
+        if expected.is_nan() {
+            assert!(actual.is_nan(), "expected NaN, got {actual}");
+        } else if expected.is_infinite() {
+            assert_eq!(actual, expected);
+        } else {
+            assert!(
+                (actual - expected).abs() < f64::EPSILON,
+                "expected {expected}, got {actual}"
+            );
+        }
+    }
+
     #[test]
     fn parses_documented_instance_sample() {
         // 文档「响应示例」原样
@@ -1536,7 +1552,7 @@ mod tests {
             {"ChargeType":"Month","Instance":1068.0,"SystemDisks":120.0}
         ]}"#;
         let r: PriceResponse = serde_json::from_str(body).unwrap();
-        assert_eq!(r.price_details[0].total(), 1188.0);
+        assert_float_eq(r.price_details[0].total(), 1188.0);
 
         let d = PriceDetail {
             instance: Some(1.5),
@@ -1550,7 +1566,7 @@ mod tests {
 
     #[test]
     fn price_detail_without_values_is_zero() {
-        assert_eq!(PriceDetail::default().total(), 0.0);
+        assert_float_eq(PriceDetail::default().total(), 0.0);
     }
 
     #[test]

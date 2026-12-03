@@ -122,7 +122,7 @@ impl GatewayServer {
                         let instance_id = if !cloud_instance.trim().is_empty() {
                             cloud_instance.clone()
                         } else {
-                            device_name.clone().unwrap_or_default()
+                            device_name.unwrap_or_default()
                         };
                         let deployed = !instance_id.trim().is_empty();
                         // 运行态：只有已部署才有意义；已停止/失败的记录不探测。

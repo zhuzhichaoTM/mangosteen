@@ -711,17 +711,33 @@ mod tests {
         }
     }
 
+    /// 测试辅助：比较两个 f64 是否近似相等（容忍浮点误差）。
+    /// 用于替代 assert_eq! 对 float 的严格比较。
+    #[cfg(test)]
+    fn assert_float_eq(actual: f64, expected: f64) {
+        if expected.is_nan() {
+            assert!(actual.is_nan(), "expected NaN, got {actual}");
+        } else if expected.is_infinite() {
+            assert_eq!(actual, expected);
+        } else {
+            assert!(
+                (actual - expected).abs() < f64::EPSILON,
+                "expected {expected}, got {actual}"
+            );
+        }
+    }
+
     #[test]
     fn percent_is_converted_to_ratio() {
         // 厂商 0~100 → 本项目 0~1
         assert!((percent_to_ratio(35.2) - 0.352).abs() < 1e-9);
-        assert_eq!(percent_to_ratio(0.0), 0.0);
-        assert_eq!(percent_to_ratio(100.0), 1.0);
+        assert_float_eq(percent_to_ratio(0.0), 0.0);
+        assert_float_eq(percent_to_ratio(100.0), 1.0);
         // 越界与脏数据：clamp 回合理区间，不让进度环反向
-        assert_eq!(percent_to_ratio(-1.0), 0.0);
-        assert_eq!(percent_to_ratio(3500.0), 1.0);
-        assert_eq!(percent_to_ratio(f64::NAN), 0.0);
-        assert_eq!(percent_to_ratio(f64::INFINITY), 0.0);
+        assert_float_eq(percent_to_ratio(-1.0), 0.0);
+        assert_float_eq(percent_to_ratio(3500.0), 1.0);
+        assert_float_eq(percent_to_ratio(f64::NAN), 0.0);
+        assert_float_eq(percent_to_ratio(f64::INFINITY), 0.0);
     }
 
     #[test]
@@ -1214,7 +1230,7 @@ mod tests {
         assert_eq!(s.spec_id, "4090/1x16c/64g");
         assert_eq!(s.spec.gpu.vram_bytes, 24 << 30);
         assert_eq!(s.spec.memory_bytes, 64 << 30);
-        assert_eq!(s.price.per_hour_cny, 2.5);
+        assert_float_eq(s.price.per_hour_cny, 2.5);
         assert_eq!(s.stock, Some(3));
         assert_eq!(s.region, "cn-wlcb-01");
         assert_eq!(s.extra.get("gpu_type").map(|s| s.as_str()), Some("4090"));
@@ -1244,7 +1260,7 @@ mod tests {
         };
         let s = to_available_spec(&item, 1, 16, 64, None, "img", None).unwrap();
         // 价格未知时用 MAX 让节点选择器把它排在最后，而不是当成免费
-        assert_eq!(s.price.per_hour_cny, f64::MAX);
+        assert_float_eq(s.price.per_hour_cny, f64::MAX);
         assert!(s.price.note.is_none());
         // zone 缺失时给默认，避免被地域白名单误杀
         assert_eq!(s.region, "default");

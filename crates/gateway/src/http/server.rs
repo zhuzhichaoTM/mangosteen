@@ -47,7 +47,7 @@ use crate::protocol::BackendTarget;
 
 // 兼容导出：处理器按 `http::server::*` 引入这些类型与工具，
 // 物理位置已按职责迁出，这里只保留唯一的公开路径。
-pub(crate) use crate::http::helpers::{first_line, job_json, model_name_for_estimate, query_flag};
+pub(crate) use crate::http::helpers::{job_json, query_flag};
 pub(crate) use crate::http::request::{parse_request, ParsedRequest};
 pub(crate) use crate::http::response::Response;
 
@@ -74,11 +74,16 @@ pub struct GatewayServer {
     pub(crate) sessions: mangosteen_session::SessionStore,
     /// P1 上游熔断器（2026-11-19）：连续失败阈值内触发熔断（直接 503
     /// + Retry-After），避免异常流量打爆远端 llama-server；成功请求
-    /// 清零计数。Arc 共享给所有工作线程。
+    ///
+    /// 清零计数。
+    ///
+    /// Arc 共享给所有工作线程。
     pub(crate) upstream_guard: std::sync::Arc<std::sync::Mutex<UpstreamGuard>>,
     /// P2 推理速率限制（2026-11-21）：按模型分桶的 token bucket，
     /// 防成本型 DoS（高频调用耗尽 GPU 时长/云费用）。默认每模型
-    /// 60 请求/分钟，突发 10。Arc 共享给所有工作线程。
+    /// 60 请求/分钟，突发 10。
+    ///
+    /// Arc 共享给所有工作线程。
     pub(crate) rate_limiter: std::sync::Arc<std::sync::Mutex<RateLimiter>>,
 }
 
@@ -236,19 +241,14 @@ impl GatewayServer {
                                 origin_label: record.plan.origin.label(),
                                 api_key: record.plan.cloud.as_ref().and_then(|c| c.api_key.clone()),
                                 tls: record.plan.cloud.as_ref().map(|c| c.tls).unwrap_or(false),
-                                tls_cert_path: record
-                                    .plan
-                                    .origin
-                                    .instance_id()
-                                    .map(|id| {
-                                        let p = mangosteen_platform::paths::config_dir(
-                                            &mangosteen_platform::paths::real_env,
-                                        )
-                                        .join("tls")
-                                        .join(format!("{id}.crt"));
-                                        p.is_file().then(|| p.to_string_lossy().to_string())
-                                    })
-                                    .flatten(),
+                                tls_cert_path: record.plan.origin.instance_id().and_then(|id| {
+                                    let p = mangosteen_platform::paths::config_dir(
+                                        &mangosteen_platform::paths::real_env,
+                                    )
+                                    .join("tls")
+                                    .join(format!("{id}.crt"));
+                                    p.is_file().then(|| p.to_string_lossy().to_string())
+                                }),
                             },
                         );
                     }
@@ -538,6 +538,156 @@ impl GatewayServer {
     // ============================ handlers/inference.rs ============================
 }
 
+/// 访问审计日志（P2，2026-11-18）：一行一请求，追加写
+/// `{config_dir}/logs/audit-YYYYMMDD.log`（600 权限）。
+///
+/// 记录内容：时间戳 / 来源 IP / 方法 / 路径 / 状态码 / 鉴权 key 前缀。
+/// - 非回环来源标 `[non-loopback]`——网关只该被本机访问；
+/// - 401 标 `[auth-failed]`——401 洪水通常是暴力尝试。
+///
+/// 审计失败绝不阻断请求（磁盘满/权限问题——记 stderr 即可）。
+fn audit_log(peer: &str, req: &ParsedRequest, status: u16) {
+    use std::io::Write as _;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let date = {
+        let days = (now / 86400) as i64;
+        let (y, m, d) = civil_from_days(days);
+        format!("{y:04}{m:02}{d:02}")
+    };
+    let auth_prefix = req
+        .header("authorization")
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|k| {
+            let k = k.trim();
+            if k.len() > 8 {
+                format!("{}...", &k[..8])
+            } else {
+                k.to_string()
+            }
+        })
+        .unwrap_or_else(|| "-".into());
+    // P2 401 暴力尝试升级标记（2026-11-19）：同来源短时间连续 auth-failed
+    // 达阈值（进程内计数，滑动窗口 60s）——审计行升级标记，提示可能正在
+    // 被爆破（网关绑回环，实际风险低；标记供事后分析）。
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    static AUTH_FAILS: AtomicU32 = AtomicU32::new(0);
+    static LAST_FAIL_TS: AtomicU64 = AtomicU64::new(0);
+    let non_loopback = !peer.starts_with("127.") && peer != "::1" && peer != "-";
+    let flags = match (status, non_loopback) {
+        (401, _) => {
+            // 60s 滑动窗口
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let last = LAST_FAIL_TS.load(Ordering::Relaxed);
+            let count = if now_ms.saturating_sub(last) > 60_000 {
+                AUTH_FAILS.store(1, Ordering::Relaxed);
+                1
+            } else {
+                AUTH_FAILS.fetch_add(1, Ordering::Relaxed) + 1
+            };
+            LAST_FAIL_TS.store(now_ms, Ordering::Relaxed);
+            if count >= 10 {
+                " [auth-failed][brute-force?]"
+            } else {
+                " [auth-failed]"
+            }
+        }
+        (_, true) => " [non-loopback]",
+        _ => "",
+    };
+    let dir =
+        mangosteen_platform::paths::config_dir(&mangosteen_platform::paths::real_env).join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    // P1 日志目录权限收紧（2026-11-19）：700（同 audit 文件 600）。
+    // 平台差异走 platform crate（gateway 层禁止 cfg(unix) 分支）。
+    let _ = mangosteen_platform::fs::set_private_dir(&dir);
+    // P1 审计轮转（2026-11-19）：清理 30 天前的 audit-*.log（防长跑
+    // 占满磁盘）。每个新文件创建时顺带扫一次（O(目录条目)，低频）。
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let cutoff = now.saturating_sub(30 * 86400);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if let Some(stamp) = name
+                .strip_prefix("audit-")
+                .and_then(|n| n.strip_suffix(".log"))
+                .and_then(|d| d.parse::<u64>().ok())
+            {
+                // 文件名日期是 YYYYMMDD，近似按天比较：转成近似 epoch 后
+                // 与 cutoff 比（早 30 天以上删）。
+                let (y, m, d) = (
+                    (stamp / 10000) as i64,
+                    ((stamp / 100) % 100) as i64,
+                    (stamp % 100) as i64,
+                );
+                let days = days_from_civil(y, m, d);
+                if (days as u64) < cutoff / 86400 {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    let path = dir.join(format!("audit-{date}.log"));
+    // P1 URL 脱敏（2026-11-19）：审计行 path 可能含 ?token=/签名参数，
+    // 截断查询串（保留路径本身，便于排查访问了哪个端点）。
+    let audit_path = req
+        .path
+        .split_once('?')
+        .map(|(base, _)| base.to_string())
+        .unwrap_or_else(|| req.path.clone());
+    // CRLF 过滤（2026-11-21）：path 来自 HTTP 请求，用户可控，
+    // 过滤 \r\n 防伪造审计日志条目。
+    let audit_path = crate::http::handlers::sanitize_log(&audit_path);
+    let auth_prefix = crate::http::handlers::sanitize_log(&auth_prefix);
+    let line = format!(
+        "{} {} \"{} {}\" {}{} key={}\n",
+        now, peer, req.method, audit_path, status, flags, auth_prefix
+    );
+    let ok = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| {
+            // P1 文件 600：平台差异走 platform crate（gateway 禁止 cfg(unix)）。
+            let _ = mangosteen_platform::fs::set_private_permissions(&path);
+            f.write_all(line.as_bytes())
+        })
+        .is_ok();
+    if !ok {
+        eprintln!("[audit] ⚠ 审计日志写入失败（不影响请求）：{path:?}");
+    }
+}
+
+/// (year, month, day) → days since epoch（Howard Hinnant 逆算法，无外部依赖）。
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// days → (year, month, day) civil date（Howard Hinnant 算法，无外部依赖）。
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,153 +908,4 @@ mod tests {
         assert_eq!(p.header("Content-Type"), Some("application/json"));
         assert_eq!(p.header("CONTENT-TYPE"), Some("application/json"));
     }
-}
-
-/// 访问审计日志（P2，2026-11-18）：一行一请求，追加写
-/// `{config_dir}/logs/audit-YYYYMMDD.log`（600 权限）。
-///
-/// 记录内容：时间戳 / 来源 IP / 方法 / 路径 / 状态码 / 鉴权 key 前缀。
-/// - 非回环来源标 `[non-loopback]`——网关只该被本机访问；
-/// - 401 标 `[auth-failed]`——401 洪水通常是暴力尝试。
-/// 审计失败绝不阻断请求（磁盘满/权限问题——记 stderr 即可）。
-fn audit_log(peer: &str, req: &ParsedRequest, status: u16) {
-    use std::io::Write as _;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let date = {
-        let days = (now / 86400) as i64;
-        let (y, m, d) = civil_from_days(days);
-        format!("{y:04}{m:02}{d:02}")
-    };
-    let auth_prefix = req
-        .header("authorization")
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(|k| {
-            let k = k.trim();
-            if k.len() > 8 {
-                format!("{}...", &k[..8])
-            } else {
-                k.to_string()
-            }
-        })
-        .unwrap_or_else(|| "-".into());
-    // P2 401 暴力尝试升级标记（2026-11-19）：同来源短时间连续 auth-failed
-    // 达阈值（进程内计数，滑动窗口 60s）——审计行升级标记，提示可能正在
-    // 被爆破（网关绑回环，实际风险低；标记供事后分析）。
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-    static AUTH_FAILS: AtomicU32 = AtomicU32::new(0);
-    static LAST_FAIL_TS: AtomicU64 = AtomicU64::new(0);
-    let non_loopback = !peer.starts_with("127.") && peer != "::1" && peer != "-";
-    let flags = match (status, non_loopback) {
-        (401, _) => {
-            // 60s 滑动窗口
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let last = LAST_FAIL_TS.load(Ordering::Relaxed);
-            let count = if now_ms.saturating_sub(last) > 60_000 {
-                AUTH_FAILS.store(1, Ordering::Relaxed);
-                1
-            } else {
-                AUTH_FAILS.fetch_add(1, Ordering::Relaxed) + 1
-            };
-            LAST_FAIL_TS.store(now_ms, Ordering::Relaxed);
-            if count >= 10 {
-                " [auth-failed][brute-force?]"
-            } else {
-                " [auth-failed]"
-            }
-        }
-        (_, true) => " [non-loopback]",
-        _ => "",
-    };
-    let dir =
-        mangosteen_platform::paths::config_dir(&mangosteen_platform::paths::real_env).join("logs");
-    let _ = std::fs::create_dir_all(&dir);
-    // P1 日志目录权限收紧（2026-11-19）：700（同 audit 文件 600）。
-    // 平台差异走 platform crate（gateway 层禁止 cfg(unix) 分支）。
-    let _ = mangosteen_platform::fs::set_private_dir(&dir);
-    // P1 审计轮转（2026-11-19）：清理 30 天前的 audit-*.log（防长跑
-    // 占满磁盘）。每个新文件创建时顺带扫一次（O(目录条目)，低频）。
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        let cutoff = now.saturating_sub(30 * 86400);
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if let Some(stamp) = name
-                .strip_prefix("audit-")
-                .and_then(|n| n.strip_suffix(".log"))
-                .and_then(|d| d.parse::<u64>().ok())
-            {
-                // 文件名日期是 YYYYMMDD，近似按天比较：转成近似 epoch 后
-                // 与 cutoff 比（早 30 天以上删）。
-                let (y, m, d) = (
-                    (stamp / 10000) as i64,
-                    ((stamp / 100) % 100) as i64,
-                    (stamp % 100) as i64,
-                );
-                let days = days_from_civil(y, m, d);
-                if (days as u64) < cutoff / 86400 {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
-        }
-    }
-    let path = dir.join(format!("audit-{date}.log"));
-    // P1 URL 脱敏（2026-11-19）：审计行 path 可能含 ?token=/签名参数，
-    // 截断查询串（保留路径本身，便于排查访问了哪个端点）。
-    let audit_path = req
-        .path
-        .split_once('?')
-        .map(|(base, _)| base.to_string())
-        .unwrap_or_else(|| req.path.clone());
-    // CRLF 过滤（2026-11-21）：path 来自 HTTP 请求，用户可控，
-    // 过滤 \r\n 防伪造审计日志条目。
-    let audit_path = crate::http::handlers::sanitize_log(&audit_path);
-    let auth_prefix = crate::http::handlers::sanitize_log(&auth_prefix);
-    let line = format!(
-        "{} {} \"{} {}\" {}{} key={}\n",
-        now, peer, req.method, audit_path, status, flags, auth_prefix
-    );
-    let ok = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .and_then(|mut f| {
-            // P1 文件 600：平台差异走 platform crate（gateway 禁止 cfg(unix)）。
-            let _ = mangosteen_platform::fs::set_private_permissions(&path);
-            f.write_all(line.as_bytes())
-        })
-        .is_ok();
-    if !ok {
-        eprintln!("[audit] ⚠ 审计日志写入失败（不影响请求）：{path:?}");
-    }
-}
-
-/// (year, month, day) → days since epoch（Howard Hinnant 逆算法，无外部依赖）。
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = if m > 2 { m - 3 } else { m + 9 };
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
-/// days → (year, month, day) civil date（Howard Hinnant 算法，无外部依赖）。
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
 }

@@ -175,7 +175,7 @@ impl ModelStore {
             if updated.source.is_none() {
                 updated.source = slot.source.clone();
             }
-            *slot = updated.clone();
+            *slot = updated;
             true
         } else {
             index.models.push(entry.clone());

@@ -890,7 +890,7 @@ mod tests {
         let r = sel.rank(&cands, &HashMap::new(), &SelectionConstraints::default());
         assert_eq!(r[0].provider, "free");
         assert!(r[0].score_price.is_finite());
-        assert_eq!(r[0].score_price, 1.0);
+        assert!((r[0].score_price - 1.0).abs() < 1e-9);
     }
 
     #[test]

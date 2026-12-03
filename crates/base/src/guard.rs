@@ -37,7 +37,7 @@ impl AccessGuard {
     ///
     /// 授权范围 = `allowed_read_roots`。
     pub fn from_config(cfg: &StorageConfig) -> Self {
-        let roots = cfg.allowed_read_roots.iter().cloned().collect();
+        let roots = cfg.allowed_read_roots.to_vec();
         Self {
             roots,
             max_bytes: cfg.max_model_bytes,

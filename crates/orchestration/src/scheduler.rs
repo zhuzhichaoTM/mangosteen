@@ -517,6 +517,8 @@ impl Scheduler {
             // 有值时 provider 直接挂到这台机器上，不再创建新实例。
             reuse_instance_id: req.reuse_instance_id.clone(),
             reuse_provider: req.reuse_provider.clone(),
+            // Searching 阶段产出的候选由 provider 查询阶段回填，此处初始化为空
+            search_candidates: None,
         })
     }
 
@@ -991,6 +993,7 @@ mod tests {
             device_id: None,
             reuse_instance_id: None,
             reuse_provider: None,
+            search_candidates: None,
             local_port: 11500,
             engine: LocalPlan {
                 model_path: "/m".into(),

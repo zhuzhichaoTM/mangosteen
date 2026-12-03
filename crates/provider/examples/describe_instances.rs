@@ -314,7 +314,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             region
         },
-        zone: zone,
+        zone,
         ..Default::default()
     };
 

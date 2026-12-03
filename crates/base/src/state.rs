@@ -91,6 +91,13 @@ pub struct DeploymentRecord {
     /// （`serde(default)` 兜底为 `None`），按「无模板」参与匹配。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_template: Option<String>,
+
+    /// Validating 阶段会话测试未通过时的警告详情。
+    ///
+    /// 部署仍标 Ready，但该字段记录会话测试失败原因，供 UI 展示。
+    /// 旧记录无此字段（`serde(default)` 兜底为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_warning: Option<String>,
 }
 
 /// 运行状态：active（运行中）/unactive（未运行）
@@ -121,6 +128,7 @@ impl DeploymentRecord {
             error: None,
             updated_at: mangosteen_core::time::now_unix(),
             config_template: None,
+            validation_warning: None,
         }
     }
 
@@ -304,7 +312,9 @@ impl StateStore {
             Err(e) => {
                 eprintln!(
                     "[state] upsert: SAVE FAILED id={} error={:?} path={:?}",
-                    id, e, self.path()
+                    id,
+                    e,
+                    self.path()
                 );
                 Err(e)
             }
@@ -337,14 +347,17 @@ impl StateStore {
             Ok(()) => {
                 eprintln!(
                     "[state] update_plan: saved OK id={} path={:?}",
-                    id, self.path()
+                    id,
+                    self.path()
                 );
                 Ok(())
             }
             Err(e) => {
                 eprintln!(
                     "[state] update_plan: SAVE FAILED id={} error={:?} path={:?}",
-                    id, e, self.path()
+                    id,
+                    e,
+                    self.path()
                 );
                 Err(e)
             }
@@ -391,7 +404,10 @@ impl StateStore {
         let old_status = rec.status;
         eprintln!(
             "[state] set_status: id={id} old={:?} new={:?} error={:?} path={:?}",
-            old_status, next, error, self.path()
+            old_status,
+            next,
+            error,
+            self.path()
         );
         rec.transition(next)?;
         rec.error = error;
@@ -409,7 +425,9 @@ impl StateStore {
             Ok(()) => {
                 eprintln!(
                     "[state] set_status: saved OK id={id} old={:?} new={:?} path={:?}",
-                    old_status, next, self.path()
+                    old_status,
+                    next,
+                    self.path()
                 );
             }
             Err(e) => {
@@ -503,7 +521,9 @@ impl StateStore {
         if removed > 0 {
             eprintln!(
                 "[state] prune_terminal: removed {} records: {:?} path={:?}",
-                removed, removed_records, self.path()
+                removed,
+                removed_records,
+                self.path()
             );
             self.save(&state, false)?;
         }

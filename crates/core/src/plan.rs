@@ -222,6 +222,25 @@ pub struct AuxiliaryDownload {
     pub required: bool,
 }
 
+/// Searching 阶段输出的精简候选（供编排层复用，避免重复查厂商 API）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchCandidate {
+    /// 服务商驱动名
+    pub provider: String,
+    /// 规格 ID（厂商私有）
+    pub spec_id: String,
+    /// GPU 型号（归一化名，如 RTX 4090）
+    pub gpu_model: String,
+    /// 地域/可用区
+    pub region: String,
+    /// 时价（元/小时）
+    pub price_per_hour: f64,
+    /// 单卡显存字节数
+    pub vram_bytes: u64,
+    /// 库存（None 表示厂商未提供）
+    pub stock: Option<u32>,
+}
+
 /// 云端实例规格请求（已归一化，不含厂商差异字段）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CloudPlan {
@@ -360,6 +379,11 @@ pub struct CloudPlan {
     /// 实例 ID 跨厂商不保证唯一，复用必须 `(provider, instance_id)` 成对。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reuse_provider: Option<String>,
+
+    /// Searching 阶段查出的可用 GPU 规格候选，按价格升序排列。
+    /// Supply给后续 Starting/Selecting 复用，避免重复调用厂商 API。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_candidates: Option<Vec<SearchCandidate>>,
 }
 
 impl CloudPlan {
@@ -511,6 +535,7 @@ mod tests {
             device_id: None,
             reuse_instance_id: None,
             reuse_provider: None,
+            search_candidates: None,
             api_key: None,
             provider: "autodl".into(),
             gpu_model: "RTX 4090".into(),
@@ -569,6 +594,7 @@ mod tests {
             device_id: None,
             reuse_instance_id: None,
             reuse_provider: None,
+            search_candidates: None,
             api_key: None,
             provider: "autodl".into(),
             gpu_model: "RTX 4090".into(),
@@ -639,6 +665,7 @@ mod tests {
                 // 丢失会导致「选了复用节点却新建实例」。
                 reuse_instance_id: Some("i-keep".into()),
                 reuse_provider: Some("autodl".into()),
+                search_candidates: None,
                 api_key: None,
                 provider: "autodl".into(),
                 gpu_model: "RTX 4090".into(),

@@ -676,9 +676,9 @@ mod tests {
             spot_release_allowed: true,
             note: None,
         };
-        assert_eq!(p.cost_for(1), 2.0); // 不足 1 小时按 1 小时
-        assert_eq!(p.cost_for(3600), 2.0);
-        assert_eq!(p.cost_for(3601), 4.0);
+        assert!((p.cost_for(1) - 2.0).abs() < 1e-9); // 不足 1 小时按 1 小时
+        assert!((p.cost_for(3600) - 2.0).abs() < 1e-9);
+        assert!((p.cost_for(3601) - 4.0).abs() < 1e-9);
     }
 
     #[test]

@@ -152,7 +152,7 @@ impl GatewayBuilder {
             self.config.local.port_range_start,
             self.config.local.port_range_end,
             "ssh",
-            Some(log_dir.clone()),
+            Some(log_dir),
         )?;
         let cloud = Some(CloudOrchestrator::new(
             build.registry,

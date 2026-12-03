@@ -32,6 +32,20 @@ jinja: on
 # 重复 prefill，显著降低 TTFT。512 覆盖典型多轮前缀。
 cache_reuse: 512
 alias: qwen2.5-0.5b
+# ---- 模型规格参数（用于节点选择与评估，去 GGUF 依赖）----
+model_params:
+  params_b: 0.5
+  n_layers: 24
+  n_heads: 14
+  n_kv_heads: 2
+  embedding_dim: 896
+  vocab_size: 151936
+  native_context: 32768
+  file_size_bytes: 4683073024
+# ---- 节点选择所需资源信息 ----
+resource_vram_bytes: 6442450944
+resource_memory_bytes: 8589934592
+resource_disk_bytes: 4683073024
 "#;
 
 

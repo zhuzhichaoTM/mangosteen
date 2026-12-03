@@ -138,7 +138,7 @@ impl GatewayServer {
     pub(crate) fn doctor(&self) -> Response {
         let cfg = {
             let gw = self.gateway.as_ref();
-            gw.config().clone()
+            gw.config()
         };
 
         let mut checks: Vec<serde_json::Value> = Vec::new();
