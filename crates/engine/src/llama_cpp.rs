@@ -412,7 +412,7 @@ pub fn ensure_llama_server_from_archive(
 ///
 /// 在“选择 GPU 节点 → 设备配置”环节调用。首次创建 GPU 节点时具备 root 权限，
 /// 可下载外部依赖软件；首次大模型部署成功后，root 权限会被禁止，此时若
-/// 依赖缺失则通过 sudo 提权安装，失败记录告警继续部署（不阻塞）。
+/// 依赖缺失则通过 su 提权安装，失败阻断部署（不静默降级）。
 ///
 /// 只在缺失时安装，已存在的工具保持不变。
 pub fn ensure_node_download_dependencies(target: &SshTarget) -> MnResult<String> {
@@ -427,8 +427,8 @@ pub fn ensure_node_download_dependencies(target: &SshTarget) -> MnResult<String>
         return Ok("curl wget aria2c unzip tar".to_string());
     }
 
-    // 第二步：有缺失，使用 sudo 提权执行安装。
-    // sudo 提权策略：sudo -n 免密 → sudo -S 密码（target.password）→ 失败返回错误。
+    // 第二步：有缺失，使用 su 提权执行安装。
+    // 提权策略：ssh_exec_with_sudo = su -c（root 密码经 stdin），不走 sudo。
     let install_script = format!(
         "set -e; need='{}'; \
          command -v curl >/dev/null 2>&1 || need=\"$need curl\"; \
@@ -465,17 +465,17 @@ pub fn ensure_node_download_dependencies(target: &SshTarget) -> MnResult<String>
             Ok(out.trim().to_string())
         }
         Err(e) => {
-            // sudo/su 提权失败：依赖缺失会导致后续模型下载静默退化为 curl
+            // su 提权失败：依赖缺失会导致后续模型下载静默退化为 curl
             // 单连接（大模型可能超时判死），必须阻断部署而非继续。
-            return Err(MnError::Network {
+            Err(MnError::Network {
                 stage: "节点配置环境 / 下载依赖安装".to_string(),
                 reason: format!(
                     "远端缺少下载依赖：{missing}。\n\
                      安装失败：{e}\n\
-                     建议：检查节点 SSH 提权（sudo -n / su 密码）是否可用，\n\
+                     建议：确认节点软件源可用，且 root 密码（su 提权密码）正确，\n\
                      或手动在远端执行：apt-get install -y {missing}"
                 ),
-            });
+            })
         }
     }
 }
@@ -1186,134 +1186,12 @@ pub fn stop_llama_server(target: &SshTarget, workdir: &str) -> MnResult<()> {
     stop_llama_server_on_port(target, workdir, None)
 }
 
-/// 停掉**指定模型**的远端推理进程（模型名模糊匹配 + 确认重试）。
-///
-/// ## 按模型名而不是端口（用户要求）
-///
-/// 端口是部署时分配的资源、会漂移（8080 被占则 8081），pid 文件可能
-/// 陈旧；模型文件名（`--model <path>`）才是远端进程命令行里最稳定的
-/// 锚点。同节点多模型/端口漂移/旧进程残留的场景下，按模型名匹配
-/// 才能精确停掉「这一个模型」的进程。
-///
-/// ## 删除-等待-确认-重试（用户要求）
-///
-/// 每一轮：按模型名匹配发 TERM（等不到优雅退出再 KILL）→ **等待 1s**
-/// → 用同一套模型名匹配逻辑复查进程是否删净。确认未删净 → 重试一轮
-/// （最多 2 轮）；两轮后仍残留 → 报错并附 PID 列表，绝不假报成功
-/// （「进程还在却被标记为已停止」会让关机流程被跳过、节点持续计费）。
-/// P0-2 静态数据销毁（2026-11-19 用户裁决）：stop 时主动 shred
-/// 删除 `.enc` 模型密文与 `.model_key` 密钥——不再保留密文复用
-/// （实例盘上的 AES 密文虽不可读，但 OS 层未加密，多副本/恢复风险
-/// 非零；宁可重新下载）。shred 不可用时 rm -f 兜底。
-///
-/// 只删 mangosteen 管理的文件（models/*.enc、tls/.model_key），
-/// 不动用户的其它数据。失败仅返回错误（由调用方记 warning 不阻断
-/// stop——进程已停、实例将关机，残留文件随实例销毁一并消失）。
-pub fn shred_encrypted_models(target: &SshTarget, workdir: &str) -> MnResult<()> {
-    let script = format!(
-        "set -e; \
-         rm -f {workdir}/models/*.enc {workdir}/models/*.enc.download.* 2>/dev/null || true; \
-         rm -f {workdir}/tls/.model_key 2>/dev/null || true; \
-         echo shred-done"
-    );
-    let out = remote::ssh_exec(target, &script, 60)?;
-    if out.contains("shred-done") {
-        Ok(())
-    } else {
-        Err(MnError::Network {
-            stage: "静态数据销毁".to_string(),
-            reason: format!("远端命令未确认成功：{out}"),
-        })
-    }
-}
 
-pub fn stop_llama_server_by_model(
-    target: &SshTarget,
-    workdir: &str,
-    model_name: &str,
-) -> MnResult<()> {
-    let _ = workdir; // 按模型名停止不依赖 workdir（命令行里含完整路径）
-    let script = build_stop_script_by_model(model_name);
-    // 每轮脚本内部：TERM → 等待优雅退出（最多 5s）→ KILL → 删净检查。
-    // 轮间固定等待 1s 再复查确认（用户要求），给系统释放端口/清理
-    // 子进程留出时间。
-    const ROUNDS: u32 = 2;
-    let mut last_still: Vec<String> = Vec::new();
-    for round in 1..=ROUNDS {
-        let out = remote::ssh_exec(target, &script, 90)?;
-        if !out.contains("still-running") {
-            return Ok(());
-        }
-        last_still = out
-            .lines()
-            .find_map(|l| l.strip_prefix("still-running:"))
-            .map(|rest| rest.split_whitespace().map(str::to_string).collect())
-            .unwrap_or_default();
-        if round < ROUNDS {
-            eprintln!(
-                "[cloud] ⚠ 模型 {} 的进程第 {} 轮删除后仍有残留（PID: {}），等待 1s 后重试",
-                model_name,
-                round,
-                last_still.join(",")
-            );
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
-    }
-    Err(MnError::Network {
-        stage: "停止云端推理服务".to_string(),
-        reason: format!(
-            "模型 {model_name} 的 llama-server 经 {ROUNDS} 轮删除 + 1s 确认等待仍在运行（PID: {}）",
-            last_still.join(",")
-        ),
-    })
-}
-
-/// 生成「按模型名停止」的远端脚本（纯函数，供生产与测试共用）。
+/// 停掉指定远端端口对应的模型进程。
 ///
-/// 定位与确认都按模型名模糊匹配（不误伤同节点其它模型）：
-/// 1. `pgrep llama-server`（不带 -f）按进程名（comm）找候选——承载
-///    命令的 shell comm 是 bash，天然不命中；
-/// 2. 逐 PID 取完整命令行（`ps -o args=`，macOS/Linux 通用；
-///    `/proc/<pid>/cmdline` 兜底），含模型文件名才 TERM；
-/// 3. TERM 后等待最多 5s 优雅退出，不退则 KILL；
-/// 4. **等待 1s** 让系统清理子进程/端口后复查（用户要求），仍残留
-///    输出 still-running 及 PID 列表（上层据此重试或报错）。
-fn build_stop_script_by_model(model_name: &str) -> String {
-    let q = shell_quote(model_name);
-    format!(
-        "m={q}; \
-         pids=''; \
-         for pid in $(pgrep llama-server 2>/dev/null); do \
-           a=$(ps -p $pid -o args= 2>/dev/null); \
-           if [ -z \"$a\" ]; then a=$(tr '\\0' ' ' < /proc/$pid/cmdline 2>/dev/null); fi; \
-           case \"$a\" in *\"$m\"*) pids=\"$pids $pid\";; esac; \
-         done; \
-         for pid in $pids; do kill -TERM -- -$pid 2>/dev/null || kill -TERM $pid 2>/dev/null || true; done; \
-         i=0; while [ $i -lt 10 ]; do \
-           i=$((i+1)); sleep 0.5; \
-           alive=''; \
-           for pid in $pids; do if kill -0 $pid 2>/dev/null; then alive=\"$alive $pid\"; fi; done; \
-           if [ -z \"$alive\" ]; then break; fi; \
-         done; \
-         for pid in $pids; do \
-           if kill -0 $pid 2>/dev/null; then kill -KILL -- -$pid 2>/dev/null || kill -KILL $pid 2>/dev/null || true; fi; \
-         done; \
-         sleep 1; \
-         still=''; \
-         for pid in $(pgrep llama-server 2>/dev/null); do \
-           a=$(ps -p $pid -o args= 2>/dev/null); \
-           if [ -z \"$a\" ]; then a=$(tr '\\0' ' ' < /proc/$pid/cmdline 2>/dev/null); fi; \
-           case \"$a\" in *\"$m\"*) still=\"$still $pid\";; esac; \
-         done; \
-         if [ -n \"$still\" ]; then echo \"still-running:$still\"; else echo stopped; fi"
-    )
-}
-
-/// 停掉指定远端端口对应的模型进程（健康检查/兼容路径用）。
-///
-/// `port` 为 `Some` 时只操作该部署的 PID/端口；旧调用传 `None` 时保留
-/// 兼容行为。**停止部署主链路已切换为按模型名匹配**
-/// （[`stop_llama_server_by_model`]），本函数供探活等端口语义场景使用。
+/// `port` 为 `Some` 时只操作该部署的 PID/端口；`None` 走全量清理。
+/// **端口与大模型强绑定且全局唯一**（2026-12-02 用户裁决），
+/// 卸载主链路统一走本函数，不再按模型名模糊匹配。
 pub fn stop_llama_server_on_port(
     target: &SshTarget,
     workdir: &str,
@@ -1596,10 +1474,6 @@ impl EnginePlugin for LlamaCppEngine {
 
     fn stop(&self, target: &SshTarget, workdir: &str) -> MnResult<()> {
         stop_llama_server(target, workdir)
-    }
-
-    fn stop_by_model(&self, target: &SshTarget, workdir: &str, model_name: &str) -> MnResult<()> {
-        stop_llama_server_by_model(target, workdir, model_name)
     }
 
     fn stop_on_port(&self, target: &SshTarget, workdir: &str, port: u16) -> MnResult<()> {
