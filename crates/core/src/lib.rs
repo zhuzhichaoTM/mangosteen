@@ -46,6 +46,7 @@ pub mod net;
 pub mod openai;
 pub mod plan;
 pub mod policy;
+pub mod privacy;
 pub mod source;
 pub mod template;
 pub mod time;

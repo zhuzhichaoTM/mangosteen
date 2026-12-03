@@ -180,6 +180,10 @@ impl LocalPlan {
             // 也不能靠「静态总量」判断：`usable_memory()` 是
             // 「总内存 - 25%」，不反映当前实际占用，会高估可用量。
             // 真要稳定延迟（专用机 / 服务器）时由用户显式开启。
+            //
+            // 补充（2026-12-03）：llama.cpp 不主动关闭系统 swap（swapoff 已从
+            // harden_sshd_after_node_config 中移除），是否锁定内存完全由用户
+            // 通过 local.mlock 显式开启，默认 false。
             use_mlock: false,
             port,
             host: "127.0.0.1".to_string(),

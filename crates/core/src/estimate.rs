@@ -110,6 +110,23 @@ impl ResourceRequirement {
             self.total_bytes() as f64 / GIB as f64,
         )
     }
+
+    /// 显存需求（字节）：权重 + KV Cache（GPU 推理驻留的核心）。
+    /// CpuOnly / Impossible 时，调用方应按 `Placement` 将结果判为 0。
+    pub fn vram_bytes(&self) -> u64 {
+        self.weights_bytes.saturating_add(self.kv_cache_bytes)
+    }
+
+    /// 内存需求（字节）：系统内存需容纳全部四块（权重 + KV + 计算 + 开销），即已有 total。
+    pub fn memory_bytes(&self) -> u64 {
+        self.total_bytes()
+    }
+
+    /// 磁盘需求（字节）：模型文件 × 2（下载一份 + 工作/解压一份）。
+    /// `model_file_bytes` 由调用方从 `ModelSpec.file_size_bytes` 传入，与 scheduler 的口径一致。
+    pub fn disk_bytes(&self, model_file_bytes: u64) -> u64 {
+        model_file_bytes.saturating_mul(2)
+    }
 }
 
 /// 本地部署的落位形态。
@@ -787,6 +804,32 @@ mod tests {
         assert_eq!(
             r.total_bytes(),
             r.weights_bytes + r.kv_cache_bytes + r.compute_buffer_bytes + r.runtime_overhead_bytes
+        );
+    }
+
+    #[test]
+    fn resource_requirement_derives_vram_ram_disk() {
+        // 问题1（T1）：vram=weights+kv；ram=total；disk=model_file*2。
+        let s = qwen_7b_q4();
+        let r = requirement(&s, 4096, KvCacheType::F16, 512);
+        assert_eq!(r.vram_bytes(), r.weights_bytes + r.kv_cache_bytes);
+        assert_eq!(r.memory_bytes(), r.total_bytes());
+        // disk 取模型文件大小 × 2（下载一份 + 工作副本一份）
+        let disk = r.disk_bytes(s.file_size_bytes);
+        assert_eq!(disk, s.file_size_bytes.saturating_mul(2));
+        // 纯 CPU 落位时，显存需求应由调用方按 Placement 判为 0
+        let a = assess(
+            &qwen_7b_q4(),
+            &hw_with_vram(0, false, 32),
+            &AssessRequest::default().with_context(4096),
+        );
+        assert_eq!(a.placement, Placement::CpuOnly);
+        assert_eq!(
+            match a.placement {
+                Placement::CpuOnly | Placement::Impossible => 0,
+                Placement::FullGpu | Placement::PartialOffload { .. } => a.requirement.vram_bytes(),
+            },
+            0
         );
     }
 
