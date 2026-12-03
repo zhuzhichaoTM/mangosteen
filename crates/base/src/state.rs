@@ -200,25 +200,31 @@ impl Default for StateFile {
 }
 
 /// 台账存储。
+///
+/// 底层持久化复用 [`JsonStore`]（原子写 + .bak 备份 + 私有权限）。
+/// `load` 额外做「旧格式 origin.kind=local 归一为 legacy cloud」的迁移。
 #[derive(Debug, Clone)]
 pub struct StateStore {
-    path: PathBuf,
+    store: crate::json_store::JsonStore<StateFile>,
 }
 
 impl StateStore {
     /// 构造。
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            store: crate::json_store::JsonStore::with_backup(path, "state"),
+        }
     }
 
     /// 台账路径。
     pub fn path(&self) -> &Path {
-        &self.path
+        self.store.path()
     }
 
     /// 读取。
     pub fn load(&self) -> MnResult<StateFile> {
-        match mangosteen_platform::fs::read_to_string_opt(&self.path)? {
+        let path = self.path().to_path_buf();
+        match mangosteen_platform::fs::read_to_string_opt(&path)? {
             None => Ok(StateFile::default()),
             Some(t) if t.trim().is_empty() => Ok(StateFile::default()),
             Some(t) => {
@@ -228,7 +234,7 @@ impl StateStore {
                 // 字段会由 serde 忽略，后续列表仍可展示/清理。
                 let mut value: serde_json::Value =
                     serde_json::from_str(&t).map_err(|e| MnError::ConfigIo {
-                        path: self.path.clone(),
+                        path: path.clone(),
                         reason: format!("部署台账 JSON 解析失败：{e}"),
                     })?;
                 if let Some(records) = value.get_mut("deployments").and_then(|v| v.as_array_mut()) {
@@ -247,7 +253,7 @@ impl StateStore {
                     }
                 }
                 serde_json::from_value(value).map_err(|e| MnError::ConfigIo {
-                    path: self.path.clone(),
+                    path: path.clone(),
                     reason: format!("部署台账 JSON 解析失败：{e}"),
                 })
             }
@@ -261,44 +267,7 @@ impl StateStore {
     /// 顶层直接调用 `save`（如 `update_plan`、`set_status`、`set_pid`、`remove`）
     /// 传 `false`，保留详细日志供运维排障。
     pub fn save(&self, state: &StateFile, quiet: bool) -> MnResult<()> {
-        // P1-b 台账备份（2026-11-19）：部署/停止等状态变更前先快照上一版
-        // 到 {state_path}.bak（原子写损坏时可用它恢复）。保留单份最新备份
-        // （台账元数据不含密钥；含 api_key 字段但备份同样 600）。
-        if self.path.is_file() {
-            if let Ok(prev) = std::fs::read(&self.path) {
-                let bak = self.path.with_extension("json.bak");
-                if mangosteen_platform::fs::atomic_write(&bak, &prev).is_ok() {
-                    let _ = mangosteen_platform::fs::set_private_permissions(&bak);
-                }
-            }
-        }
-        let text = serde_json::to_string_pretty(state)
-            .map_err(|e| MnError::config("state", format!("序列化失败：{e}")))?;
-        if !quiet {
-            eprintln!(
-                "[state] save: path={:?} deployments_count={} text_len={}",
-                self.path,
-                state.deployments.len(),
-                text.len()
-            );
-        }
-        // 台账含明文 api_key（CloudPlan::api_key），必须 600 权限。
-        // 与 config.toml 一致的 atomic_write_private（含 fsync + rename + 回读校验 + chmod 600）。
-        let result = mangosteen_platform::fs::atomic_write_private(&self.path, text.as_bytes());
-        match &result {
-            Ok(()) => {
-                if !quiet {
-                    eprintln!("[state] save: written OK path={:?}", self.path);
-                }
-            }
-            Err(e) => {
-                eprintln!(
-                    "[state] save: WRITE FAILED path={:?} error={:?}",
-                    self.path, e
-                );
-            }
-        }
-        result.map_err(|e| MnError::config("state", format!("写入失败：{e}")))
+        self.store.save(state, quiet)
     }
 
     /// 新增记录。同 ID 已存在则覆盖（重建部署场景）。
@@ -324,18 +293,18 @@ impl StateStore {
             id,
             is_new,
             status,
-            self.path,
+            self.path(),
             state.deployments.len()
         );
         match self.save(&state, true) {
             Ok(()) => {
-                eprintln!("[state] upsert: saved OK id={} path={:?}", id, self.path);
+                eprintln!("[state] upsert: saved OK id={} path={:?}", id, self.path());
                 Ok(())
             }
             Err(e) => {
                 eprintln!(
                     "[state] upsert: SAVE FAILED id={} error={:?} path={:?}",
-                    id, e, self.path
+                    id, e, self.path()
                 );
                 Err(e)
             }
@@ -363,19 +332,19 @@ impl StateStore {
         }
         rec.plan = plan;
         rec.updated_at = mangosteen_core::time::now_unix();
-        eprintln!("[state] update_plan: id={} path={:?}", id, self.path);
+        eprintln!("[state] update_plan: id={} path={:?}", id, self.path());
         match self.save(&state, false) {
             Ok(()) => {
                 eprintln!(
                     "[state] update_plan: saved OK id={} path={:?}",
-                    id, self.path
+                    id, self.path()
                 );
                 Ok(())
             }
             Err(e) => {
                 eprintln!(
                     "[state] update_plan: SAVE FAILED id={} error={:?} path={:?}",
-                    id, e, self.path
+                    id, e, self.path()
                 );
                 Err(e)
             }
@@ -422,7 +391,7 @@ impl StateStore {
         let old_status = rec.status;
         eprintln!(
             "[state] set_status: id={id} old={:?} new={:?} error={:?} path={:?}",
-            old_status, next, error, self.path
+            old_status, next, error, self.path()
         );
         rec.transition(next)?;
         rec.error = error;
@@ -440,13 +409,13 @@ impl StateStore {
             Ok(()) => {
                 eprintln!(
                     "[state] set_status: saved OK id={id} old={:?} new={:?} path={:?}",
-                    old_status, next, self.path
+                    old_status, next, self.path()
                 );
             }
             Err(e) => {
                 eprintln!(
                     "[state] set_status: SAVE FAILED id={id} old={:?} new={:?} error={:?} path={:?}",
-                    old_status, next, e, self.path
+                    old_status, next, e, self.path()
                 );
             }
         }
@@ -534,7 +503,7 @@ impl StateStore {
         if removed > 0 {
             eprintln!(
                 "[state] prune_terminal: removed {} records: {:?} path={:?}",
-                removed, removed_records, self.path
+                removed, removed_records, self.path()
             );
             self.save(&state, false)?;
         }

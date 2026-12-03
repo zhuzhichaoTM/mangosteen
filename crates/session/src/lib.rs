@@ -41,7 +41,7 @@
 use std::path::{Path, PathBuf};
 
 use mangosteen_core::time::now_unix_millis;
-use mangosteen_core::{MnError, MnResult};
+use mangosteen_core::MnResult;
 use serde::{Deserialize, Serialize};
 
 /// 会话种类。
@@ -205,46 +205,34 @@ struct SessionFile {
 ///
 /// 单文件 JSON + 原子写，与部署台账、模型台账的风格一致：
 /// 跨进程可见（`mangosteen ui` 与 CLI 看到同一份），不需要额外数据库。
+/// 底层持久化复用 `mangosteen_base::json_store::JsonStore`。
 #[derive(Debug, Clone)]
 pub struct SessionStore {
-    path: PathBuf,
+    store: mangosteen_base::json_store::JsonStore<SessionFile>,
 }
 
 impl SessionStore {
     /// 指定路径。
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            store: mangosteen_base::json_store::JsonStore::new(path.into(), "session"),
+        }
     }
 
     /// 路径。
     pub fn path(&self) -> &Path {
-        &self.path
+        self.store.path()
     }
 
     fn load(&self) -> MnResult<SessionFile> {
-        if !self.path.is_file() {
-            return Ok(SessionFile::default());
-        }
-        let text = std::fs::read_to_string(&self.path).map_err(|e| MnError::ConfigIo {
-            path: self.path.clone(),
-            reason: format!("会话文件读取失败：{e}"),
-        })?;
-        if text.trim().is_empty() {
-            return Ok(SessionFile::default());
-        }
-        serde_json::from_str(&text).map_err(|e| MnError::ConfigIo {
-            path: self.path.clone(),
-            reason: format!("会话文件 JSON 解析失败：{e}"),
-        })
+        self.store.load()
     }
 
     fn save(&self, file: &SessionFile) -> MnResult<()> {
-        let text = serde_json::to_string_pretty(file)
-            .map_err(|e| MnError::config("session", format!("序列化失败：{e}")))?;
         // P2（2026-11-19）：sessions 含会话内容（prompt/回复元数据）——
         // atomic_write_str 默认 umask 权限（644），同机其他用户可读。
         // 改 atomic_write_private（600）。
-        mangosteen_platform::fs::atomic_write_private(self.path.as_path(), text.as_bytes())
+        self.store.save(file, true)
     }
 
     /// 新建会话。

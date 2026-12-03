@@ -12,6 +12,7 @@
 //! | [`quantize`] | 模型量化（**可选工具能力**，非部署主链路必经流程） |
 //! | [`extract`] | 文档文本提取：纯文本直读 + 富文档走系统工具 |
 //! | [`webfetch`] | 网页抓取：URL → 正文纯文本（联网搜索的兜底路径） |
+//! | [`json_store`] | 通用 JSON 单文件存储：原子写 + 私有权限 + 可选备份 |
 //!
 //! ## 分层约束
 //!
@@ -23,6 +24,7 @@ pub mod config;
 pub mod download;
 pub mod extract;
 pub mod guard;
+pub mod json_store;
 pub mod models;
 pub mod quantize;
 pub mod state;
@@ -32,6 +34,7 @@ pub use config::ConfigStore;
 pub use download::{download_model, DownloadOptions, Downloaded};
 pub use extract::{extract, ExtractedText};
 pub use guard::AccessGuard;
+pub use json_store::JsonStore;
 pub use models::ModelStore;
 pub use quantize::{QuantType, QuantizeRequest, QuantizerProbe};
 pub use state::StateStore;
