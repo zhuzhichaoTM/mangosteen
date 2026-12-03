@@ -23,6 +23,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use mangosteen_core::{MnError, MnResult};
+use mangosteen_core::privacy::redact_error;
 
 /// 远端 Ollama 的默认监听端口。
 ///
@@ -1299,14 +1300,15 @@ fn ssh_exec_once_opts(
     }
     let out = out.map_err(|e| SshFailure::Fatal(format!("无法启动 ssh：{e}")))?;
 
-    // 诊断（2026-11-18 压测排查）：非 0 退出时把原始 stderr 全文打日志，
+    // 诊断（2026-11-18 压测排查）：非 0 退出时把脱敏后的 stderr 打日志，
     // 便于区分「认证失败/连接断/远端被杀」——线上错误的过滤视图经常
     // 把关键信息藏掉（网关内 255 但手动全参数成功，stderr 只有 Warning）。
+    // 脱敏（问题4）：只取首非空行、掩码 IP/端点、截断 200 字符。
     if !out.status.success() {
         eprintln!(
             "[ssh-debug] exit={:?} stderr={}",
             out.status.code(),
-            String::from_utf8_lossy(&out.stderr)
+            redact_error(&String::from_utf8_lossy(&out.stderr))
         );
     }
 

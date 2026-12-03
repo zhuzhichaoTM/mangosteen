@@ -36,6 +36,7 @@ use std::path::PathBuf;
 
 use mangosteen_core::config::InferenceEngine;
 use mangosteen_core::plan::{EngineLaunchConfig, LocalPlan};
+use mangosteen_core::privacy::redact_ip;
 use mangosteen_core::{MnError, MnResult};
 use mangosteen_platform::process;
 
@@ -960,7 +961,7 @@ pub fn start_llama_server_with_key(
     };
     eprintln!(
         "[engine-start] 启动 llama-server: bin={bin} workdir={workdir} port={port} {tls_flag} args={}",
-        quoted.join(" ")
+        redact_ip(&quoted.join(" "))
     );
     remote::ssh_exec(target, &script, 180)?;
     Ok(())

@@ -34,6 +34,7 @@
 
 use mangosteen_core::config::{ApiKeyMode, InferenceEngine};
 use mangosteen_core::plan::{EngineLaunchConfig, LocalPlan};
+use mangosteen_core::privacy::{redact_ip, redact_node};
 use mangosteen_core::{MnError, MnResult};
 
 use crate::plugin::EnginePlugin;
@@ -217,6 +218,12 @@ impl EnginePlugin for StrataEngine {
             &format!(
                 "set -e; mkdir -p {wd}/strata-bin {wd}/tmp; \
                  curl -fsSL --retry 3 -o {wd}/tmp/strata-install.sh '{install_url}' && \
+                 if [ ! -s {wd}/tmp/strata-install.sh ] || \
+                    ! head -c 2 {wd}/tmp/strata-install.sh | grep -q '^#!' || \
+                    [ \"$(stat -c%s {wd}/tmp/strata-install.sh)\" -ge 52428800 ]; then \
+                   echo \"strata-install.sh 内容校验失败：下载到非 shell 脚本或体积异常（疑为错误 URL 或网络损坏），实际大小 $(stat -c%s {wd}/tmp/strata-install.sh) 字节，预期为官方 install.sh（几 KB 文本）\" >&2; \
+                   exit 1; \
+                 fi; \
                  export PATH=/usr/local/bin:/usr/bin:/bin:$PATH; \
                   STRATA_BIN_DIR={wd}/strata-bin STRATA_DATA_DIR={wd}/strata-data \
                     bash {wd}/tmp/strata-install.sh && \
@@ -239,13 +246,12 @@ impl EnginePlugin for StrataEngine {
         launch: &EngineLaunchConfig,
     ) -> MnResult<()> {
         // 入口日志（2026-11-23 用户裁决）：打印远端节点与完整启动参数，
-        // 便于确认调用的引擎与参数是否符合预期。
+        // 便于确认调用的引擎与参数是否符合预期。节点 host/port 脱敏（问题4）。
         eprintln!(
-            "[strata-start] 节点: {}:{}, workdir: {}, 参数: {}",
-            target.host,
-            target.port,
+            "[strata-start] 节点: {}, workdir: {}, 参数: {}",
+            redact_node(&target.host, target.port),
             workdir,
-            launch.args.join(" ")
+            redact_ip(&launch.args.join(" "))
         );
         let wd = workdir.trim_end_matches('/');
         // Strata 支持 --port N（2026-11-25 用户确认）：从 args 中提取 --port 值
@@ -380,11 +386,10 @@ impl EnginePlugin for StrataEngine {
         let script = format!("bash {script_path}");
         eprintln!("[strata-start] 远端执行脚本: {script}");
         eprintln!(
-            "[strata-start] 节点: {}:{}, workdir: {}, 参数: {}",
-            target.host,
-            target.port,
+            "[strata-start] 节点: {}, workdir: {}, 参数: {}",
+            redact_node(&target.host, target.port),
             workdir,
-            launch.args.join(" ")
+            redact_ip(&launch.args.join(" "))
         );
         eprintln!("[strata-start] 远端执行指令: {strata_bin} {args_str}");
         let out = match remote::ssh_exec(target, &script, 240) {
