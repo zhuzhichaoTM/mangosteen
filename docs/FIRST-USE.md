@@ -416,7 +416,7 @@ API 调用一律用简化名 **`qwen2.5-0.5b`**（默认激活别名）。台账
 # 默认配置
 mangosteen deploy qwen3.8-27b --gpu-model 3090 --watch
 # Uncensored 配置
-mangosteen deploy qwen3.8-27b --template uncensored --gpu-model 3090 --watch
+mangosteen deploy qwen3.8-27b-uncensored --template default --gpu-model 3090 --watch
 ```
 
 ### 7. 自定义 API 模型名

@@ -145,7 +145,7 @@ mangosteen deploy <模型> [选项]
 | `<模型>` | 模型 ID 或 GGUF 文件路径 | `qwen2.5-0.5b` |
 | `--gpu-model <型号>` | 指定 GPU 型号 | `--gpu-model V100S` |
 | `--device <节点ID>` | 指定自定义节点部署 | `--device dev-001` |
-| `--template <槽位>` | 配置模板名称 | `--template uncensored` |
+| `--template <槽位>` | 配置模板名称 | `--template default` |
 | `--context <N>` | 上下文长度（默认 8192） | `--context 16384` |
 | `--max-price <元/小时>` | 最高价格上限 | `--max-price 1.5` |
 | `--reuse-instance` | 复用已有实例（不重新创建） | `--reuse-instance` |
@@ -733,9 +733,17 @@ mangosteen models <子命令> [选项]
   qwen2.5-0.5b (default)
     default [内置] default
 
+  qwen3.6-35b-a3b (default)
+    default [内置] default
+
   qwen3.8-27b (default)
     default [内置] default
-    uncensored [内置] Uncensored
+
+  qwen3.8-27b-uncensored (default)
+    default [内置] default
+
+  qwen3.8-flash-next-125b (default)
+    default [内置] default
 
 用 `mangosteen models show <模型> --slot <槽位>` 查看模板详情
 用 `mangosteen models add <模型> --slot <槽位> --file <文件>` 新增/更新模板
@@ -745,13 +753,13 @@ mangosteen models <子命令> [选项]
 #### 示例 2：查看模板详情
 
 ```bash
-./mangosteen models show qwen3.8-27b --slot uncensored
+./mangosteen models show qwen3.8-27b-uncensored
 ```
 
 **执行结果：**
 ```
-模型：qwen3.8-27b (default)
-槽位：uncensored [内置]
+模型：qwen3.8-27b-uncensored (default)
+槽位：default [内置]
 
 模板正文
 template: Uncensored
@@ -802,17 +810,19 @@ gpu_layers: 99
 ✓ 模板已删除：qwen3.8-27b / custom
 ```
 
-> **注意**：内置模板（default、uncensored）不能删除，只能编辑内容（用 `--force` 强制覆盖）。
+> **注意**：内置模板不能删除，只能编辑内容（用 `--force` 强制覆盖）。
 
 #### 内置模板说明
 
-当前系统内置以下 3 个配置模板：
+当前系统内置以下 5 个配置模板（均为 `default` 槽位，编译期内嵌于 `crates/core/src/template/`）：
 
 | 模型 | 槽位 | 说明 |
 |------|------|------|
 | `qwen2.5-0.5b` | `default` | Qwen2.5-0.5B 默认配置（Q4_K_M 量化） |
+| `qwen3.6-35b-a3b` | `default` | Qwen3.6-35B-A3B 默认配置（UD-Q4_K_XL，Strata 引擎） |
 | `qwen3.8-27b` | `default` | Qwen3.8-27B 默认配置（Q4_K_M 量化） |
-| `qwen3.8-27b` | `uncensored` | Qwen3.8-27B Uncensored 版本（Q4_K_M 量化，无审查） |
+| `qwen3.8-27b-uncensored` | `default` | Qwen3.8-27B Uncensored 版本（Q4_K_M 量化，无审查） |
+| `qwen3.8-flash-next-125b` | `default` | Qwen3.8-Flash-Next 125B 默认配置（IQ2_XS，Strata 引擎） |
 
 #### 使用场景
 
@@ -823,8 +833,8 @@ gpu_layers: 99
 # 部署 qwen3.8-27b（default 模板）
 ./mangosteen deploy qwen3.8-27b --template default --gpu-model 3080TI --watch
 
-# 部署 qwen3.8-27b（uncensored 模板）
-./mangosteen deploy qwen3.8-27b --template uncensored --gpu-model 3080TI --watch
+# 部署 qwen3.8-27b-uncensored（default 模板）
+./mangosteen deploy qwen3.8-27b-uncensored --template default --gpu-model 3080TI --watch
 ```
 
 ---
@@ -1358,7 +1368,7 @@ config_version = 1
 [gateway]
 port = 11516
 host = "127.0.0.1"
-require_api_key = false
+require_api_key = true
 
 [cloud]
 remote_workdir = "/root/mangosteen"
@@ -1372,29 +1382,27 @@ priority = 1.0
 
 [providers.compshare.options]
 image_id = "compshareImage-1k99rzcvdg6j"
-
-[model_whitelist."qwen2.5-0.5b".templates]
-default = """
-template: default
-model_id: qwen2.5-0.5b
-...
-alias: qwen2.5-0.5b
-"""
-
-[model_whitelist."qwen3.8-27b".templates]
-default = """..."""
-uncensored = """..."""
 ```
 
 说明：
 
+- **默认开启网关鉴权**：`config init` 默认 `require_api_key = true`，并生成
+  `gateway.key`（600 权限，与 config.toml 同目录），配置里只留
+  `api_key = { file = "..." }` 引用——明文不落 config.toml。
 - **密钥不进配置**：`cloud key compshare --secret ... --public-key ...` 写入
   加密存储（`secrets/cloud-compshare`），配置里只出现 `file:` 引用
 - **调度/存储等默认段不落盘**：默认值即 cheapest 策略，需要修改时手写对应段
-- **模板是唯一真源**：部署所用参数（下载地址、上下文、引擎参数）全部由模板正文决定
+- **模板不落盘到配置文件**：`config init` 不再生成 `[model_whitelist.*]` 段；
+  内置模型配置模板编译期内嵌（`crates/core/src/template/`），由网关启动时
+  `seed_builtin_templates()` 运行时补齐到**内存**配置（只补缺失、不覆盖用户定制），
+  **不写回 `config.toml`**——网关重启后配置文件仍保持精简，不含 `model_whitelist`。
+  只有用户通过 `models add --file` 或设置页 `PUT /api/model-templates`
+  新增自定义模板后，才会出现 `[model_whitelist."<模型>".templates]` 段。
+- **模板是唯一真源**：部署所用参数（下载地址、上下文、引擎参数）全部由模板正文决定；
+  查找顺序为「用户配置模板 → 内置默认模板 → 报错并列出可用槽位」。
 
 ---
 
 **文档版本**：v1.0  
-**更新日期**：2026-11-12  
+**更新日期**：2026-12-04  
 **维护路径**：`/Users/zhuzhichao/Documents/mangosteen/docs/USAGE.md`
