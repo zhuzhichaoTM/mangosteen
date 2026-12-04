@@ -436,13 +436,43 @@ pub fn normalize_anthropic_to_openai(
         req.model.clone()
     };
 
+    // Anthropic thinking → OpenAI reasoning_effort（Claude Code 适配）。
+    // Anthropic 语义 thinking 默认 disabled：Claude Code 简单问答不带
+    // thinking 或为 disabled，若沿用上游模板默认 xhigh，会为「你好」类
+    // 问题生成上千 token 思考（P40 上 1 分钟级）。enabled 时按
+    // budget_tokens 分档（≤4096 low / ≤16384 medium / 其余 xhigh）。
+    let reasoning_effort = match req
+        .extra
+        .get("thinking")
+        .and_then(|t| t.get("type"))
+        .and_then(|x| x.as_str())
+    {
+        Some("enabled") => {
+            let budget = req
+                .extra
+                .get("thinking")
+                .and_then(|t| t.get("budget_tokens"))
+                .and_then(|b| b.as_u64())
+                .unwrap_or(0);
+            if budget <= 4096 {
+                "low"
+            } else if budget <= 16384 {
+                "medium"
+            } else {
+                "xhigh"
+            }
+        }
+        // disabled / 缺省 → 低思考（对齐 Anthropic 默认 disabled 语义）
+        _ => "low",
+    };
+
     let sampling = SamplingParams {
         temperature: req.temperature,
         top_p: req.top_p,
         max_tokens: Some(req.max_tokens),
         stop: req.stop_sequences.clone(),
         seed: None,
-        reasoning_effort: None,
+        reasoning_effort: Some(reasoning_effort.to_string()),
         frequency_penalty: None,
         presence_penalty: None,
     };
@@ -1145,6 +1175,41 @@ mod tests {
         assert_eq!(system_text(&Some(arr)), "a\nb");
         assert_eq!(system_text(&Some(serde_json::json!("solo"))), "solo");
         assert_eq!(system_text(&None), "");
+    }
+
+    /// Anthropic thinking → reasoning_effort 适配（Claude Code 简单问答提速）。
+    #[test]
+    fn anthropic_thinking_maps_to_reasoning_effort() {
+        let base = anthropic_req(
+            None,
+            vec![serde_json::json!({"role": "user", "content": "hi"})],
+        );
+
+        // 缺省 thinking（Anthropic 默认 disabled）→ low
+        let out = normalize_anthropic_to_openai(&base, &target()).unwrap();
+        assert_eq!(out.sampling.reasoning_effort.as_deref(), Some("low"));
+
+        // disabled → low
+        let mut req = base.clone();
+        req.extra
+            .insert("thinking".into(), serde_json::json!({"type": "disabled"}));
+        let out = normalize_anthropic_to_openai(&req, &target()).unwrap();
+        assert_eq!(out.sampling.reasoning_effort.as_deref(), Some("low"));
+
+        // enabled + 预算分档
+        for (budget, want) in [(2000u64, "low"), (8000, "medium"), (32000, "xhigh")] {
+            let mut req = base.clone();
+            req.extra.insert(
+                "thinking".into(),
+                serde_json::json!({"type": "enabled", "budget_tokens": budget}),
+            );
+            let out = normalize_anthropic_to_openai(&req, &target()).unwrap();
+            assert_eq!(
+                out.sampling.reasoning_effort.as_deref(),
+                Some(want),
+                "budget {budget}"
+            );
+        }
     }
 
     #[test]
