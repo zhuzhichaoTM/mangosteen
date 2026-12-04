@@ -21,6 +21,7 @@ Mangosteen（山竹）是一款云端租赁部署大模型的客户端工具。�
 13. [环境自检](#13-环境自检)
 14. [API 接口](#14-api-接口)
 15. [常见问题](#15-常见问题)
+16. [连接 AI 客户端](#16-连接-ai-客户端)
 
 ---
 
@@ -1044,8 +1045,14 @@ Mangosteen 网关提供 OpenAI 兼容的 API 接口，支持主流 AI 应用直�
 | `/v1/chat/completions` | POST | 对话补全 |
 | `/v1/completions` | POST | 文本补全 |
 | `/v1/embeddings` | POST | 向量化 |
-| `/v1/messages` | POST | Anthropic 兼容接口 |
+| `/v1/messages` | POST | Anthropic 兼容接口（流式 + 工具调用） |
+| `/v1/messages/count_tokens` | POST | Anthropic token 计数（本地估算） |
 | `/health` | GET | 健康检查 |
+
+> **Anthropic 兼容说明**：`/v1/messages` 支持 `stream:true` 流式与 `tools`/`tool_choice`
+> 工具调用，可直接接入 Claude Code。鉴权同时接受 `Authorization: Bearer <key>` 与
+> `x-api-key: <key>`；`anthropic-version` 头被接受并忽略（不做版本门禁）；模型名以
+> `claude-` 开头时，若网关仅有唯一就绪后端则自动回退到它。
 
 ### 14.3 使用示例
 
@@ -1195,6 +1202,88 @@ response = client.messages.create(
 
 print(response.content[0].text)
 ```
+
+---
+
+## 16. 连接 AI 客户端
+
+### 16.1 connect 命令
+
+把本机已就绪的网关接入外部 AI 客户端（OpenAI 兼容协议）。
+
+```bash
+mangosteen connect agent workbuddy        # 一键接入 WorkBuddy
+mangosteen connect agent workbuddy --print   # 只打印将写入的 JSON，不落盘
+mangosteen connect agent workbuddy --json    # 机器可读输出
+mangosteen connect agent claude           # 一键接入 Claude Code
+```
+
+**执行结果：**
+
+```
+✓ 已写入 /Users/<用户>/.workbuddy/models.json
+  接口地址  http://127.0.0.1:11516/v1
+  模型    1 个
+  备份    /Users/<用户>/.workbuddy/models.json.bak-1796353507
+
+后续步骤
+  1. 重启 WorkBuddy
+  2. 在模型选择中选择「自定义」下的模型
+  3. 若未生效：`mangosteen connect agent workbuddy --print` 查看将写入的内容
+```
+
+**行为说明：**
+
+- 探测网关 `/v1/models`，把**全部在线模型**写入 WorkBuddy 配置（`~/.workbuddy/models.json`）；
+- 写前自动备份（`models.json.bak-<时间戳>`），0600 权限原子写；
+- 已有条目（vendor + url 匹配）时原地更新，不重复添加；
+- 既有文件解析失败/结构不符时默认中止，`--force` 备份后重建。
+
+**选项：**
+
+| 选项 | 说明 |
+|------|------|
+| `--print` | 只打印将写入的 JSON，不落盘（网关不可达时用占位模型名） |
+| `--force` | 覆盖无法解析的既有 models.json（先备份） |
+| `--json` | 以 JSON 输出 |
+| `--quiet` | 抑制 banner |
+
+> 目标结构预留两级扩展（`connect agent <目标>`），当前支持 workbuddy 与 claude。
+
+### 16.2 接入 Claude Code
+
+Claude Code 使用 Anthropic Messages API（`/v1/messages`），Mangosteen 网关已兼容
+其流式与工具调用，可将其作为完整编码 Agent 使用。
+
+```bash
+mangosteen connect agent claude           # 写入 ~/.claude/settings.json 的 env 块
+mangosteen connect agent claude --print   # 只打印将写入的 JSON
+mangosteen connect agent claude --force   # 覆盖无法解析的 settings.json（先备份）
+```
+
+**写入内容**（`~/.claude/settings.json` 的 `env` 块，其余键原样保留）：
+
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:11516",
+    "ANTHROPIC_AUTH_TOKEN": "<gateway.key>",
+    "ANTHROPIC_MODEL": "<模型 ID>",
+    "ANTHROPIC_SMALL_FAST_MODEL": "<模型 ID>"
+  }
+}
+```
+
+**行为说明：**
+
+- `ANTHROPIC_BASE_URL` 为裸 origin（不带 `/v1`），Claude Code 自行拼接 `/v1/messages`；
+- 只改 `env` 块 4 个键，`permissions` / `apiKeyHelper` 等其它设置原样保留；
+- 写前自动备份（`settings.json.bak-<时间戳>`），0600 权限原子写；
+- 既有文件解析失败/顶层非对象时默认中止，`--force` 备份后重建。
+
+**生效与验证：** 新开终端（或重启 Claude Code）→ 运行 `claude` → 发送「读取某文件并总结」触发
+Read 工具、「运行 ls」触发 Bash 工具，均能流式返回并正确调用工具即接入完成。详见
+[`docs/CLAUDE-CODE.md`](./CLAUDE-CODE.md)。
 
 ---
 
