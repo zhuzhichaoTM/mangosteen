@@ -500,7 +500,10 @@ pub fn run(args: Args) -> MnResult<i32> {
         shared,
         require_key,
         api_key,
-        Duration::from_secs(300),
+        // 非流式转发超时与 relay_stream 的 max(300s,600s) 对齐：
+        // 思考型模型在 P40 级 GPU 上单次生成可达 10 分钟级，
+        // 300s 会把正常长回复掐成 500。
+        Duration::from_secs(600),
     )
     // 启用云端监控后台采集：设备页在「使用云端算力」时显示云端指标
     .with_cloud_monitor()
