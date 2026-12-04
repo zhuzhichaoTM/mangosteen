@@ -185,28 +185,23 @@ impl GatewayServer {
         if target.tls {
             if let Some(cert) = &target.tls_cert_path {
                 cmd.arg("--cacert").arg(cert);
-                // 与 upstream.rs / runprobe.rs 同款修复：证书 CN=llama-server，
-                // URL host 127.0.0.1 会 hostname mismatch。--resolve 映射回环 +
-                // URL 改写 host 为 llama-server（url 在函数上方构造，这里通过
-                // cmd 重写不可行——relay 的 url 是 &str；改用 curl 的
-                // --connect-to 语义等价的 --resolve 不够，必须改 URL）。
-                // 由调用方传入的 url 已是 https://127.0.0.1:port —— 这里无法
-                // 重写（cmd.arg(&url) 在下方），所以由 caller 处理：
-                // relay 调用点在 inference.rs，url 来自 target.url_for()，
-                // 已在 upstream 修复中处理 host；relay 是流式路径，
-                // caller 传 url 前应已替换。此处防御性保留 --resolve。
-                if let Some(port) = url
-                    .split("://")
-                    .nth(1)
-                    .and_then(|s| s.split('/').next())
-                    .and_then(|s| s.rsplit_once(':'))
-                    .map(|(_, p)| p)
-                {
-                    cmd.arg("--resolve")
-                        .arg(format!("llama-server:{port}:127.0.0.1"));
-                }
             } else {
                 cmd.arg("--insecure");
+            }
+            // 与 upstream.rs 同款修复（2026-12-04 实测）：--resolve 必须
+            // 无条件添加（只要 URL host 是 llama-server）。旧实现只在
+            // cacert 有值时加 --resolve，无钉扎证书走 --insecure 分支时
+            // URL host=llama-server 无法解析，curl 报
+            // (6) Could not resolve host: llama-server，流式推理全挂。
+            if let Some(port) = url
+                .split("://")
+                .nth(1)
+                .and_then(|s| s.split('/').next())
+                .and_then(|s| s.rsplit_once(':'))
+                .map(|(_, p)| p)
+            {
+                cmd.arg("--resolve")
+                    .arg(format!("llama-server:{port}:127.0.0.1"));
             }
         }
         let mut child = cmd
