@@ -88,15 +88,16 @@ pub fn llama_cpp_args(plan: &LocalPlan, bind_host: &str, port: u16) -> Vec<Strin
     if let Some(mmproj) = &plan.mmproj_path {
         args.extend(["--mmproj".to_string(), mmproj.clone()]);
     }
-    if let Some(draft) = &plan.draft_model_path {
-        // 投机解码类型：模板 spec_type 优先，缺省 draft-mtp
+    // 投机解码类型：模板 spec_type 优先，缺省 draft-mtp。
+    // 内嵌 MTP 头（无外置草稿模型，如 Qwen3.8 Uncensored）同样必须
+    // 发射 --spec-type，否则模板的 draft_n_max 翻译出的
+    // --spec-draft-n-max 形同虚设，MTP 投机解码不会启用。
+    if plan.spec_type.is_some() || plan.draft_model_path.is_some() {
         let spec_type = plan.spec_type.as_deref().unwrap_or("draft-mtp");
-        args.extend([
-            "--model-draft".to_string(),
-            draft.clone(),
-            "--spec-type".to_string(),
-            spec_type.to_string(),
-        ]);
+        args.extend(["--spec-type".to_string(), spec_type.to_string()]);
+    }
+    if let Some(draft) = &plan.draft_model_path {
+        args.extend(["--model-draft".to_string(), draft.clone()]);
         // 草稿模型层数：模板 draft_gpu_layers 优先，回落到主模型 gpu_layers
         // （LocalPlan.draft_gpu_layers 由 scheduler 从模板 speculative.draft_gpu_layers 映射）。
         args.extend([
@@ -1731,6 +1732,7 @@ mod tests {
             p.flash_attention = spec.flash_attn;
             p.mmproj_path = spec.mmproj.clone();
             p.draft_model_path = spec.draft_model.clone();
+            p.spec_type = spec.spec_type.clone();
             p.extra_args = spec.extra_args.clone();
 
             let args = llama_cpp_args(&p, "0.0.0.0", 8080);
@@ -1741,6 +1743,12 @@ mod tests {
             }
             assert!(joined.contains("512"), "ubatch 的值应下发：{joined}");
             assert!(joined.contains("--spec-draft-n-max"), "{joined}");
+            // 回归：内嵌 MTP 头（无外置草稿）必须发射 --spec-type，
+            // 否则 --spec-draft-n-max 形同虚设，MTP 不会启用。
+            assert!(
+                joined.contains("--spec-type draft-mtp"),
+                "内嵌 MTP 头必须翻译为 --spec-type draft-mtp：{joined}"
+            );
             assert!(joined.contains("--mmproj"), "多模态投影必须下发：{joined}");
             assert!(
                 !joined.contains("--model-draft"),
@@ -1827,6 +1835,40 @@ mod tests {
         assert_eq!(
             args2[args2.iter().position(|a| a == "--host").unwrap() + 1],
             "0.0.0.0"
+        );
+    }
+
+    /// 内嵌 MTP 头（无外置草稿模型）：spec_type 必须翻译为 --spec-type，
+    /// 否则模板的 draft_n_max 形同虚设；无投机配置时不得凭空发射。
+    #[test]
+    fn draftless_mtp_emits_spec_type() {
+        let mut p = args_plan();
+        p.spec_type = Some("draft-mtp".into());
+        p.extra_args = vec!["--spec-draft-n-max".into(), "2".into()];
+        let args = llama_cpp_args(&p, "127.0.0.1", 8080);
+        let joined = args.join(" ");
+        assert!(joined.contains("--spec-type draft-mtp"), "{joined}");
+        assert!(!joined.contains("--model-draft"), "{joined}");
+        assert!(!joined.contains("--n-gpu-layers-draft"), "{joined}");
+        assert!(!joined.contains("--spec-draft-type-k"), "{joined}");
+
+        // 外置草稿 + 无 spec_type → 缺省 draft-mtp，草稿参数照常发射
+        let mut p2 = args_plan();
+        p2.draft_model_path = Some("/models/draft.gguf".into());
+        let args2 = llama_cpp_args(&p2, "127.0.0.1", 8080);
+        let joined2 = args2.join(" ");
+        assert!(joined2.contains("--spec-type draft-mtp"), "{joined2}");
+        assert!(
+            joined2.contains("--model-draft /models/draft.gguf"),
+            "{joined2}"
+        );
+
+        // 两者皆无 → 不发 --spec-type
+        let p3 = args_plan();
+        let args3 = llama_cpp_args(&p3, "127.0.0.1", 8080);
+        assert!(
+            !args3.iter().any(|a| a == "--spec-type"),
+            "无投机配置时不得发射 --spec-type：{args3:?}"
         );
     }
 
