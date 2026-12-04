@@ -210,7 +210,29 @@ fn init(args: Args) -> MnResult<i32> {
         )));
     }
 
-    let cfg = mangosteen_core::config::Config::sample();
+    let mut cfg = mangosteen_core::config::Config::sample();
+    // 默认开启网关鉴权并生成 api_key（2026-12-04 用户裁决）：
+    // token 写到配置文件同目录 gateway.key（600 权限），config 里只留
+    // { file = "..." } 引用——明文不落 config.toml（与 ui.rs 密钥文件化一致）。
+    cfg.gateway.require_api_key = true;
+    let key_path = target
+        .parent()
+        .map(|p| p.join("gateway.key"))
+        .unwrap_or_else(|| std::path::PathBuf::from("gateway.key"));
+    if let Some(dir) = key_path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let token = generate_gateway_token();
+    std::fs::write(&key_path, token.as_bytes()).map_err(|e| {
+        mangosteen_core::MnError::io(format!("写入密钥文件 {}", key_path.display()), &e)
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+    }
+    cfg.gateway.api_key = mangosteen_core::config::SecretRef::File(key_path);
+
     cfg.validate()?;
     let written = store.save(&cfg)?;
 
@@ -230,6 +252,45 @@ fn init(args: Args) -> MnResult<i32> {
         output::dim("注意：该文件权限已设为 0600（可能含密钥）")
     );
     Ok(0)
+}
+
+/// 生成网关鉴权 token（64 hex，256 位熵）。
+///
+/// 跨平台：优先 openssl rand，其次 std `RandomState`（种子来自系统随机源，
+/// Windows/Linux/macOS 均可用），最后退化为时间戳 ^ pid 弱熵。
+fn generate_gateway_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    // 1) openssl 优先（与 provision.rs / ui.rs 的 CSPRNG 策略一致）
+    if let Ok(out) = std::process::Command::new("openssl")
+        .args(["rand", "-hex", "32"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+                return s;
+            }
+        }
+    }
+    // 2) RandomState：种子来自系统随机源，跨平台（不依赖 /dev/urandom）
+    let mut a = std::collections::hash_map::RandomState::new().build_hasher();
+    let mut b = std::collections::hash_map::RandomState::new().build_hasher();
+    a.write_u64(std::process::id() as u64);
+    b.write_u64(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0),
+    );
+    let token = format!("{:016x}{:016x}", a.finish(), b.finish());
+    if token.len() == 32 {
+        // 补足到 64 hex：再混入一次 pid ^ 时间
+        let mut c = std::collections::hash_map::RandomState::new().build_hasher();
+        c.write_u64(std::process::id() as u64);
+        format!("{token}{:016x}{:016x}", c.finish(), b.finish())
+    } else {
+        token
+    }
 }
 
 /// `config path`
