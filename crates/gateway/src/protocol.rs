@@ -33,6 +33,20 @@ use mangosteen_core::{MnError, MnResult};
 
 pub use mangosteen_orchestration::backend::BackendTarget;
 
+/// 推理强度归一化：OpenAI 标准值 → llama.cpp 模板支持集。
+///
+/// Qwen3.8 系列模板（`--jinja`）的 reasoning_effort 只认
+/// `xhigh` / `medium` / `low`；客户端按 OpenAI 标准传 `high` /
+/// `minimal` 会触发上游 Jinja 500（Unexpected reasoning effort）。
+pub fn normalize_reasoning_effort(e: &str) -> String {
+    match e {
+        "minimal" | "low" => "low".to_string(),
+        "medium" => "medium".to_string(),
+        // high / xhigh / 未知值 → 最高档：宁可多想，不会 500
+        _ => "xhigh".to_string(),
+    }
+}
+
 /// 规范化对话请求。
 ///
 /// **只改 `model` 字段**，其余一律原样保留以维持 OpenAI 兼容性。
@@ -42,6 +56,11 @@ pub fn normalize_chat(mut req: ChatRequest, target: &BackendTarget) -> MnResult<
     if req.model == AUTO_MODEL_ID || req.model.trim().is_empty() {
         req.model = target.model_id.clone();
     }
+    // 推理强度归一化（high/minimal → xhigh/low），防上游 Jinja 500
+    req.sampling.reasoning_effort = req
+        .sampling
+        .reasoning_effort
+        .map(|e| normalize_reasoning_effort(&e));
 
     req.validate().map_err(|(param, reason)| {
         MnError::bad_request(format!("参数 `{param}` 非法：{reason}"))

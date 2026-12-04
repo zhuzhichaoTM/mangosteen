@@ -139,6 +139,9 @@ impl GatewayServer {
         } else {
             (req.body.clone(), req.path.as_str())
         };
+        // 推理强度归一化（原始体透传前）：与 protocol::normalize_chat 同款，
+        // 防客户端传 high/minimal 触发上游 Jinja 500。
+        let out_body = sanitize_reasoning_effort_body(out_body);
         let url = target.url_for(out_path);
 
         // P1-3 熔断覆盖（2026-11-19）：流式路径也接入 UpstreamGuard——
@@ -413,6 +416,24 @@ impl GatewayServer {
     }
 }
 
+/// 原始请求体透传前的推理强度归一化（流式路径不解析 ChatRequest，
+/// 直接改写 JSON 的 reasoning_effort 字段）。
+fn sanitize_reasoning_effort_body(body: Vec<u8>) -> Vec<u8> {
+    match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(mut v) => {
+            let mapped = v
+                .get("reasoning_effort")
+                .and_then(|x| x.as_str())
+                .map(crate::protocol::normalize_reasoning_effort);
+            if let Some(m) = mapped {
+                v["reasoning_effort"] = serde_json::Value::String(m);
+            }
+            serde_json::to_vec(&v).unwrap_or(body)
+        }
+        Err(_) => body,
+    }
+}
+
 #[cfg(test)]
 mod stream_tests {
     use super::*;
@@ -526,5 +547,24 @@ mod stream_tests {
             "5\r\nhello\r\n",
             "chunked 帧格式错误：{got:?}"
         );
+    }
+
+    /// 推理强度归一化：OpenAI 标准值映射到上游模板支持集。
+    #[test]
+    fn sanitize_reasoning_effort_maps_openai_values() {
+        let out = sanitize_reasoning_effort_body(
+            br#"{"model":"m","messages":[],"reasoning_effort":"high"}"#.to_vec(),
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["reasoning_effort"], "xhigh", "high → xhigh");
+
+        let out2 = sanitize_reasoning_effort_body(br#"{"reasoning_effort":"minimal"}"#.to_vec());
+        let v2: serde_json::Value = serde_json::from_slice(&out2).unwrap();
+        assert_eq!(v2["reasoning_effort"], "low", "minimal → low");
+
+        // 无该字段 → 不注入
+        let out3 = sanitize_reasoning_effort_body(br#"{"model":"m"}"#.to_vec());
+        let v3: serde_json::Value = serde_json::from_slice(&out3).unwrap();
+        assert!(v3.get("reasoning_effort").is_none(), "无字段不注入");
     }
 }
