@@ -425,7 +425,10 @@ impl Scheduler {
         engine.mmproj_path = mmproj_file.clone();
         engine.draft_model_path = draft_file.clone();
         // 模板给出的推理参数覆盖本地估算值
-        engine.context_size = deploy_spec.context;
+        // 用户显式 --context 优先（req.context_len），否则用模板声明的 context。
+        // 模板 default 常写死 65536，小显存机器（如 11GB 的 RTX 2080）放不下，
+        // 用户传 --context 8192 时必须生效，否则 Strata 启动即因显存不足退出。
+        engine.context_size = req.context_len.unwrap_or(deploy_spec.context);
         engine.batch_size = deploy_spec.batch;
         engine.kv_cache_type_k = crate::template_plan::parse_kv_cache(&deploy_spec.cache_k);
         engine.kv_cache_type_v = crate::template_plan::parse_kv_cache(&deploy_spec.cache_v);

@@ -295,20 +295,14 @@ impl Orchestrator {
                 sink(
                     DeployStage::Selecting,
                     StageOutcome::Done,
-                    format!(
-                        "节点创建完成：{}",
-                        redact_node(&p.ssh.host, p.ssh.port)
-                    ),
+                    format!("节点创建完成：{}", redact_node(&p.ssh.host, p.ssh.port)),
                 );
                 sink(
                     DeployStage::Configuring,
                     StageOutcome::Done,
                     format!(
                         "节点配置完成：{}",
-                        redact_ssh(&format!(
-                            "{}@{}:{}",
-                            p.ssh.user, p.ssh.host, p.ssh.port
-                        ))
+                        redact_ssh(&format!("{}@{}:{}", p.ssh.user, p.ssh.host, p.ssh.port))
                     ),
                 );
                 Ok(PreparedDeployment::Cloud(Box::new(p)))
@@ -750,7 +744,10 @@ impl Orchestrator {
         stage_done(
             sink,
             DeployStage::Starting,
-            format!("节点 SSH 已就绪：{}", redact_node(&device.ssh.host, device.ssh.port)),
+            format!(
+                "节点 SSH 已就绪：{}",
+                redact_node(&device.ssh.host, device.ssh.port)
+            ),
         );
 
         let mut cloud_plan = plan
@@ -1100,6 +1097,71 @@ impl Orchestrator {
         // 注意：cloud_plan 是 plan.cloud 的深拷贝，prepare 阶段对
         // plan.cloud 的修改（local_port、engine_port、node_ip 等）
         // 需要同步到 cloud_plan，否则会被下面的赋值覆盖回旧值。
+        //
+        // ---- GPU 自适应启动参数（gpu_profiles 生产接线，第二轮）----
+        // 实例选定后 plan.cloud 已含真实 gpu_model/vram（apply_selection
+        // 回填），按模板档位表重算 engine 参数。模板正文从配置白名单取
+        // （与 UI 部署时发送的同一份），缺失时回落内置模板；均无则 no-op
+        // （无 gpu_profiles 的老模板零回归）。修改的是 cloud_plan.engine，
+        // 随下方 `plan.cloud = Some(cloud_plan)` 一并落账。
+        {
+            let (gpu_model, vram_bytes) = plan
+                .cloud
+                .as_ref()
+                .map(|c| (c.gpu_model.clone(), c.vram_bytes_per_gpu))
+                .unwrap_or_default();
+            let model_name = cloud_plan
+                .engine
+                .model_alias
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| plan.model.name.clone());
+            let template_text = self
+                .config()
+                .model_whitelist
+                .get(&model_name)
+                .and_then(|m| m.templates.get("default"))
+                .cloned()
+                .or_else(|| {
+                    mangosteen_core::template::builtin_default_template(&model_name)
+                        .map(str::to_string)
+                });
+            if let Some(text) = template_text {
+                match mangosteen_core::template::resolve_for_gpu(
+                    &model_name,
+                    &text,
+                    &gpu_model,
+                    Some(vram_bytes),
+                ) {
+                    Ok(spec) => {
+                        eprintln!(
+                            "[gpu-profile] 模型 {model_name} 命中 GPU 档位：{}（{}，{:.1} GiB）",
+                            gpu_model,
+                            if gpu_model.trim().is_empty() {
+                                "未知型号"
+                            } else {
+                                "已选实例"
+                            },
+                            vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                        );
+                        // context_size 不在此覆盖：scheduler 已按「用户显式 --context
+                        // 优先，否则模板默认」设好 engine.context_size。GPU 档位表的
+                        // context 属于默认参数层，不能覆盖用户显式传参（2026-12-04）。
+                        cloud_plan.engine.batch_size = spec.batch;
+                        cloud_plan.engine.gpu_layers = spec.gpu_layers;
+                        cloud_plan.engine.kv_cache_type_k =
+                            crate::template_plan::parse_kv_cache(&spec.cache_k);
+                        cloud_plan.engine.kv_cache_type_v =
+                            crate::template_plan::parse_kv_cache(&spec.cache_v);
+                        cloud_plan.engine.flash_attention = spec.flash_attn;
+                        cloud_plan.engine.extra_args = spec.extra_args;
+                    }
+                    Err(e) => {
+                        eprintln!("[gpu-profile] 档位表解析失败（沿用模板顶层参数）：{e}");
+                    }
+                }
+            }
+        }
         cloud_plan.local_port = p.local_port;
         cloud_plan.engine_port = plan
             .cloud
@@ -1157,7 +1219,11 @@ impl Orchestrator {
             .cloud
             .clone()
             .ok_or_else(|| MnError::bad_request("部署方案缺少云端参数".to_string()))?;
-        stage_enter(sink, DeployStage::Launching, "正在启动推理引擎并等待健康检查");
+        stage_enter(
+            sink,
+            DeployStage::Launching,
+            "正在启动推理引擎并等待健康检查",
+        );
         // Strata 启动前：如果预下载的模型文件已存在，用 --model-path 替代
         // --family/--model，让 Strata 直接复用已下载文件，避免重新下载
         //（2026-11-22 用户裁决：预下载 + Strata 复用，不重复下载）。

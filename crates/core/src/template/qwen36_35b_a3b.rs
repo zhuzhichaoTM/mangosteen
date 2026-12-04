@@ -14,6 +14,20 @@ context: 65536
 kv: int8
 vision: on
 parallel: 1
+# ---- GPU 自适应启动参数（gpu_profiles）----
+# 键：归一化 GPU 名（精确，优先）或显存档位 12g/24g/32g/48g/80g（向上取档）；default 兜底。
+# 值：空格分隔 key=value；未列字段沿用模板顶层值。档位按 int8 KV ≈ 170 KiB/token 推导：
+#   12 GiB 卡 KV 预算 ~7.5 GiB → 45056；24 GiB ~17.5 GiB → 106496；32 GiB+ → native 131072 满配。
+#   12g 档贴边（11.8/12 GiB），OOM 则回退 40960；P40（Pascal 无 bf16）关 MTP/视觉。
+gpu_profiles:
+  default: context=65536 parallel=1 kv=int8 mtp=on vision=on
+  12g: context=45056 parallel=1 kv=int8 mtp=off vision=off
+  24g: context=106496 parallel=1 kv=int8 mtp=on vision=on
+  32g: context=131072 parallel=1 kv=int8 mtp=on vision=on
+  48g: context=131072 parallel=1 kv=int8 mtp=on vision=on
+  80g: context=131072 parallel=2 kv=int8 mtp=on vision=on
+  P40: context=106496 parallel=1 kv=int8 mtp=off vision=off
+  V100S: context=131072 parallel=1 kv=int8 mtp=on vision=on
 alias: qwen3.6-35b-a3b
 # Qwen3.6-35B-A3B 档位（~22GB）：
 #   - 推荐 3090 24GB / V100S 32GB 节点（三级存储要求 32GB+ 内存、80GB+ SSD）

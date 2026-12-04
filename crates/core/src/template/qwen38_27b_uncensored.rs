@@ -21,6 +21,19 @@ mtmd_batch_max_tokens: 512
 cache_reuse: 256
 jinja: on
 metrics: on
+# ---- GPU 自适应启动参数（gpu_profiles）----
+# 键：归一化 GPU 名（精确，优先）或显存档位 12g/24g/32g/48g/80g（向上取档）；default 兜底。
+# 值：空格分隔 key=value；未列字段沿用模板顶层值。与 default 同表（融合 MTP 头不占额外显存，
+# 16 GiB 权重 + q8_0 KV ≈ 170 KiB/token）：24g 32768 贴边；32g 79872；48g+ native 满配；
+# 12g 部分卸载 28 层；P40 q4_0 KV + 关 FA + batch 512。
+gpu_profiles:
+  default: context=65536 parallel=1 batch=2048 ubatch=512 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
+  12g: context=8192 parallel=1 batch=512 ubatch=128 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=28
+  24g: context=32768 parallel=1 batch=1024 ubatch=256 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
+  32g: context=79872 parallel=1 batch=2048 ubatch=512 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
+  48g: context=131072 parallel=1 batch=2048 ubatch=512 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
+  80g: context=131072 parallel=2 batch=4096 ubatch=1024 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
+  P40: context=73728 parallel=1 batch=512 ubatch=128 cache_k=q4_0 cache_v=q4_0 flash_attn=off gpu_layers=99
 # ---- 节点选择所需资源信息（通用推理预估，不绑定具体推理引擎）----
 # 全量显存驻留：27B Q4_K_M 权重约 16 GiB + KV Cache(q8_0, 65536 ctx) 约 10 GiB；
 # 显存必须 ≥24 GiB，推荐 28 GiB 以上；内存 40 GiB 覆盖权重 mmap + 主机侧 KV。

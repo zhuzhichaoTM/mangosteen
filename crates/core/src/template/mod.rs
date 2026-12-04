@@ -158,6 +158,11 @@ pub fn parse_raw(text: &str) -> MnResult<RawTemplate> {
             continue;
         }
 
+        // 缩进注释行（任何嵌套段内）：跳过——与顶层 `#` 注释行为一致。
+        // gpu_profiles 档位表需要注释说明每档的推导依据。
+        if content.starts_with('#') {
+            continue;
+        }
         let Some(p) = parent.clone() else {
             return Err(err(line_no, "缩进内容没有对应的父键"));
         };
@@ -315,6 +320,13 @@ pub struct ModelDeploySpec {
     /// 模板内置的模型架构规格参数（用于去 GGUF 依赖的评估）。
     /// 由三个 schema 从模板正文的 `model_params:` 嵌套段解析，缺省全 None。
     pub model_params: ModelSpecParams,
+    /// GPU 自适应启动参数表（模板 `gpu_profiles:` 段）。
+    ///
+    /// 键 = 归一化 GPU 名（精确，如 `P40`）/ 显存档位（`12g`/`24g`/`32g`/
+    /// `48g`/`80g`，向上取档）/ `default`（兜底）。值 = 空格分隔的
+    /// `key=value` 覆盖项（context/parallel/kv/mtp/vision/cache_k/...）。
+    /// 空表 = 不启用（老模板行为不变，apply 后 no-op）。
+    pub gpu_profiles: GpuProfiles,
 }
 
 impl ModelDeploySpec {
@@ -335,6 +347,311 @@ impl ModelDeploySpec {
             .as_deref()
             .and_then(crate::config::InferenceEngine::parse)
     }
+}
+
+/* ============================================================ GPU 自适应档位 */
+
+/// `gpu_profiles:` 段：profile 键 → 参数覆盖。
+///
+/// 键 = 归一化 GPU 名（精确匹配，优先）/ 显存档位（`12g`/`24g`/`32g`/
+/// `48g`/`80g`，向上取档）/ `default`（兜底）。profile 之间**不互相继承**：
+/// 每档自含所需字段，未列字段由 [`apply_gpu_profile`] 沿用模板顶层值。
+pub type GpuProfiles = BTreeMap<String, GpuProfileParams>;
+
+/// 单个 GPU profile 的参数覆盖（`None` = 不覆盖，沿用模板顶层值）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GpuProfileParams {
+    /// 上下文长度（Strata `--context` / llama.cpp `--ctx-size`）
+    pub context: Option<u32>,
+    /// 并发数（`--parallel`）
+    pub parallel: Option<u32>,
+    /// Strata KV 缓存精度（`--kv`，如 int8/q4_0）
+    pub kv: Option<String>,
+    /// llama.cpp KV K 精度（`cache_k`）
+    pub cache_k: Option<String>,
+    /// llama.cpp KV V 精度（`cache_v`）
+    pub cache_v: Option<String>,
+    /// Strata MTP 投机解码（`--mtp on`，false = 删除 flag）
+    pub mtp: Option<bool>,
+    /// Strata 视觉模态（`--vision on/off`）
+    pub vision: Option<bool>,
+    /// llama.cpp flash attention（`flash_attn`）
+    pub flash_attn: Option<bool>,
+    /// GPU 卸载层数（`gpu_layers`，llama.cpp）
+    pub gpu_layers: Option<u32>,
+    /// 批大小（`batch`，llama.cpp）
+    pub batch: Option<u32>,
+    /// 微批大小（`ubatch` → `--ubatch-size`）
+    pub ubatch: Option<u32>,
+    /// CPU 线程数（第二轮接入 LocalPlan::threads）
+    pub threads: Option<u32>,
+    /// 图像处理 token 上限（`--image-max-tokens`）
+    pub image_max_tokens: Option<u32>,
+    /// 多模态批 token 上限（`--mtmd-batch-max-tokens`）
+    pub mtmd_batch_max_tokens: Option<u32>,
+    /// KV 缓存复用（`--cache-reuse`）
+    pub cache_reuse: Option<u32>,
+}
+
+impl GpuProfileParams {
+    /// 解析一行 profile 体：空格分隔的 `key=value`。
+    ///
+    /// 未知 key / 坏整数 / 缺 `=` 一律报错（带 profile 名）——静默忽略
+    /// 写错的档位字段与 parse_raw 的设计哲学相悖。
+    fn parse_body(profile: &str, body: &str) -> MnResult<Self> {
+        let mut out = Self::default();
+        for token in body.split_whitespace() {
+            let Some((k, v)) = token.split_once('=') else {
+                return Err(profile_err(profile, &format!("`{token}` 缺少 `=`")));
+            };
+            let v = v.trim();
+            if v.is_empty() {
+                return Err(profile_err(profile, &format!("`{k}` 的值为空")));
+            }
+            match k {
+                "context" => out.context = Some(parse_int(profile, k, v)?),
+                "parallel" => out.parallel = Some(parse_int(profile, k, v)?),
+                "gpu_layers" => out.gpu_layers = Some(parse_int(profile, k, v)?),
+                "batch" => out.batch = Some(parse_int(profile, k, v)?),
+                "ubatch" => out.ubatch = Some(parse_int(profile, k, v)?),
+                "threads" => out.threads = Some(parse_int(profile, k, v)?),
+                "image_max_tokens" => out.image_max_tokens = Some(parse_int(profile, k, v)?),
+                "mtmd_batch_max_tokens" => {
+                    out.mtmd_batch_max_tokens = Some(parse_int(profile, k, v)?)
+                }
+                "cache_reuse" => out.cache_reuse = Some(parse_int(profile, k, v)?),
+                "kv" => out.kv = Some(v.to_string()),
+                "cache_k" => out.cache_k = Some(v.to_string()),
+                "cache_v" => out.cache_v = Some(v.to_string()),
+                "mtp" => out.mtp = Some(is_truthy(v)),
+                "vision" => out.vision = Some(is_truthy(v)),
+                "flash_attn" => out.flash_attn = Some(is_truthy(v)),
+                other => {
+                    return Err(profile_err(
+                        profile,
+                        &format!("未知字段 `{other}`（可用：context/parallel/kv/mtp/vision/cache_k/cache_v/flash_attn/gpu_layers/batch/ubatch/threads/image_max_tokens/mtmd_batch_max_tokens/cache_reuse）"),
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn parse_int(profile: &str, key: &str, v: &str) -> MnResult<u32> {
+    v.trim()
+        .parse::<u32>()
+        .map_err(|_| profile_err(profile, &format!("`{key}={v}` 不是合法正整数")))
+}
+
+fn profile_err(profile: &str, msg: &str) -> crate::MnError {
+    crate::MnError::config(
+        "config_template",
+        format!("配置模板 gpu_profiles 段 `{profile}` 解析失败：{msg}"),
+    )
+}
+
+/// 解析模板正文的 `gpu_profiles:` 嵌套段。无该段 → 空表（不启用）。
+pub fn parse_gpu_profiles(raw: &RawTemplate) -> MnResult<GpuProfiles> {
+    let Some(section) = raw.nested.get("gpu_profiles") else {
+        return Ok(GpuProfiles::new());
+    };
+    let mut out = GpuProfiles::new();
+    for (profile, body) in section {
+        out.insert(
+            profile.clone(),
+            GpuProfileParams::parse_body(profile, body)?,
+        );
+    }
+    Ok(out)
+}
+
+/// GPU 型号归一化（与 provider::compshare::mapping::normalize_gpu_model 同规则）。
+///
+/// core 不得依赖 provider（C5 架构守护），故复制这 ~20 行规则：
+/// 纯数字/带 `_` 后缀补 `RTX ` 前缀且 `_`→`-`；RTX/GTX 前缀保留并规范
+/// 空格；其余（A100/H20/V100S/P40 等）大写原样。
+pub fn normalize_gpu_name(code: &str) -> String {
+    let c = code.trim();
+    if c.is_empty() {
+        return "unknown".to_string();
+    }
+    let upper = c.to_ascii_uppercase();
+    // 纯数字开头（"4090" / "4090_48G"）：补 RTX 前缀，`_`→`-`
+    if c.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+        return format!("RTX {}", c.replace('_', "-").to_ascii_uppercase());
+    }
+    if upper.starts_with("RTX") || upper.starts_with("GTX") {
+        let rest = c[3..].trim();
+        return format!("{} {}", &upper[..3], rest.to_ascii_uppercase());
+    }
+    upper
+}
+
+/// 显存档位（向上取档）：≤12→12g，≤24→24g，≤32→32g，≤48→48g，≥49→80g。
+///
+/// 厂商 `gb_to_bytes` 按 GiB 计（1024³），边界精确：3080Ti 12 GiB→12g，
+/// P40 24 GiB→24g，V100S 32 GiB→32g，4090-48G 48 GiB→48g，A800 80 GiB→80g。
+fn vram_tier(vram_bytes: u64) -> &'static str {
+    let gib = vram_bytes / (1024 * 1024 * 1024);
+    match gib {
+        0..=12 => "12g",
+        13..=24 => "24g",
+        25..=32 => "32g",
+        33..=48 => "48g",
+        _ => "80g",
+    }
+}
+
+/// 选择 GPU profile：精确归一化名 → 显存档位 → default，首命中即返回。
+///
+/// 未命中且 vram 为 None（或 profiles 无 default）→ 全 None 的空覆盖
+/// （apply 后 no-op，行为等同不启用档位表）。
+pub fn select_gpu_profile(
+    gpu_model: &str,
+    vram_bytes: Option<u64>,
+    profiles: &GpuProfiles,
+) -> GpuProfileParams {
+    let normalized = normalize_gpu_name(gpu_model);
+    if let Some(p) = profiles.get(&normalized) {
+        return p.clone();
+    }
+    if let Some(tier) = vram_bytes.map(vram_tier) {
+        if let Some(p) = profiles.get(tier) {
+            return p.clone();
+        }
+    }
+    profiles.get("default").cloned().unwrap_or_default()
+}
+
+/// 把 profile 覆盖叠加到部署规格上（返回新 spec，不改入参）。
+///
+/// 两层覆盖：
+/// 1. 字段层：`context/batch/ubatch/cache_k/cache_v/flash_attn/gpu_layers`
+///    为 `Some` 时覆盖 spec 同名字段。
+/// 2. extra_args 层（**按 flag 名替换**）：对每个被 profile 设置的 flag
+///    先删旧值再追加新值；未提到的 flag（`--family`/`--model`/`--jinja`/
+///    `--metrics`/`--spec-draft-n-max` 等）原样保留。flag 按引擎分流
+///    （`spec.parsed_engine()`）：Strata 用 `--context/--kv/--mtp/--vision/
+///    --parallel`，其余引擎用 `--parallel/--ubatch-size/--image-max-tokens/
+///    --mtmd-batch-max-tokens/--cache-reuse`，防跨引擎 flag 污染。
+pub fn apply_gpu_profile(spec: &ModelDeploySpec, profile: &GpuProfileParams) -> ModelDeploySpec {
+    let mut out = spec.clone();
+    if let Some(v) = profile.context {
+        out.context = v;
+    }
+    if let Some(v) = profile.batch {
+        out.batch = v;
+    }
+    if let Some(v) = profile.ubatch {
+        out.ubatch = v;
+    }
+    if let Some(v) = profile.gpu_layers {
+        out.gpu_layers = v;
+    }
+    if let Some(v) = profile.flash_attn {
+        out.flash_attn = v;
+    }
+    if let Some(v) = profile.cache_k.as_deref() {
+        out.cache_k = v.to_string();
+    }
+    if let Some(v) = profile.cache_v.as_deref() {
+        out.cache_v = v.to_string();
+    }
+    // extra_args 按 flag 名替换
+    let is_strata = spec.parsed_engine() == Some(crate::config::InferenceEngine::Strata);
+    if is_strata {
+        replace_flag(
+            &mut out.extra_args,
+            "--context",
+            profile.context.map(|v| v.to_string()),
+        );
+        replace_flag(&mut out.extra_args, "--kv", profile.kv.clone());
+        // --mtp：false = 删除 flag；true = --mtp on
+        match profile.mtp {
+            Some(false) => remove_flag(&mut out.extra_args, "--mtp"),
+            Some(true) => replace_flag(&mut out.extra_args, "--mtp", Some("on".into())),
+            None => {}
+        }
+        replace_flag(
+            &mut out.extra_args,
+            "--vision",
+            profile
+                .vision
+                .map(|v| if v { "on" } else { "off" }.to_string()),
+        );
+        replace_flag(
+            &mut out.extra_args,
+            "--parallel",
+            profile.parallel.map(|v| v.to_string()),
+        );
+    } else {
+        replace_flag(
+            &mut out.extra_args,
+            "--parallel",
+            profile.parallel.map(|v| v.to_string()),
+        );
+        replace_flag(
+            &mut out.extra_args,
+            "--ubatch-size",
+            profile.ubatch.map(|v| v.to_string()),
+        );
+        replace_flag(
+            &mut out.extra_args,
+            "--image-max-tokens",
+            profile.image_max_tokens.map(|v| v.to_string()),
+        );
+        replace_flag(
+            &mut out.extra_args,
+            "--mtmd-batch-max-tokens",
+            profile.mtmd_batch_max_tokens.map(|v| v.to_string()),
+        );
+        replace_flag(
+            &mut out.extra_args,
+            "--cache-reuse",
+            profile.cache_reuse.map(|v| v.to_string()),
+        );
+    }
+    out
+}
+
+/// 删除 flag 及其后随值（flag 在末尾则只删 flag）。
+fn remove_flag(args: &mut Vec<String>, flag: &str) {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            args.remove(i);
+            // 删除紧随的值（若存在且不是另一个 flag）
+            if i < args.len() && !args[i].starts_with("--") {
+                args.remove(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// 按 flag 名替换：`Some(v)` = 删旧值追加新值；`None` = 不动。
+fn replace_flag(args: &mut Vec<String>, flag: &str, value: Option<String>) {
+    let Some(v) = value else { return };
+    remove_flag(args, flag);
+    args.push(flag.to_string());
+    args.push(v);
+}
+
+/// GPU 感知的模板解析：resolve + select_gpu_profile + apply_gpu_profile。
+///
+/// 第二轮接线入口（`apply_selection` 后、`cloud_launch_config` 前调用）：
+/// 按已选实例的 GPU 型号与显存档位产出最终部署规格。
+pub fn resolve_for_gpu(
+    model: &str,
+    text: &str,
+    gpu_model: &str,
+    vram_bytes: Option<u64>,
+) -> MnResult<ModelDeploySpec> {
+    let spec = resolve(model, text)?;
+    let profile = select_gpu_profile(gpu_model, vram_bytes, &spec.gpu_profiles);
+    Ok(apply_gpu_profile(&spec, &profile))
 }
 
 /* ================================================================= 模型 schema */
@@ -482,6 +799,7 @@ impl ModelTemplateSchema for SimpleGgufSchema {
             spec_type: None,
             extra_args: extra_args_llama(raw),
             model_params: parse_model_params(raw),
+            gpu_profiles: parse_gpu_profiles(raw)?,
         })
     }
 }
@@ -676,6 +994,7 @@ impl ModelTemplateSchema for Qwen38Schema {
             spec_type,
             extra_args,
             model_params: parse_model_params(raw),
+            gpu_profiles: parse_gpu_profiles(raw)?,
         })
     }
 }
@@ -855,6 +1174,7 @@ impl ModelTemplateSchema for QwenFlashNextSchema {
             spec_type: None,
             extra_args,
             model_params: parse_model_params(raw),
+            gpu_profiles: parse_gpu_profiles(raw)?,
         })
     }
 }
@@ -1341,6 +1661,463 @@ model: IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf"#;
             names.iter().any(|n| n == &"qwen3.8-flash-next-125b"),
             "qwen3.8-flash-next-125b 必须在支持模型列表里：{names:?}"
         );
+    }
+
+    /* ---- GPU 自适应档位（gpu_profiles）---- */
+
+    /// 专供 gpu_profiles 语法测试的合成正文（带缩进注释）。
+    const SYNTHETIC_PROFILES: &str = r#"template: Synthetic
+model_id: qwen3.6-35b-a3b
+engine: strata
+source: https://hf-mirror.com/example/Qwen3.6-35B-A3B-GGUF
+model: Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf
+family: qwen36
+model_quant: ud-q4_k_xl
+context: 65536
+kv: int8
+mtp: on
+vision: on
+parallel: 1
+gpu_profiles:
+  # 缩进注释：档位推导依据
+  default: context=65536 parallel=1 kv=int8 mtp=on vision=on
+  12g: context=45056 parallel=1 kv=int8 mtp=off vision=off
+  P40: context=106496 parallel=1 kv=int8 mtp=off vision=off"#;
+
+    #[test]
+    fn parses_gpu_profiles_block() {
+        let spec = resolve("qwen3.6-35b-a3b", SYNTHETIC_PROFILES).unwrap();
+        assert_eq!(spec.gpu_profiles.len(), 3);
+        let d = &spec.gpu_profiles["default"];
+        assert_eq!(d.context, Some(65536));
+        assert_eq!(d.parallel, Some(1));
+        assert_eq!(d.kv.as_deref(), Some("int8"));
+        assert_eq!(d.mtp, Some(true));
+        assert_eq!(d.vision, Some(true));
+        let p40 = &spec.gpu_profiles["P40"];
+        assert_eq!(p40.context, Some(106496));
+        assert_eq!(p40.mtp, Some(false));
+    }
+
+    #[test]
+    fn gpu_profiles_unknown_field_is_rejected() {
+        const T: &str = "template: X\nmodel_id: qwen3.6-35b-a3b\nengine: strata\n\
+                         source: https://h/\nmodel: a.gguf\ngpu_profiles:\n  12g: foo=1\n";
+        let e = resolve("qwen3.6-35b-a3b", T).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("未知字段") && msg.contains("12g"), "{msg}");
+    }
+
+    #[test]
+    fn gpu_profiles_bad_int_is_rejected() {
+        const T: &str = "template: X\nmodel_id: qwen3.6-35b-a3b\nengine: strata\n\
+                         source: https://h/\nmodel: a.gguf\ngpu_profiles:\n  12g: context=abc\n";
+        let e = resolve("qwen3.6-35b-a3b", T).unwrap_err();
+        assert!(e.to_string().contains("不是合法正整数"), "{e}");
+    }
+
+    #[test]
+    fn select_exact_name_wins() {
+        let spec = resolve("qwen3.6-35b-a3b", SYNTHETIC_PROFILES).unwrap();
+        // P40 精确档优先于 24g 档（P40 24 GiB）
+        let p = select_gpu_profile("P40", Some(24 * 1024 * 1024 * 1024), &spec.gpu_profiles);
+        assert_eq!(p.context, Some(106496));
+        assert_eq!(p.mtp, Some(false));
+    }
+
+    #[test]
+    fn select_tier_round_up() {
+        let spec = resolve("qwen3.6-35b-a3b", SYNTHETIC_PROFILES).unwrap();
+        let gib = 1024 * 1024 * 1024;
+        // 2080 11 GiB → 12g；3080Ti 12 GiB → 12g
+        assert_eq!(
+            select_gpu_profile("RTX 2080", Some(11 * gib), &spec.gpu_profiles).context,
+            Some(45056)
+        );
+        assert_eq!(
+            select_gpu_profile("RTX 3080TI", Some(12 * gib), &spec.gpu_profiles).context,
+            Some(45056)
+        );
+        // 无精确档的型号走档位：4090 24 GiB → 24g（合成表无 24g → default）
+        assert_eq!(
+            select_gpu_profile("RTX 4090", Some(24 * gib), &spec.gpu_profiles).context,
+            Some(65536)
+        );
+        // V100S 精确档存在 → 精确命中
+        assert_eq!(
+            select_gpu_profile("V100S", Some(32 * gib), &spec.gpu_profiles).context,
+            Some(65536)
+        );
+    }
+
+    #[test]
+    fn select_default_fallback() {
+        let spec = resolve("qwen3.6-35b-a3b", SYNTHETIC_PROFILES).unwrap();
+        // 未知型号 + None vram → default
+        let p = select_gpu_profile("UNKNOWN-CARD", None, &spec.gpu_profiles);
+        assert_eq!(p.context, Some(65536));
+        // 无 default 的表 → 全 None 空覆盖
+        let empty = GpuProfiles::new();
+        let p2 = select_gpu_profile("P40", Some(24 * 1024 * 1024 * 1024), &empty);
+        assert_eq!(p2, GpuProfileParams::default());
+    }
+
+    #[test]
+    fn apply_overrides_fields_and_flags() {
+        let spec = resolve("qwen3.6-35b-a3b", SYNTHETIC_PROFILES).unwrap();
+        let p = select_gpu_profile(
+            "RTX 3080TI",
+            Some(12 * 1024 * 1024 * 1024),
+            &spec.gpu_profiles,
+        );
+        let out = apply_gpu_profile(&spec, &p);
+        // 字段层
+        assert_eq!(out.context, 45056);
+        // extra_args 层：--context 45056 恰一次、无 65536
+        let ctx_count = out.extra_args.iter().filter(|a| *a == "--context").count();
+        assert_eq!(ctx_count, 1, "extra_args={:?}", out.extra_args);
+        let idx = out
+            .extra_args
+            .iter()
+            .position(|a| a == "--context")
+            .unwrap();
+        assert_eq!(out.extra_args[idx + 1], "45056");
+        assert!(!out.extra_args.iter().any(|a| a == "65536"));
+        // --mtp 删除（12g 档 mtp=off）
+        assert!(!out.extra_args.iter().any(|a| a == "--mtp"));
+        // --vision off 存在
+        let v_idx = out.extra_args.iter().position(|a| a == "--vision").unwrap();
+        assert_eq!(out.extra_args[v_idx + 1], "off");
+        // 未提 flag 原样保留
+        assert!(out.extra_args.contains(&"--family".to_string()));
+        assert!(out.extra_args.contains(&"--model".to_string()));
+        assert!(out.extra_args.contains(&"--kv".to_string()));
+    }
+
+    #[test]
+    fn apply_keeps_unmentioned_flags() {
+        let spec = resolve("qwen3.6-35b-a3b", SYNTHETIC_PROFILES).unwrap();
+        // default 档只改 context/parallel/kv/mtp/vision —— 构造只含 context 的 profile
+        let p = GpuProfileParams {
+            context: Some(32768),
+            ..Default::default()
+        };
+        let out = apply_gpu_profile(&spec, &p);
+        assert_eq!(out.context, 32768);
+        // --parallel / --kv / --mtp / --vision / --family / --model 均不受影响
+        assert!(out.extra_args.contains(&"--parallel".to_string()));
+        assert!(out.extra_args.contains(&"--kv".to_string()));
+        assert!(out.extra_args.contains(&"--mtp".to_string()));
+        assert!(out.extra_args.contains(&"--vision".to_string()));
+        assert!(out.extra_args.contains(&"--family".to_string()));
+        assert!(out.extra_args.contains(&"--model".to_string()));
+    }
+
+    #[test]
+    fn apply_llama_profile() {
+        const T: &str = r#"template: default
+model_id: qwen3.8-27b
+source: https://hf-mirror.com/
+repository: unsloth/Qwen3.8-27B-GGUF
+model: Qwen3.8-27B-UD-Q4_K_M.gguf
+context: 65536
+gpu_layers: 99
+parallel: 1
+batch: 2048
+ubatch: 512
+cache_k: q8_0
+cache_v: q8_0
+flash_attn: on
+gpu_profiles:
+  P40: context=73728 parallel=1 batch=512 ubatch=128 cache_k=q4_0 cache_v=q4_0 flash_attn=off gpu_layers=99"#;
+        let spec = resolve("qwen3.8-27b", T).unwrap();
+        let p = select_gpu_profile("P40", Some(24 * 1024 * 1024 * 1024), &spec.gpu_profiles);
+        let out = apply_gpu_profile(&spec, &p);
+        assert_eq!(out.context, 73728);
+        assert_eq!(out.cache_k, "q4_0");
+        assert_eq!(out.cache_v, "q4_0");
+        assert!(!out.flash_attn);
+        // extra_args：--parallel 1 替换、--ubatch-size 128 替换
+        let par_idx = out
+            .extra_args
+            .iter()
+            .position(|a| a == "--parallel")
+            .unwrap();
+        assert_eq!(out.extra_args[par_idx + 1], "1");
+        let ub_idx = out
+            .extra_args
+            .iter()
+            .position(|a| a == "--ubatch-size")
+            .unwrap();
+        assert_eq!(out.extra_args[ub_idx + 1], "128");
+        assert!(!out.extra_args.iter().any(|a| a == "512"));
+    }
+
+    #[test]
+    fn builtin_qwen36_profiles_end_to_end() {
+        let text = builtin_default_template("qwen3.6-35b-a3b").expect("内置模板必须存在");
+        let gib = 1024 * 1024 * 1024;
+        // 逐卡 select+apply，断言 §2.1 档位表数值
+        let cases: &[(&str, u64, u32, u32, bool, bool)] = &[
+            ("RTX 3080TI", 12 * gib, 45056, 1, false, false),
+            ("RTX 2080", 11 * gib, 45056, 1, false, false),
+            ("RTX 4090", 24 * gib, 106496, 1, true, true),
+            ("RTX 3090", 24 * gib, 106496, 1, true, true),
+            ("P40", 24 * gib, 106496, 1, false, false),
+            ("V100S", 32 * gib, 131072, 1, true, true),
+            ("RTX 5090", 32 * gib, 131072, 1, true, true),
+            ("RTX 4090-48G", 48 * gib, 131072, 1, true, true),
+            ("A800", 80 * gib, 131072, 2, true, true),
+        ];
+        for &(gpu, vram, ctx, par, mtp, vision) in cases {
+            let spec = resolve_for_gpu("qwen3.6-35b-a3b", text, gpu, Some(vram)).unwrap();
+            assert_eq!(spec.context, ctx, "gpu={gpu}");
+            let par_idx = spec
+                .extra_args
+                .iter()
+                .position(|a| a == "--parallel")
+                .unwrap();
+            assert_eq!(
+                spec.extra_args[par_idx + 1].parse::<u32>().unwrap(),
+                par,
+                "gpu={gpu}"
+            );
+            assert_eq!(
+                spec.extra_args.iter().any(|a| a == "--mtp"),
+                mtp,
+                "gpu={gpu}"
+            );
+            let v_idx = spec
+                .extra_args
+                .iter()
+                .position(|a| a == "--vision")
+                .unwrap();
+            assert_eq!(
+                spec.extra_args[v_idx + 1],
+                if vision { "on" } else { "off" },
+                "gpu={gpu}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_for_gpu_matches_manual() {
+        let text = builtin_default_template("qwen3.6-35b-a3b").unwrap();
+        let gib = 1024 * 1024 * 1024;
+        let a = resolve_for_gpu("qwen3.6-35b-a3b", text, "P40", Some(24 * gib)).unwrap();
+        let spec = resolve("qwen3.6-35b-a3b", text).unwrap();
+        let p = select_gpu_profile("P40", Some(24 * gib), &spec.gpu_profiles);
+        let b = apply_gpu_profile(&spec, &p);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn user_template_without_profiles_is_noop() {
+        const T: &str = r#"template: default
+model_id: qwen3.8-27b
+source: https://hf-mirror.com/
+repository: unsloth/Qwen3.8-27B-GGUF
+model: Qwen3.8-27B-UD-Q4_K_M.gguf
+context: 32768
+gpu_layers: 99"#;
+        let spec = resolve("qwen3.8-27b", T).unwrap();
+        assert!(spec.gpu_profiles.is_empty());
+        let p = select_gpu_profile("P40", Some(24 * 1024 * 1024 * 1024), &spec.gpu_profiles);
+        let out = apply_gpu_profile(&spec, &p);
+        assert_eq!(out, spec, "无档位表的模板 apply 后必须逐字段相等");
+    }
+
+    #[test]
+    fn strata_profiles_only_use_strata_keys() {
+        // 内置 Strata 模板的 profile 键集 ⊆ Strata 允许集
+        for model in ["qwen3.6-35b-a3b", "qwen3.8-flash-next-125b"] {
+            let text = builtin_default_template(model).unwrap();
+            let spec = resolve(model, text).unwrap();
+            for (profile, params) in &spec.gpu_profiles {
+                // Strata profile 不得设置 llama.cpp 专属字段
+                assert!(
+                    params.cache_k.is_none()
+                        && params.cache_v.is_none()
+                        && params.flash_attn.is_none()
+                        && params.gpu_layers.is_none()
+                        && params.batch.is_none()
+                        && params.ubatch.is_none()
+                        && params.image_max_tokens.is_none()
+                        && params.mtmd_batch_max_tokens.is_none()
+                        && params.cache_reuse.is_none(),
+                    "Strata profile `{profile}` 不得包含 llama.cpp 专属字段：{params:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn llama_profiles_only_use_llama_keys() {
+        // 内置 llama.cpp 模板的 profile 键集 ⊆ llama.cpp 允许集
+        for model in ["qwen3.8-27b", "qwen3.8-27b-uncensored", "qwen2.5-0.5b"] {
+            let text = builtin_default_template(model).unwrap();
+            let spec = resolve(model, text).unwrap();
+            for (profile, params) in &spec.gpu_profiles {
+                assert!(
+                    params.kv.is_none() && params.mtp.is_none() && params.vision.is_none(),
+                    "llama.cpp profile `{profile}` 不得包含 Strata 专属字段：{params:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_gpu_name_matches_provider_rules() {
+        assert_eq!(normalize_gpu_name("4090"), "RTX 4090");
+        assert_eq!(normalize_gpu_name("4090_48G"), "RTX 4090-48G");
+        assert_eq!(normalize_gpu_name("3080Ti"), "RTX 3080TI");
+        assert_eq!(normalize_gpu_name("RTX 3080TI"), "RTX 3080TI");
+        assert_eq!(normalize_gpu_name("p40"), "P40");
+        assert_eq!(normalize_gpu_name("V100S"), "V100S");
+        assert_eq!(normalize_gpu_name(""), "unknown");
+    }
+
+    #[test]
+    fn vram_tier_boundaries() {
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(vram_tier(12 * gib), "12g");
+        assert_eq!(vram_tier(11 * gib), "12g");
+        assert_eq!(vram_tier(13 * gib), "24g");
+        assert_eq!(vram_tier(24 * gib), "24g");
+        assert_eq!(vram_tier(25 * gib), "32g");
+        assert_eq!(vram_tier(32 * gib), "32g");
+        assert_eq!(vram_tier(33 * gib), "48g");
+        assert_eq!(vram_tier(48 * gib), "48g");
+        assert_eq!(vram_tier(49 * gib), "80g");
+        assert_eq!(vram_tier(80 * gib), "80g");
+        assert_eq!(vram_tier(96 * gib), "80g");
+    }
+
+    /// qwen3.8-27b / -uncensored（llama.cpp）逐卡端到端档位断言。
+    #[test]
+    fn builtin_qwen38_27b_profiles_end_to_end() {
+        /// (gpu, vram, context, gpu_layers, batch, ubatch, cache_k, flash_attn, parallel)
+        type Case = (
+            &'static str,
+            u64,
+            u32,
+            u32,
+            u32,
+            u32,
+            &'static str,
+            bool,
+            u32,
+        );
+        let gib = 1024 * 1024 * 1024;
+        for model in ["qwen3.8-27b", "qwen3.8-27b-uncensored"] {
+            let text = builtin_default_template(model).unwrap();
+            let cases: &[Case] = &[
+                ("RTX 3080TI", 12 * gib, 8192, 28, 512, 128, "q8_0", true, 1),
+                ("RTX 4090", 24 * gib, 32768, 99, 1024, 256, "q8_0", true, 1),
+                ("P40", 24 * gib, 73728, 99, 512, 128, "q4_0", false, 1),
+                (
+                    "RTX 4090-48G",
+                    48 * gib,
+                    131072,
+                    99,
+                    2048,
+                    512,
+                    "q8_0",
+                    true,
+                    1,
+                ),
+                ("A800", 80 * gib, 131072, 99, 4096, 1024, "q8_0", true, 2),
+            ];
+            for &(gpu, vram, ctx, layers, batch, ubatch, ck, fa, par) in cases {
+                let spec = resolve_for_gpu(model, text, gpu, Some(vram)).unwrap();
+                assert_eq!(spec.context, ctx, "model={model} gpu={gpu}");
+                assert_eq!(spec.gpu_layers, layers, "model={model} gpu={gpu}");
+                assert_eq!(spec.batch, batch, "model={model} gpu={gpu}");
+                assert_eq!(spec.ubatch, ubatch, "model={model} gpu={gpu}");
+                assert_eq!(spec.cache_k, ck, "model={model} gpu={gpu}");
+                assert_eq!(spec.flash_attn, fa, "model={model} gpu={gpu}");
+                let par_idx = spec
+                    .extra_args
+                    .iter()
+                    .position(|a| a == "--parallel")
+                    .unwrap();
+                assert_eq!(
+                    spec.extra_args[par_idx + 1].parse::<u32>().unwrap(),
+                    par,
+                    "model={model} gpu={gpu}"
+                );
+                let ub_idx = spec
+                    .extra_args
+                    .iter()
+                    .position(|a| a == "--ubatch-size")
+                    .unwrap();
+                assert_eq!(
+                    spec.extra_args[ub_idx + 1].parse::<u32>().unwrap(),
+                    ubatch,
+                    "model={model} gpu={gpu}"
+                );
+            }
+        }
+    }
+
+    /// qwen3.8-flash-next-125b（Strata）逐卡端到端档位断言。
+    #[test]
+    fn builtin_flash_next_125b_profiles_end_to_end() {
+        let text = builtin_default_template("qwen3.8-flash-next-125b").unwrap();
+        let gib = 1024 * 1024 * 1024;
+        // (gpu, vram, context, parallel, mtp, vision)
+        let cases: &[(&str, u64, u32, u32, bool, bool)] = &[
+            ("RTX 3080TI", 12 * gib, 40960, 1, false, false),
+            ("RTX 4090", 24 * gib, 98304, 1, false, false),
+            ("P40", 24 * gib, 81920, 1, false, false),
+            ("V100S", 32 * gib, 131072, 1, true, true),
+            ("RTX 4090-48G", 48 * gib, 131072, 1, true, true),
+            ("A800", 80 * gib, 131072, 2, true, true),
+        ];
+        for &(gpu, vram, ctx, par, mtp, vision) in cases {
+            let spec = resolve_for_gpu("qwen3.8-flash-next-125b", text, gpu, Some(vram)).unwrap();
+            assert_eq!(spec.context, ctx, "gpu={gpu}");
+            assert_eq!(
+                spec.extra_args.iter().any(|a| a == "--mtp"),
+                mtp,
+                "gpu={gpu}"
+            );
+            let v_idx = spec
+                .extra_args
+                .iter()
+                .position(|a| a == "--vision")
+                .unwrap();
+            assert_eq!(
+                spec.extra_args[v_idx + 1],
+                if vision { "on" } else { "off" },
+                "gpu={gpu}"
+            );
+            let par_idx = spec
+                .extra_args
+                .iter()
+                .position(|a| a == "--parallel")
+                .unwrap();
+            assert_eq!(
+                spec.extra_args[par_idx + 1].parse::<u32>().unwrap(),
+                par,
+                "gpu={gpu}"
+            );
+        }
+    }
+
+    /// qwen2.5-0.5b（llama.cpp）逐卡端到端档位断言（default 兜底 + P40 关 FA）。
+    #[test]
+    fn builtin_qwen25_05b_profiles_end_to_end() {
+        let text = builtin_default_template("qwen2.5-0.5b").unwrap();
+        let gib = 1024 * 1024 * 1024;
+        // 4090 24 GiB：无 24g 档 → default（FA on）
+        let spec = resolve_for_gpu("qwen2.5-0.5b", text, "RTX 4090", Some(24 * gib)).unwrap();
+        assert_eq!(spec.context, 32768);
+        assert!(spec.flash_attn);
+        // P40 精确档：关 FA
+        let spec = resolve_for_gpu("qwen2.5-0.5b", text, "P40", Some(24 * gib)).unwrap();
+        assert_eq!(spec.context, 32768);
+        assert!(!spec.flash_attn);
     }
 }
 

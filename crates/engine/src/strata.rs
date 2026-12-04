@@ -86,8 +86,21 @@ impl StrataEngine {
     /// 由模板解析层（template schema）写入。
     fn strata_args(plan: &LocalPlan, bind_host: &str, port: u16) -> Vec<String> {
         let mut args: Vec<String> = Vec::new();
-        // 模板透传的引擎专属参数（family / model / quant / context 等）
-        args.extend(plan.extra_args.iter().cloned());
+        // 模板透传的引擎专属参数（family / model / quant 等）。
+        // `--context` 特殊处理：以 plan.context_size 为准（用户 --context 覆盖模板默认）。
+        // 模板 default 常写死 65536，小显存机器（如 11GB 的 RTX 2080）放不下，
+        // 用户显式传 --context 8192 时必须生效，否则 Strata 启动即因显存不足退出。
+        let mut iter = plan.extra_args.iter();
+        while let Some(arg) = iter.next() {
+            if arg == "--context" {
+                // 跳过模板的 --context 值（下一个 arg），稍后统一注入 plan.context_size
+                let _ = iter.next();
+                continue;
+            }
+            args.push(arg.clone());
+        }
+        args.push("--context".to_string());
+        args.push(plan.context_size.to_string());
         // Strata 支持 --port N（2026-11-25 用户确认）：追加 --port
         let _ = bind_host;
         args.push("--port".to_string());

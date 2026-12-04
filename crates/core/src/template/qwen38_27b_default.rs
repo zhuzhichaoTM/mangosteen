@@ -22,6 +22,19 @@ mtmd_batch_max_tokens: 512
 cache_reuse: 256
 jinja: on
 metrics: on
+# ---- GPU 自适应启动参数（gpu_profiles）----
+# 键：归一化 GPU 名（精确，优先）或显存档位 12g/24g/32g/48g/80g（向上取档）；default 兜底。
+# 值：空格分隔 key=value；未列字段沿用模板顶层值。llama.cpp 全量权重 16 GiB 驻显存，
+# KV q8_0 ≈ 170 KiB/token：24g 档 32768（16+5.4+2=23.4 贴边）；32g 79872；48g+ native 满配。
+# 12g 卡装不下全量权重 → 部分卸载 28 层 + 8192；P40（Pascal）q4_0 KV + 关 FA + batch 512。
+gpu_profiles:
+  default: context=65536 parallel=1 batch=2048 ubatch=512 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
+  12g: context=8192 parallel=1 batch=512 ubatch=128 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=28
+  24g: context=32768 parallel=1 batch=1024 ubatch=256 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
+  32g: context=79872 parallel=1 batch=2048 ubatch=512 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
+  48g: context=131072 parallel=1 batch=2048 ubatch=512 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
+  80g: context=131072 parallel=2 batch=4096 ubatch=1024 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
+  P40: context=73728 parallel=1 batch=512 ubatch=128 cache_k=q4_0 cache_v=q4_0 flash_attn=off gpu_layers=99
 speculative:
   type: draft-mtp
   draft_model_path: MTP/mtp-Qwen3.8-27B-Q4_0.gguf

@@ -31,6 +31,13 @@ jinja: on
 # cache_reuse：前缀缓存复用窗口（token 数），多轮对话命中前缀时跳过
 # 重复 prefill，显著降低 TTFT。512 覆盖典型多轮前缀。
 cache_reuse: 512
+# ---- GPU 自适应启动参数（gpu_profiles）----
+# 键：归一化 GPU 名（精确，优先）或显存档位（向上取档）；default 兜底。
+# 0.5B 权重仅 4.7 GB，任何卡全量卸载，native 32768 直接满配；
+# 档位表仅示范 default 兜底与 P40 关 FA（旧 CUDA 包）。
+gpu_profiles:
+  default: context=32768 parallel=1 batch=512 ubatch=128 cache_k=f16 cache_v=f16 flash_attn=on
+  P40: context=32768 parallel=1 batch=512 ubatch=128 cache_k=f16 cache_v=f16 flash_attn=off
 alias: qwen2.5-0.5b
 # ---- 模型规格参数（用于节点选择与评估，去 GGUF 依赖）----
 model_params:

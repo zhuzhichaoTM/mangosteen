@@ -91,6 +91,8 @@ pub(crate) fn legacy_spec(
             resource_memory_bytes: None,
             resource_disk_bytes: None,
             model_params: ModelSpecParams::default(),
+            // 自定义 GGUF 无档位表：空表 = 不启用（apply 后 no-op）
+            gpu_profiles: Default::default(),
             mmproj: None,
             draft_model: None,
             draft_gpu_layers: None,
@@ -142,6 +144,8 @@ pub(crate) fn legacy_spec(
         resource_memory_bytes: None,
         resource_disk_bytes: None,
         model_params: ModelSpecParams::default(),
+        // 自定义 GGUF 无档位表：空表 = 不启用（apply 后 no-op）
+        gpu_profiles: Default::default(),
         mmproj: None,
         draft_model: None,
         draft_gpu_layers: None,

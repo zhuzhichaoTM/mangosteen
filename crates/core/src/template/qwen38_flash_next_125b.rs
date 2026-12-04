@@ -15,6 +15,20 @@ kv: int8
 mtp: on
 vision: on
 parallel: 1
+# ---- GPU 自适应启动参数（gpu_profiles）----
+# 键：归一化 GPU 名（精确，优先）或显存档位 12g/24g/32g/48g/80g（向上取档）；default 兜底。
+# 值：空格分隔 key=value；未列字段沿用模板顶层值。125B 权重 73 GB 全驻内存/SSD，
+# 显存只放热缓存 + KV（int8 ≈ 170 KiB/token）：24g 档 KV 预算 ~17.5 GiB → 98304；
+# 32 GiB+ → native 131072 满配；小卡关 MTP/视觉省热缓存预算；P40 关 MTP/视觉。
+gpu_profiles:
+  default: context=65536 parallel=1 kv=int8 mtp=on vision=on
+  12g: context=40960 parallel=1 kv=int8 mtp=off vision=off
+  24g: context=98304 parallel=1 kv=int8 mtp=off vision=off
+  32g: context=131072 parallel=1 kv=int8 mtp=on vision=on
+  48g: context=131072 parallel=1 kv=int8 mtp=on vision=on
+  80g: context=131072 parallel=2 kv=int8 mtp=on vision=on
+  P40: context=81920 parallel=1 kv=int8 mtp=off vision=off
+  V100S: context=131072 parallel=1 kv=int8 mtp=on vision=on
 alias: qwen3.8-flash-next-125b
 # IQ2_XS 档位（68GB）：
 #   - 推荐 3090 24GB / V100S 32GB 节点（三级存储要求 32GB+ 内存、80GB+ SSD）
