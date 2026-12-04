@@ -22,6 +22,7 @@ config/config.toml
 /state.json
 /models.json
 *.gguf
+target
 
 # 日志
 *.log
