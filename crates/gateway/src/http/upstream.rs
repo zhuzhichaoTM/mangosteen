@@ -71,23 +71,23 @@ pub fn http_post_json_with_key_tls(
             .arg("--show-error")
             .arg("--noproxy")
             .arg("*");
+        // 修复（2026-12-04 实测）：--resolve 必须无条件添加（只要 URL host
+        // 是 llama-server）。旧实现只在 cacert 有值时加 --resolve，cacert=None
+        // 走 --insecure 分支时 URL host=llama-server 无法解析，curl 报
+        // (6) Could not resolve host: llama-server，推理转发全挂。
+        // 从 URL 解析 port，--resolve llama-server:port:127.0.0.1 映射回环。
+        if let Some(port) = url
+            .split("://")
+            .nth(1)
+            .and_then(|s| s.split('/').next())
+            .and_then(|s| s.rsplit_once(':'))
+            .map(|(_, p)| p)
+        {
+            cmd.arg("--resolve")
+                .arg(format!("llama-server:{port}:127.0.0.1"));
+        }
         if let Some(cert) = cacert {
             cmd.arg("--cacert").arg(cert);
-            // 修复（2026-11-20 实测）：与 runprobe.rs 同款——证书 CN=llama-server
-            // （引导链自签），--cacert 校验时 curl 同时校验 hostname，URL 用
-            // 127.0.0.1 会报 curl(60) 'subject name llama-server does not match
-            // target host name 127.0.0.1'，推理转发全挂（UI 对话报网络操作失败）。
-            // 从 URL 解析 port，--resolve llama-server:port:127.0.0.1 映射。
-            if let Some(port) = url
-                .split("://")
-                .nth(1)
-                .and_then(|s| s.split('/').next())
-                .and_then(|s| s.rsplit_once(':'))
-                .map(|(_, p)| p)
-            {
-                cmd.arg("--resolve")
-                    .arg(format!("llama-server:{port}:127.0.0.1"));
-            }
         } else {
             cmd.arg("--insecure");
         }
