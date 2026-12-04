@@ -424,12 +424,16 @@ impl Scheduler {
         engine.gpu_layers = deploy_spec.gpu_layers;
         engine.mmproj_path = mmproj_file.clone();
         engine.draft_model_path = draft_file.clone();
+        engine.draft_gpu_layers = deploy_spec.draft_gpu_layers;
         // 模板给出的推理参数覆盖本地估算值
         // 用户显式 --context 优先（req.context_len），否则用模板声明的 context。
         // 模板 default 常写死 65536，小显存机器（如 11GB 的 RTX 2080）放不下，
         // 用户传 --context 8192 时必须生效，否则 Strata 启动即因显存不足退出。
         engine.context_size = req.context_len.unwrap_or(deploy_spec.context);
         engine.batch_size = deploy_spec.batch;
+        // CPU 线程数：GPU 档位建议值优先，否则保留 from_assessment 的本地评估值。
+        // 云端真实核数由 provision 按实例回填 cpu_cores，本次不改 cpu_cores 避免扩大面。
+        engine.threads = deploy_spec.threads.unwrap_or(engine.threads);
         engine.kv_cache_type_k = crate::template_plan::parse_kv_cache(&deploy_spec.cache_k);
         engine.kv_cache_type_v = crate::template_plan::parse_kv_cache(&deploy_spec.cache_v);
         engine.flash_attention = deploy_spec.flash_attn;
@@ -1014,6 +1018,7 @@ mod tests {
                 engine: Default::default(),
                 mmproj_path: None,
                 draft_model_path: None,
+                draft_gpu_layers: None,
                 draft_cache_type_k: None,
                 draft_cache_type_v: None,
                 spec_type: None,

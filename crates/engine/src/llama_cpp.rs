@@ -98,11 +98,10 @@ pub fn llama_cpp_args(plan: &LocalPlan, bind_host: &str, port: u16) -> Vec<Strin
             spec_type.to_string(),
         ]);
         // 草稿模型层数：模板 draft_gpu_layers 优先，回落到主模型 gpu_layers
-        // （LocalPlan 目前只有一个 gpu_layers 字段，draft_gpu_layers 通过
-        // extra_args 或后续扩展传入；这里保持现状用 plan.gpu_layers）
+        // （LocalPlan.draft_gpu_layers 由 scheduler 从模板 speculative.draft_gpu_layers 映射）。
         args.extend([
             "--n-gpu-layers-draft".to_string(),
-            plan.gpu_layers.to_string(),
+            plan.draft_gpu_layers.unwrap_or(plan.gpu_layers).to_string(),
         ]);
         // 草稿 KV 精度：模板 draft_cache_k/v 优先，回落到主模型 kv_cache_type
         let draft_k = plan.draft_cache_type_k.unwrap_or(plan.kv_cache_type_k);
@@ -1829,6 +1828,30 @@ mod tests {
             args2[args2.iter().position(|a| a == "--host").unwrap() + 1],
             "0.0.0.0"
         );
+    }
+
+    /// draft_gpu_layers：Some(24) → --n-gpu-layers-draft 24；None → 回落主模型 gpu_layers。
+    #[test]
+    fn draft_gpu_layers_override() {
+        let mut p = args_plan();
+        // 进入 draft 分支需要 draft_model_path
+        p.draft_model_path = Some("/models/draft.gguf".into());
+        p.gpu_layers = 99;
+        p.draft_gpu_layers = None;
+        let args = llama_cpp_args(&p, "127.0.0.1", 8080);
+        let idx = args
+            .iter()
+            .position(|a| a == "--n-gpu-layers-draft")
+            .unwrap();
+        assert_eq!(args[idx + 1], "99", "None 应回落主模型 gpu_layers");
+        // draft 指定 24 → 用 24
+        p.draft_gpu_layers = Some(24);
+        let args2 = llama_cpp_args(&p, "127.0.0.1", 8080);
+        let idx2 = args2
+            .iter()
+            .position(|a| a == "--n-gpu-layers-draft")
+            .unwrap();
+        assert_eq!(args2[idx2 + 1], "24", "Some(24) 应覆盖");
     }
 
     #[allow(dead_code)]

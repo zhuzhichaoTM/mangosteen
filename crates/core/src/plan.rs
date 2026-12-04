@@ -109,6 +109,10 @@ pub struct LocalPlan {
     /// MTP draft GGUF 文件路径。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_model_path: Option<String>,
+    /// 投机解码草稿模型 GPU 卸载层数（`--n-gpu-layers-draft`）。
+    /// None 时回落到主模型 `gpu_layers`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_gpu_layers: Option<u32>,
     /// 投机解码草稿模型 KV K 精度（`--spec-draft-type-k`）。
     /// None 时回落到 `kv_cache_type_k`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,6 +195,7 @@ impl LocalPlan {
             engine: crate::config::InferenceEngine::default(),
             mmproj_path: None,
             draft_model_path: None,
+            draft_gpu_layers: None,
             draft_cache_type_k: None,
             draft_cache_type_v: None,
             spec_type: None,

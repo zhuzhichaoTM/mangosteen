@@ -454,6 +454,20 @@ impl Assessor {
     ) -> u64 {
         estimate::cloud_requirement_bytes(spec, context_len, kv, batch)
     }
+
+    /// 云端实例需要多少**显存**（权重 + KV）才能承载。
+    ///
+    /// 与 [`Self::cloud_vram_requirement`]（内存口径 total_bytes）区分：
+    /// GPU 档位「默认配置能否驻显」的判定必须用显存口径。
+    pub fn gpu_vram_requirement(
+        &self,
+        spec: &ModelSpec,
+        context_len: u32,
+        kv: KvCacheType,
+        batch: u32,
+    ) -> u64 {
+        estimate::gpu_vram_requirement(spec, context_len, kv, batch)
+    }
 }
 
 #[cfg(test)]

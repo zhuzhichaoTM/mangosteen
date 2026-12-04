@@ -22,8 +22,8 @@
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use mangosteen_core::{MnError, MnResult};
 use mangosteen_core::privacy::redact_error;
+use mangosteen_core::{MnError, MnResult};
 
 /// 远端 Ollama 的默认监听端口。
 ///
@@ -2092,6 +2092,10 @@ fn download_single_url(
     let mut deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(download_timeout_secs); // 基于模型大小的动态超时（可变：增长则续期）
     let mut last_size: u64 = 0;
+    // 上一次采样时 `.aria2` 控制文件的 mtime：aria2c 多连接下载时文件表观
+    // 大小（已写入的最大偏移）可能固定不变，但 `.aria2` 位图会随分片完成
+    // 持续刷新——用它作为「下载是否仍在进行」的补充信号，避免误判停滞。
+    let mut last_amtime: u64 = 0;
     let mut stalled: u32 = 0;
     // 当前轮次（1 起）与本轮已执行的续传次数（0 起）
     let mut round: u32 = 1;
@@ -2107,6 +2111,8 @@ fn download_single_url(
     // 上一次续传时的文件大小：用来判断「这次续传有没有真的下动」。
     // 与 `last_size` 不同——后者是相邻采样点比较，这里是跨续传比较。
     let mut size_at_last_attempt: u64 = 0;
+    // 上一次续传时 `.aria2` 的 mtime：跨续传比较，与 size 共同判定停滞。
+    let mut amtime_at_last_attempt: u64 = 0;
 
     // 每个采样点只开**一条** SSH 连接，同时取回三样东西：
     // 文件大小、成功标记内容、下载器进程状态。
@@ -2119,9 +2125,10 @@ fn download_single_url(
     // 合并后连接频率降为 1/3，且三样东西取自同一瞬间，状态不会互相矛盾。
     let poll_cmd = format!(
         "S=0; if [ -f {q_dest} ]; then S=$(stat -c %s {q_dest} 2>/dev/null || echo 0); fi; \
+         M=0; if [ -f {q_dest}.aria2 ]; then M=$(stat -c %Y {q_dest}.aria2 2>/dev/null || echo 0); fi; \
          O=0; if [ -f {q_ok} ]; then O=$(cat {q_ok} 2>/dev/null || echo 0); fi; \
          A=dead; if kill -0 $(cat {q_pid} 2>/dev/null) 2>/dev/null; then A=alive; fi; \
-         echo \"size=$S\"; echo \"ok=$O\"; echo \"state=$A\""
+         echo \"size=$S\"; echo \"amtime=$M\"; echo \"ok=$O\"; echo \"state=$A\""
     );
 
     loop {
@@ -2139,15 +2146,18 @@ fn download_single_url(
         std::thread::sleep(std::time::Duration::from_secs(10));
 
         // 一次连接取回三态；解析失败按 0 处理并计入连续失败。
-        let (size, completed, is_dead) = match ssh_exec(target, &poll_cmd, 60) {
+        let (size, amtime, completed, is_dead) = match ssh_exec(target, &poll_cmd, 60) {
             Ok(out) => {
                 failed_polls = 0;
                 let mut size = 0u64;
+                let mut amtime = 0u64;
                 let mut ok_val = String::new();
                 let mut dead = true;
                 for line in out.lines() {
                     if let Some(v) = line.trim().strip_prefix("size=") {
                         size = v.trim().parse().unwrap_or(0);
+                    } else if let Some(v) = line.trim().strip_prefix("amtime=") {
+                        amtime = v.trim().parse().unwrap_or(0);
                     } else if let Some(v) = line.trim().strip_prefix("ok=") {
                         ok_val = v.trim().to_string();
                     } else if let Some(v) = line.trim().strip_prefix("state=") {
@@ -2155,7 +2165,7 @@ fn download_single_url(
                     }
                 }
                 let completed = !ok_val.is_empty() && ok_val != "0";
-                (size, completed, dead)
+                (size, amtime, completed, dead)
             }
             Err(e) => {
                 failed_polls += 1;
@@ -2176,7 +2186,9 @@ fn download_single_url(
         if let Some(cb) = on_progress {
             cb(size, expected_bytes);
         }
-        growing = size > last_size;
+        // 表观大小增长 **或** `.aria2` 位图刷新都算「仍在下载」：aria2c
+        // 多连接续传时写入已有块不改变文件大小，只看 size 会误判停滞。
+        growing = size > last_size || amtime > last_amtime;
         // 完成判定优先看远端写的成功标记（仅下载器自身以 0 退出时才写）。
         // 这样就不需要「大小 == 计划里的期望字节数」这个容易误判的前提。
         if completed && size > 0 {
@@ -2272,12 +2284,13 @@ fn download_single_url(
             // 判据是「跨续传比较」而不是「相邻采样比较」：`last_size` 只
             // 反映两次轮询之间，而这里要看「这次续传到底有没有让文件变长」。
             // 有增长就清零，说明连接仍有效，只是慢。
-            if size > size_at_last_attempt {
+            if size > size_at_last_attempt || amtime > amtime_at_last_attempt {
                 stalled_attempts = 0;
             } else {
                 stalled_attempts += 1;
             }
             size_at_last_attempt = size;
+            amtime_at_last_attempt = amtime;
 
             if stalled_attempts >= MAX_STALLED_ATTEMPTS {
                 let tail = ssh_exec(
@@ -2370,11 +2383,13 @@ fn download_single_url(
             }
             ssh_exec(target, &resume_cmd, 60)?;
             last_size = size;
+            last_amtime = amtime;
             stalled = 0;
             continue;
         }
 
         last_size = size;
+        last_amtime = amtime;
 
         if std::time::Instant::now() >= deadline {
             // 停滞检测替代硬超时（用户裁决）：只要文件仍在增长，就续期继续等；
@@ -2775,9 +2790,10 @@ mod download_retry_tests {
             src.contains("stalled_attempts >= MAX_STALLED_ATTEMPTS"),
             "停滞上限必须参与判定"
         );
-        // 跨续传比较：有增长就要清零，否则连接还活着也会被误判为卡死
+        // 跨续传比较：有增长（文件变大或 `.aria2` 位图刷新）就要清零，
+        // 否则连接还活着也会被误判为卡死
         assert!(
-            src.contains("if size > size_at_last_attempt {"),
+            src.contains("if size > size_at_last_attempt || amtime > amtime_at_last_attempt {"),
             "必须以『本次续传是否带来增长』为判据"
         );
     }
@@ -2787,9 +2803,10 @@ mod download_retry_tests {
     fn stall_counter_resets_on_growth() {
         let src = include_str!("remote.rs");
         let idx = src
-            .find("if size > size_at_last_attempt {")
+            .find("if size > size_at_last_attempt || amtime > amtime_at_last_attempt {")
             .expect("缺少增长判定");
-        let window = &src[idx..idx + 160];
+        // 按字符取窗口，避免字节索引切到中文注释中间
+        let window: String = src[idx..].chars().take(200).collect();
         assert!(
             window.contains("stalled_attempts = 0;"),
             "有增长时必须把停滞计数清零，否则慢速下载会被误杀"

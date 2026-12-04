@@ -279,6 +279,9 @@ pub struct ModelDeploySpec {
     pub batch: u32,
     /// 微批大小
     pub ubatch: u32,
+    /// CPU 线程数（GPU 档位建议值，`--threads`）。
+    /// None = 不指定，由调用方回落实例 CPU 核数 / 本地评估值。
+    pub threads: Option<u32>,
     /// KV 缓存类型（K/V 分别给，转成引擎枚举由调用方做）
     pub cache_k: String,
     pub cache_v: String,
@@ -549,6 +552,9 @@ pub fn apply_gpu_profile(spec: &ModelDeploySpec, profile: &GpuProfileParams) -> 
     if let Some(v) = profile.gpu_layers {
         out.gpu_layers = v;
     }
+    if let Some(v) = profile.threads {
+        out.threads = Some(v);
+    }
     if let Some(v) = profile.flash_attn {
         out.flash_attn = v;
     }
@@ -652,6 +658,17 @@ pub fn resolve_for_gpu(
     let spec = resolve(model, text)?;
     let profile = select_gpu_profile(gpu_model, vram_bytes, &spec.gpu_profiles);
     Ok(apply_gpu_profile(&spec, &profile))
+}
+
+/// 判定「GPU 档位能否支撑原始默认配置」：默认配置的显存需求 ≤ GPU 可用显存。
+///
+/// 语义：`true` → 保留默认配置（不应用档位覆盖，给用户原始模板参数）；
+/// `false` → 默认配置放不下，应用 GPU 自适应档位。
+///
+/// 显存口径（权重 + KV）由调用方用 `estimate::gpu_vram_requirement` 计算，
+/// 本函数只做比较，便于单测与复用。
+pub fn default_config_fits_vram(default_vram_bytes: u64, gpu_vram_bytes: u64) -> bool {
+    default_vram_bytes <= gpu_vram_bytes
 }
 
 /* ================================================================= 模型 schema */
@@ -779,6 +796,7 @@ impl ModelTemplateSchema for SimpleGgufSchema {
             gpu_layers: raw.get_u32("gpu_layers").unwrap_or(99),
             batch: raw.get_u32("batch").unwrap_or(512),
             ubatch: raw.get_u32("ubatch").unwrap_or(128),
+            threads: None,
             // 缺省 f16（不量化）：q4_0 KV 兜底会静默毁掉多轮对话质量
             // （V cache 4bit 精度坍缩，2026-11-30 实测）；显存不足时由
             // 估算器沿 DOWNGRADE_CHAIN 自动降档。
@@ -974,6 +992,7 @@ impl ModelTemplateSchema for Qwen38Schema {
             gpu_layers: raw.get_u32("gpu_layers").unwrap_or(99),
             batch: raw.get_u32("batch").unwrap_or(2048),
             ubatch: raw.get_u32("ubatch").unwrap_or(512),
+            threads: None,
             // 缺省 f16（不量化）：q4_0 KV 兜底会静默毁掉多轮对话质量
             // （V cache 4bit 精度坍缩，2026-11-30 实测）；显存不足时由
             // 估算器沿 DOWNGRADE_CHAIN 自动降档。
@@ -1157,6 +1176,7 @@ impl ModelTemplateSchema for QwenFlashNextSchema {
             gpu_layers: raw.get_u32("gpu_layers").unwrap_or(99),
             batch: raw.get_u32("batch").unwrap_or(2048),
             ubatch: raw.get_u32("ubatch").unwrap_or(512),
+            threads: None,
             cache_k: raw.get("cache_k").unwrap_or("q8_0").to_string(),
             cache_v: raw.get("cache_v").unwrap_or("q8_0").to_string(),
             flash_attn: raw.get_bool("flash_attn").unwrap_or(true),
@@ -2118,6 +2138,61 @@ gpu_layers: 99"#;
         let spec = resolve_for_gpu("qwen2.5-0.5b", text, "P40", Some(24 * gib)).unwrap();
         assert_eq!(spec.context, 32768);
         assert!(!spec.flash_attn);
+    }
+
+    /// default_config_fits_vram 边界：相等 → true；差 1 字节 → false；0 显存 → false。
+    #[test]
+    fn default_config_fits_vram_boundaries() {
+        assert!(default_config_fits_vram(100, 100), "相等应支撑");
+        assert!(!default_config_fits_vram(101, 100), "差 1 字节不支撑");
+        assert!(!default_config_fits_vram(1, 0), "0 显存不支撑");
+        assert!(default_config_fits_vram(0, 0), "0 需求 0 显存支撑");
+    }
+
+    /// apply_gpu_profile 读 threads：档位给了 → spec.threads 覆盖；未给 → None。
+    #[test]
+    fn apply_gpu_profile_threads() {
+        let base = ModelDeploySpec {
+            template_name: "t".into(),
+            engine: None,
+            sha256: None,
+            alias: None,
+            model_file: "m.gguf".into(),
+            download_url: "https://x/m.gguf".into(),
+            aux_files: Vec::new(),
+            context: 8192,
+            gpu_layers: 99,
+            batch: 512,
+            ubatch: 128,
+            threads: None,
+            cache_k: "f16".into(),
+            cache_v: "f16".into(),
+            flash_attn: true,
+            mmproj: None,
+            draft_model: None,
+            draft_gpu_layers: None,
+            draft_n_max: None,
+            draft_cache_k: None,
+            draft_cache_v: None,
+            spec_type: None,
+            extra_args: Vec::new(),
+            resource_vram_bytes: None,
+            resource_memory_bytes: None,
+            resource_disk_bytes: None,
+            model_params: ModelSpecParams::default(),
+            gpu_profiles: Default::default(),
+        };
+        // 档位给 threads=4 → 覆盖
+        let p = GpuProfileParams {
+            threads: Some(4),
+            ..Default::default()
+        };
+        let out = apply_gpu_profile(&base, &p);
+        assert_eq!(out.threads, Some(4));
+        // 档位未给 threads → 保持 None
+        let p2 = GpuProfileParams::default();
+        let out2 = apply_gpu_profile(&base, &p2);
+        assert_eq!(out2.threads, None);
     }
 }
 

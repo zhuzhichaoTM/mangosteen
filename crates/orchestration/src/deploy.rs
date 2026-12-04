@@ -257,7 +257,11 @@ impl Orchestrator {
         // ---- 2. 决策：远端节点（云端/已保存设备）----
         //
         // 产品层面仅部署到远端节点（本地推理交给 Ollama）。
-        stage_enter(sink, DeployStage::Selecting, "正在选择部署节点（已保存设备优先）");
+        stage_enter(
+            sink,
+            DeployStage::Selecting,
+            "正在选择部署节点（已保存设备优先）",
+        );
 
         let reason = LOCAL_REMOVED.to_string();
         let mut cloud_plan = match self.scheduler().build_cloud_plan(&evaluated, req, &reason) {
@@ -290,7 +294,15 @@ impl Orchestrator {
         // 远端模型下载和节点配置由 prepare_cloud 按严格顺序执行：
         // 先等待实例创建并完成节点配置，再在节点侧下载模型。这里不能提前
         // 下载阶段由 prepare 内部在节点确认后上报，随后直接进入启动阶段。
-        self.prepare_cloud(&evaluated, cloud_plan, Vec::new(), &why, device, sink)
+        self.prepare_cloud(
+            &evaluated,
+            cloud_plan,
+            Vec::new(),
+            &why,
+            device,
+            req.config_template_text.as_deref(),
+            sink,
+        )
     }
 
     /// 为新部署分配 `(local_port, remote_port)` 端口对。

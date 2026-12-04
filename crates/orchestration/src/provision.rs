@@ -189,6 +189,7 @@ impl Orchestrator {
         trail: Vec<String>,
         why_cloud: &str,
         device: Option<DeviceTarget>,
+        config_template_text: Option<&str>,
         sink: crate::progress::ProgressSink<'_>,
     ) -> MnResult<PreparedDeployment> {
         use crate::progress::{DeployStage, StageOutcome};
@@ -271,8 +272,17 @@ impl Orchestrator {
         };
 
         let prepared = match device {
-            Some(d) => self.prepare_device_node(&id, plan, d, &progress, sink),
-            None => self.prepare_vendor_node(&id, plan, &progress, why_cloud, sink),
+            Some(d) => {
+                self.prepare_device_node(&id, plan, d, &progress, config_template_text, sink)
+            }
+            None => self.prepare_vendor_node(
+                &id,
+                plan,
+                &progress,
+                why_cloud,
+                config_template_text,
+                sink,
+            ),
         };
 
         match prepared {
@@ -726,6 +736,7 @@ impl Orchestrator {
         mut plan: DeploymentPlan,
         device: DeviceTarget,
         progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+        _config_template_text: Option<&str>,
         sink: crate::progress::ProgressSink<'_>,
     ) -> MnResult<PreparedCloud> {
         // 自定义节点不重置远端密码，但节点配置阶段仍必须完成 SSH 免密：
@@ -854,6 +865,7 @@ impl Orchestrator {
         mut plan: DeploymentPlan,
         progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
         why_cloud: &str,
+        config_template_text: Option<&str>,
         sink: crate::progress::ProgressSink<'_>,
     ) -> MnResult<PreparedCloud> {
         if self.cloud().is_none() {
@@ -1098,12 +1110,15 @@ impl Orchestrator {
         // plan.cloud 的修改（local_port、engine_port、node_ip 等）
         // 需要同步到 cloud_plan，否则会被下面的赋值覆盖回旧值。
         //
-        // ---- GPU 自适应启动参数（gpu_profiles 生产接线，第二轮）----
+        // ---- GPU 自适应启动参数（gpu_profiles 生产接线，第三轮：默认优先）----
         // 实例选定后 plan.cloud 已含真实 gpu_model/vram（apply_selection
-        // 回填），按模板档位表重算 engine 参数。模板正文从配置白名单取
-        // （与 UI 部署时发送的同一份），缺失时回落内置模板；均无则 no-op
-        // （无 gpu_profiles 的老模板零回归）。修改的是 cloud_plan.engine，
-        // 随下方 `plan.cloud = Some(cloud_plan)` 一并落账。
+        // 回填）。模板正文优先级：用户传入（req.config_template_text）→
+        // 服务端白名单 default → 内置默认模板。
+        //
+        // 「默认优先」语义（2026-12-04 用户裁决）：先解析原始默认配置，计算
+        // 其显存需求（权重 + KV）；若默认配置能在该 GPU 驻显（需求 ≤ 可用
+        // 显存），保留默认配置（不应用档位覆盖）；否则应用 GPU 自适应档位。
+        // context_size 始终不覆盖（用户 --context 优先，2026-12-04）。
         {
             let (gpu_model, vram_bytes) = plan
                 .cloud
@@ -1116,45 +1131,101 @@ impl Orchestrator {
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| plan.model.name.clone());
-            let template_text = self
-                .config()
-                .model_whitelist
-                .get(&model_name)
-                .and_then(|m| m.templates.get("default"))
-                .cloned()
+            let template_text = config_template_text
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    self.config()
+                        .model_whitelist
+                        .get(&model_name)
+                        .and_then(|m| m.templates.get("default"))
+                        .cloned()
+                })
                 .or_else(|| {
                     mangosteen_core::template::builtin_default_template(&model_name)
                         .map(str::to_string)
                 });
             if let Some(text) = template_text {
-                match mangosteen_core::template::resolve_for_gpu(
-                    &model_name,
-                    &text,
-                    &gpu_model,
-                    Some(vram_bytes),
-                ) {
-                    Ok(spec) => {
-                        eprintln!(
-                            "[gpu-profile] 模型 {model_name} 命中 GPU 档位：{}（{}，{:.1} GiB）",
-                            gpu_model,
-                            if gpu_model.trim().is_empty() {
-                                "未知型号"
-                            } else {
-                                "已选实例"
-                            },
-                            vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                match mangosteen_core::template::resolve(&model_name, &text) {
+                    Ok(default_spec) => {
+                        // 默认配置显存需求（显存口径：权重 + KV）。
+                        // context 用 plan.assessment.context_len（已含用户 --context 优先）。
+                        let default_vram = self.assessor.gpu_vram_requirement(
+                            &plan.model,
+                            plan.assessment.context_len,
+                            crate::template_plan::parse_kv_cache(&default_spec.cache_k),
+                            default_spec.batch,
                         );
-                        // context_size 不在此覆盖：scheduler 已按「用户显式 --context
-                        // 优先，否则模板默认」设好 engine.context_size。GPU 档位表的
-                        // context 属于默认参数层，不能覆盖用户显式传参（2026-12-04）。
-                        cloud_plan.engine.batch_size = spec.batch;
-                        cloud_plan.engine.gpu_layers = spec.gpu_layers;
-                        cloud_plan.engine.kv_cache_type_k =
-                            crate::template_plan::parse_kv_cache(&spec.cache_k);
-                        cloud_plan.engine.kv_cache_type_v =
-                            crate::template_plan::parse_kv_cache(&spec.cache_v);
-                        cloud_plan.engine.flash_attention = spec.flash_attn;
-                        cloud_plan.engine.extra_args = spec.extra_args;
+                        let fits = mangosteen_core::template::default_config_fits_vram(
+                            default_vram,
+                            vram_bytes,
+                        );
+                        if fits {
+                            // 档位能支撑默认配置 → 保留默认（不应用档位覆盖）。
+                            eprintln!(
+                                "[gpu-profile] 模型 {model_name} 保留默认配置：显存需求 {} ≤ 可用 {}（{}）",
+                                mangosteen_platform::fs::human_bytes(default_vram),
+                                mangosteen_platform::fs::human_bytes(vram_bytes),
+                                gpu_model,
+                            );
+                        } else {
+                            // 默认配置放不下 → 应用 GPU 自适应档位。
+                            let profile = mangosteen_core::template::select_gpu_profile(
+                                &gpu_model,
+                                Some(vram_bytes),
+                                &default_spec.gpu_profiles,
+                            );
+                            let spec = mangosteen_core::template::apply_gpu_profile(
+                                &default_spec,
+                                &profile,
+                            );
+                            eprintln!(
+                                "[gpu-profile] 模型 {model_name} 应用 GPU 档位：{}（{}，{}，默认需求 {} > 可用）",
+                                gpu_model,
+                                if gpu_model.trim().is_empty() { "未知型号" } else { "已选实例" },
+                                mangosteen_platform::fs::human_bytes(vram_bytes),
+                                mangosteen_platform::fs::human_bytes(default_vram),
+                            );
+                            // 字段级切换日志（默认 → 档位）
+                            eprintln!(
+                                "[gpu-profile]   batch: 默认 {} → 档位 {}",
+                                cloud_plan.engine.batch_size, spec.batch
+                            );
+                            eprintln!(
+                                "[gpu-profile]   gpu_layers: 默认 {} → 档位 {}",
+                                cloud_plan.engine.gpu_layers, spec.gpu_layers
+                            );
+                            eprintln!(
+                                "[gpu-profile]   cache_k: 默认 {} → 档位 {}",
+                                cloud_plan.engine.kv_cache_type_k.as_cli_value(),
+                                spec.cache_k
+                            );
+                            eprintln!(
+                                "[gpu-profile]   cache_v: 默认 {} → 档位 {}",
+                                cloud_plan.engine.kv_cache_type_v.as_cli_value(),
+                                spec.cache_v
+                            );
+                            eprintln!(
+                                "[gpu-profile]   flash_attn: 默认 {} → 档位 {}",
+                                cloud_plan.engine.flash_attention, spec.flash_attn
+                            );
+                            eprintln!(
+                                "[gpu-profile]   extra_args: 已按档位替换（{} 项）",
+                                spec.extra_args.len()
+                            );
+                            // context_size 不在此覆盖：scheduler 已按「用户显式 --context
+                            // 优先，否则模板默认」设好 engine.context_size。GPU 档位表的
+                            // context 属于默认参数层，不能覆盖用户显式传参（2026-12-04）。
+                            cloud_plan.engine.batch_size = spec.batch;
+                            cloud_plan.engine.gpu_layers = spec.gpu_layers;
+                            cloud_plan.engine.kv_cache_type_k =
+                                crate::template_plan::parse_kv_cache(&spec.cache_k);
+                            cloud_plan.engine.kv_cache_type_v =
+                                crate::template_plan::parse_kv_cache(&spec.cache_v);
+                            cloud_plan.engine.flash_attention = spec.flash_attn;
+                            cloud_plan.engine.extra_args = spec.extra_args;
+                        }
                     }
                     Err(e) => {
                         eprintln!("[gpu-profile] 档位表解析失败（沿用模板顶层参数）：{e}");

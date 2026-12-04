@@ -708,6 +708,20 @@ pub fn cloud_requirement_bytes(
     requirement(spec, context_len, kv_cache, batch_size).total_bytes()
 }
 
+/// 计算给定 (context, kv_type, batch) 下的**显存**需求（权重 + KV Cache）。
+///
+/// 与 [`cloud_requirement_bytes`]（内存口径 total_bytes）区分：GPU 档位
+/// 「默认配置能否驻显」的判定必须用显存口径（权重 + KV），不能用内存口径，
+/// 否则会把计算缓冲/运行时开销也算进去、高估需求、频繁误切档位。
+pub fn gpu_vram_requirement(
+    spec: &ModelSpec,
+    context_len: u32,
+    kv_cache: KvCacheType,
+    batch_size: u32,
+) -> u64 {
+    requirement(spec, context_len, kv_cache, batch_size).vram_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1071,5 +1085,24 @@ mod tests {
         let a = cloud_requirement_bytes(&s, 4096, KvCacheType::Q8_0, 512);
         let b = requirement(&s, 4096, KvCacheType::Q8_0, 512).total_bytes();
         assert_eq!(a, b);
+    }
+
+    /// 显存口径 = 权重 + KV，与 requirement().vram_bytes() 一致。
+    #[test]
+    fn gpu_vram_requirement_is_weights_plus_kv() {
+        let s = qwen_7b_q4();
+        let vram = gpu_vram_requirement(&s, 4096, KvCacheType::Q8_0, 512);
+        let expected = requirement(&s, 4096, KvCacheType::Q8_0, 512).vram_bytes();
+        assert_eq!(vram, expected);
+    }
+
+    /// 显存口径不超过内存口径（total 还含 compute/overhead）。
+    #[test]
+    fn gpu_vram_requirement_not_exceed_total() {
+        let s = qwen_32b_q4();
+        let vram = gpu_vram_requirement(&s, 8192, KvCacheType::F16, 1024);
+        let total = cloud_requirement_bytes(&s, 8192, KvCacheType::F16, 1024);
+        assert!(vram <= total, "vram {vram} 不应超过 total {total}");
+        assert!(vram > 0);
     }
 }

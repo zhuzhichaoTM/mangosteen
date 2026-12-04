@@ -655,6 +655,7 @@ mod tests {
             engine: InferenceEngine::Strata,
             mmproj_path: None,
             draft_model_path: None,
+            draft_gpu_layers: None,
             draft_cache_type_k: None,
             draft_cache_type_v: None,
             spec_type: None,
@@ -731,6 +732,38 @@ mod tests {
         assert!(args.contains(&"--model".to_string()));
         assert!(args.contains(&"--context".to_string()));
         // Strata 不传 --host/--port，默认 127.0.0.1:8080
+    }
+
+    /// --context 覆盖：模板 extra_args 的 --context 65536 必须被 plan.context_size 覆盖。
+    ///
+    /// 场景：模板 default 写死 65536，用户传 --context 8192（小显存 GPU 放不下 65536）。
+    /// strata_args 必须剔除模板 --context 值、统一注入 plan.context_size。
+    #[test]
+    fn strata_context_override() {
+        let mut plan = test_plan(vec![
+            "--family".into(),
+            "qwen".into(),
+            "--model".into(),
+            "IQ3_S".into(),
+            "--context".into(),
+            "65536".into(),
+        ]);
+        plan.context_size = 8192;
+        let args = StrataEngine::strata_args(&plan, "0.0.0.0", 8080);
+
+        // --context 只出现一次，且值为 plan.context_size（8192），不含模板 65536
+        let ctx_count = args.iter().filter(|a| *a == "--context").count();
+        assert_eq!(ctx_count, 1, "--context 必须恰好一次：{args:?}");
+        let ctx_idx = args.iter().position(|a| a == "--context").unwrap();
+        assert_eq!(
+            args[ctx_idx + 1],
+            "8192",
+            "必须用 plan.context_size：{args:?}"
+        );
+        assert!(
+            !args.contains(&"65536".to_string()),
+            "模板 --context 65536 必须被剔除：{args:?}"
+        );
     }
 
     /// engine() 返回 Strata 枚举，capabilities() 返回正确能力表。

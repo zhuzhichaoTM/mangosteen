@@ -4863,10 +4863,7 @@ E srv  server_run_i: exiting due to model loading error\n";
     #[test]
     fn sshd_harden_cmd_does_not_contain_swapoff() {
         let cmd = sshd_harden_cmd();
-        assert!(
-            !cmd.contains("swapoff"),
-            "sshd 加固命令不应再执行 swapoff"
-        );
+        assert!(!cmd.contains("swapoff"), "sshd 加固命令不应再执行 swapoff");
     }
 
     /// 问题5（T5）：harden_sshd_after_node_config 不再执行 swapoff、不再硬编码 Strata。
