@@ -220,7 +220,7 @@ pub struct DeploymentPlan {
 
 **不变量**：`origin == Cloud` 时 `fallback_trail` 必须非空（I2）；空轨迹由 `assemble_plan()` 补 `"cloud:unspecified"`。
 
-`LocalPlan`（结构保留）字段与 llama.cpp 参数一一对应：`model_path → --model`、`context_size → --ctx-size`、`threads → --threads`、`batch_size → --batch-size`、`gpu_layers → --n-gpu-layers`、`kv_cache_type_k/v → --cache-type-k/v`、`flash_attention → --flash-attn`、`use_mlock → --mlock`、`host/port → --host/--port`。
+`LocalPlan`（结构保留）字段与 llama.cpp 参数一一对应：`model_path → --model`、`context_size → --ctx-size`、`batch_size → --batch-size`、`gpu_layers → --n-gpu-layers`、`kv_cache_type_k/v → --cache-type-k/v`、`flash_attention → --flash-attn`、`use_mlock → --mlock`、`host/port → --host/--port`。`threads` 仅作评估展示，不翻译为 `--threads`（该值取自本机硬件，云端部署与远端 CPU 不符，llama-server 默认使用远端全部 CPU 线程）。
 
 `CloudPlan` 云端方案：`engine_port`（远端监听端口，默认 8080，多模型节点分配 8080–8191）、`model_path`（远端模型文件路径）、`download_url/download_bytes`（远端直连下载）、`node_ip/node_ssh_port/node_ssh_user`（部署成功后回填，供 UI 展示）、`local_port`（隧道建立后本地映射端口）、`engine: LocalPlan`（云端参数语义与本地完全一致）。
 

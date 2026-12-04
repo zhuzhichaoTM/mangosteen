@@ -57,8 +57,9 @@ pub fn llama_cpp_args(plan: &LocalPlan, bind_host: &str, port: u16) -> Vec<Strin
         plan.model_path.clone(),
         "--ctx-size".to_string(),
         plan.context_size.to_string(),
-        "--threads".to_string(),
-        plan.threads.to_string(),
+        // 不发射 --threads：LocalPlan.threads 来自本机评估
+        // （estimate.rs recommended_threads），云端部署时与远端 CPU 不符。
+        // llama-server 默认使用远端全部 CPU 线程，比本机评估值更准确。
         "--batch-size".to_string(),
         plan.batch_size.to_string(),
         "--n-gpu-layers".to_string(),
@@ -1795,7 +1796,6 @@ mod tests {
         for flag in [
             "--model",
             "--ctx-size",
-            "--threads",
             "--batch-size",
             "--n-gpu-layers",
             "--cache-type-k",
@@ -1809,6 +1809,12 @@ mod tests {
                 .expect("required flag");
             assert!(pos + 1 < args.len());
         }
+        // 回归：--threads 不再发射（评估线程数取自本机硬件，云端不符），
+        // 由 llama-server 使用远端默认全部 CPU 线程。
+        assert!(
+            !args.iter().any(|a| a == "--threads"),
+            "不应发射 --threads：{args:?}"
+        );
         assert_eq!(
             args[args.iter().position(|a| a == "--host").unwrap() + 1],
             "0.0.0.0"

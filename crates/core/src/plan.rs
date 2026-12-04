@@ -72,7 +72,8 @@ pub struct LocalPlan {
     pub model_path: String,
     /// 上下文窗口 → `--ctx-size`
     pub context_size: u32,
-    /// 线程数 → `--threads`
+    /// 线程数（评估展示用）。不再翻译为 `--threads`：该值取自本机硬件，
+    /// 云端部署与远端 CPU 不符，llama-server 默认使用远端全部 CPU 线程。
     pub threads: u32,
     /// 批大小 → `--batch-size`
     pub batch_size: u32,
