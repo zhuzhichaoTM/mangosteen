@@ -13,6 +13,7 @@
 
 pub mod cloud;
 pub mod config;
+pub mod connect;
 pub mod deploy;
 pub mod device;
 pub mod doctor;

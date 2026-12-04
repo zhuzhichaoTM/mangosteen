@@ -164,6 +164,38 @@ pub fn model_index_file(env: EnvLookup<'_>) -> PathBuf {
     config_dir(env).join("models.json")
 }
 
+/// WorkBuddy（外部 AI 客户端）自定义模型配置文件路径。
+///
+/// WorkBuddy 把用户添加的自定义模型（OpenAI 兼容接口）写入此文件
+/// （JSON 数组，条目字段：id/name/vendor/url/apiKey/supportsToolCall/
+/// supportsImages/supportsReasoning/useCustomProtocol），
+/// `mangosteen connect agent workbuddy` 通过写入该文件完成一键接入。
+///
+/// 三平台统一为 `<home>/.workbuddy/models.json`；
+/// `MANGOSTEEN_HOME` 覆盖时基于其派生（测试注入用）。
+pub fn workbuddy_models_file(env: EnvLookup<'_>) -> PathBuf {
+    if let Some(p) = env("MANGOSTEEN_WORKBUDDY_MODELS_FILE") {
+        return PathBuf::from(p);
+    }
+    home_dir(env).join(".workbuddy").join("models.json")
+}
+
+/// Claude Code（外部 AI 客户端）配置文件路径。
+///
+/// Claude Code 从 `~/.claude/settings.json` 读取 `env` 块（`ANTHROPIC_BASE_URL`、
+/// `ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_MODEL`、`ANTHROPIC_SMALL_FAST_MODEL` 等），
+/// `mangosteen connect agent claude` 通过合并写入该文件的 `env` 块完成一键接入。
+///
+/// 三平台统一为 `<home>/.claude/settings.json`；
+/// `MANGOSTEEN_HOME` 覆盖时基于其派生，`MANGOSTEEN_CLAUDE_SETTINGS_FILE`
+/// 可整体覆盖（测试注入用）。
+pub fn claude_settings_file(env: EnvLookup<'_>) -> PathBuf {
+    if let Some(p) = env("MANGOSTEEN_CLAUDE_SETTINGS_FILE") {
+        return PathBuf::from(p);
+    }
+    home_dir(env).join(".claude").join("settings.json")
+}
+
 /// 会话文件路径（第一层·用户会话管理的持久化落点）。
 ///
 /// 与部署台账、模型台账同目录：三者都是「用户状态」，
@@ -324,5 +356,95 @@ mod tests {
     fn real_env_filters_blank() {
         // 用必定不存在的变量名验证「空值视为未设置」
         assert!(real_env("MANGOSTEEN_DEFINITELY_NOT_SET_XYZ").is_none());
+    }
+
+    /* ---- connect 子命令：WorkBuddy models.json 路径 ---- */
+
+    #[test]
+    fn workbuddy_models_file_explicit_override() {
+        let e = env_of(&[("MANGOSTEEN_WORKBUDDY_MODELS_FILE", "/tmp/wb-models.json")]);
+        let env: EnvLookup = &e;
+        assert_eq!(
+            workbuddy_models_file(env),
+            PathBuf::from("/tmp/wb-models.json")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn workbuddy_models_file_macos_shape() {
+        let e = env_of(&[("HOME", "/Users/u")]);
+        let env: EnvLookup = &e;
+        assert_eq!(
+            workbuddy_models_file(env),
+            PathBuf::from("/Users/u/.workbuddy/models.json")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workbuddy_models_file_linux_shape() {
+        let e = env_of(&[("HOME", "/home/u")]);
+        let env: EnvLookup = &e;
+        assert_eq!(
+            workbuddy_models_file(env),
+            PathBuf::from("/home/u/.workbuddy/models.json")
+        );
+    }
+
+    #[test]
+    fn workbuddy_models_file_follows_mangosteen_home() {
+        // MANGOSTEEN_HOME 覆盖时（测试注入场景）应基于其派生
+        let e = env_of(&[("MANGOSTEEN_HOME", "/custom/home")]);
+        let env: EnvLookup = &e;
+        let p = workbuddy_models_file(env);
+        assert!(p.starts_with("/custom/home"));
+        assert!(p.ends_with("models.json"));
+    }
+
+    /* ---- connect 子命令：Claude Code settings.json 路径 ---- */
+
+    #[test]
+    fn claude_settings_file_explicit_override() {
+        let e = env_of(&[(
+            "MANGOSTEEN_CLAUDE_SETTINGS_FILE",
+            "/tmp/claude-settings.json",
+        )]);
+        let env: EnvLookup = &e;
+        assert_eq!(
+            claude_settings_file(env),
+            PathBuf::from("/tmp/claude-settings.json")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn claude_settings_file_macos_shape() {
+        let e = env_of(&[("HOME", "/Users/u")]);
+        let env: EnvLookup = &e;
+        assert_eq!(
+            claude_settings_file(env),
+            PathBuf::from("/Users/u/.claude/settings.json")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn claude_settings_file_linux_shape() {
+        let e = env_of(&[("HOME", "/home/u")]);
+        let env: EnvLookup = &e;
+        assert_eq!(
+            claude_settings_file(env),
+            PathBuf::from("/home/u/.claude/settings.json")
+        );
+    }
+
+    #[test]
+    fn claude_settings_file_follows_mangosteen_home() {
+        let e = env_of(&[("MANGOSTEEN_HOME", "/custom/home")]);
+        let env: EnvLookup = &e;
+        let p = claude_settings_file(env);
+        assert!(p.starts_with("/custom/home"));
+        assert!(p.ends_with("settings.json"));
     }
 }

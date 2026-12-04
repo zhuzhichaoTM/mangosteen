@@ -1,0 +1,788 @@
+//! `mangosteen connect agent <目标>`
+//!
+//! 归属：**用户交互层 → 命令 `connect`**。
+//!
+//! 把本机已就绪的 Mangosteen 网关（OpenAI 兼容接口）接入外部 AI 客户端。
+//! 目标结构预留两级扩展（`connect <类型> <目标>`），当前支持：
+//!
+//! | 目标 | 作用 |
+//! |------|------|
+//! | `workbuddy` | 写入 WorkBuddy 自定义模型配置（`~/.workbuddy/models.json`） |
+//! | `claude` | 写入 Claude Code 环境变量（`~/.claude/settings.json` 的 `env` 块） |
+//!
+//! 流水线：装载配置 → 探测本机网关 `/v1/models`（默认写入**全部**模型）→
+//! 读/合并/备份/写入目标配置 → 输出后续步骤指引。
+//!
+//! ## WorkBuddy models.json 真实结构
+//!
+//! JSON 数组，条目字段：`id / name / vendor / url / apiKey / supportsToolCall /
+//! supportsImages / supportsReasoning / useCustomProtocol`（WorkBuddy App 管理，
+//! 可能带 `reasoning` / `maxInputTokens` 等可选字段）。
+//!
+//! ## 安全边界
+//! * 探测只针对 `127.0.0.1` 回环网关（经 `mangosteen_platform::process::http_get_local`，
+//!   源码不出现 `TcpStream::connect`，C1 架构约束自动满足）；
+//! * models.json 写前自动备份（`models.json.bak-<ts>`），0600 原子写；
+//! * 既有文件解析失败/结构不符时默认中止，`--force` 才覆盖（且先备份）。
+
+use std::path::{Path, PathBuf};
+
+use mangosteen_core::{MnError, MnResult};
+
+use crate::cli::Args;
+use crate::commands::{build_gateway, reject_unknown_options};
+use crate::output;
+
+/// 允许的选项（--json / --quiet 为全局开关，由 reject_unknown_options 放行）。
+const ALLOWED: &[&str] = &["force", "print"];
+
+/// `--print` 且网关探测失败时的占位模型名（仅用于离线预览格式）。
+const DEFAULT_MODEL: &str = "qwen3.6-35b-a3b";
+
+/// 入口。
+pub fn run(args: Args) -> MnResult<i32> {
+    if args.has("help") {
+        print_connect_help();
+        return Ok(0);
+    }
+    reject_unknown_options(&args, ALLOWED)?;
+
+    match args.pos(1).unwrap_or("agent") {
+        "agent" => run_agent(args),
+        other => Err(MnError::bad_request(format!(
+            "未知连接类型 `{other}`。当前支持：agent（AI 客户端）"
+        ))),
+    }
+}
+
+/// `connect agent <目标>`：按目标分发。
+fn run_agent(args: Args) -> MnResult<i32> {
+    let target = args.require_pos(2, "<目标>")?;
+    match target {
+        "workbuddy" => connect_workbuddy(args),
+        "claude" => connect_claude(args),
+        other => Err(MnError::bad_request(format!(
+            "未知目标 `{other}`。当前支持：workbuddy, claude"
+        ))),
+    }
+}
+
+/// `connect agent workbuddy`：探测网关并写入 WorkBuddy models.json。
+///
+/// 默认把网关 `/v1/models` 返回的**全部模型**写入（不提供模型选择选项）。
+fn connect_workbuddy(args: Args) -> MnResult<i32> {
+    let gw = build_gateway(&args)?;
+    let port = gw.config().gateway.port;
+    let key = if gw.config().gateway.require_api_key {
+        gw.config()
+            .gateway
+            .api_key
+            .resolve(mangosteen_platform::paths::real_env)?
+    } else {
+        String::new()
+    };
+
+    let dry_run = args.has("print");
+
+    // 模型列表：探测网关，全部写入；--print 探测失败时退回占位模型名（离线预览）
+    let model_ids: Vec<String> = match probe_gateway_models(port, &key) {
+        Ok(ids) => ids,
+        Err(e) if dry_run => {
+            output::print_warning(&format!(
+                "探测网关失败（{e}），--print 预览使用占位模型名 {DEFAULT_MODEL}"
+            ));
+            vec![DEFAULT_MODEL.to_string()]
+        }
+        Err(e) => return Err(e),
+    };
+
+    let path =
+        mangosteen_platform::paths::workbuddy_models_file(&mangosteen_platform::paths::real_env);
+
+    let outcome =
+        write_workbuddy_config(&path, &model_ids, &key, port, args.has("force"), dry_run)?;
+
+    if dry_run {
+        println!("{}", outcome.text);
+        return Ok(0);
+    }
+
+    if args.has("json") {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "path": path.display().to_string(),
+                "models": outcome.models,
+                "backup": outcome.backup.map(|p| p.display().to_string()),
+            })
+        );
+        return Ok(0);
+    }
+
+    output::print_success(&format!("已写入 {}", path.display()));
+    output::print_kv(&[
+        (
+            "接口地址".to_string(),
+            format!("http://127.0.0.1:{port}/v1"),
+        ),
+        ("模型".to_string(), format!("{} 个", outcome.models.len())),
+        (
+            "备份".to_string(),
+            outcome
+                .backup
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "-".to_string()),
+        ),
+    ]);
+    println!();
+    println!("{}", output::bold("后续步骤"));
+    println!("  1. 重启 WorkBuddy（或在设置页重新加载模型列表）");
+    println!("  2. 在模型选择中选择「自定义 / Mangosteen」下的模型");
+    println!("  3. 若未生效：`mangosteen connect agent workbuddy --print` 查看将写入的内容");
+    Ok(0)
+}
+
+/// `connect agent claude`：探测网关并写入 Claude Code 配置（`~/.claude/settings.json`）。
+///
+/// Claude Code 通过 `env` 块读取 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` /
+/// `ANTHROPIC_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL`。单模型网关下主模型与
+/// 小模型都取 `/v1/models` 的第一个。
+fn connect_claude(args: Args) -> MnResult<i32> {
+    let gw = build_gateway(&args)?;
+    let port = gw.config().gateway.port;
+    let key = if gw.config().gateway.require_api_key {
+        gw.config()
+            .gateway
+            .api_key
+            .resolve(mangosteen_platform::paths::real_env)?
+    } else {
+        String::new()
+    };
+
+    let dry_run = args.has("print");
+
+    // 模型列表：探测网关；--print 探测失败时退回占位模型名（离线预览）
+    let model_ids: Vec<String> = match probe_gateway_models(port, &key) {
+        Ok(ids) => ids,
+        Err(e) if dry_run => {
+            output::print_warning(&format!(
+                "探测网关失败（{e}），--print 预览使用占位模型名 {DEFAULT_MODEL}"
+            ));
+            vec![DEFAULT_MODEL.to_string()]
+        }
+        Err(e) => return Err(e),
+    };
+    let model = model_ids
+        .first()
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+
+    let path =
+        mangosteen_platform::paths::claude_settings_file(&mangosteen_platform::paths::real_env);
+
+    let outcome = write_claude_config(&path, &model, &key, port, args.has("force"), dry_run)?;
+
+    if dry_run {
+        println!("{}", outcome.text);
+        return Ok(0);
+    }
+
+    if args.has("json") {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "path": path.display().to_string(),
+                "models": outcome.models,
+                "backup": outcome.backup.map(|p| p.display().to_string()),
+            })
+        );
+        return Ok(0);
+    }
+
+    output::print_success(&format!("已写入 {}", path.display()));
+    output::print_kv(&[
+        ("接口地址".to_string(), format!("http://127.0.0.1:{port}")),
+        ("模型".to_string(), model),
+        (
+            "备份".to_string(),
+            outcome
+                .backup
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "-".to_string()),
+        ),
+    ]);
+    println!();
+    println!("{}", output::bold("后续步骤"));
+    println!("  1. 新开一个终端（或重启 Claude Code）使 env 生效");
+    println!("  2. 运行 `claude` 即可使用 Mangosteen 部署的模型");
+    println!("  3. 若未生效：`mangosteen connect agent claude --print` 查看将写入的内容");
+    Ok(0)
+}
+
+/// 探测本地网关 `/v1/models`，返回模型 ID 列表。
+///
+/// 连接失败 / 非 200 / 列表为空均视为「网关未就绪」，给出可操作的指引。
+fn probe_gateway_models(port: u16, key: &str) -> MnResult<Vec<String>> {
+    let (status, body) = mangosteen_platform::process::http_get_local(
+        "127.0.0.1",
+        port,
+        "/v1/models",
+        key,
+        std::time::Duration::from_secs(3),
+        4 * 1024 * 1024,
+    )
+    .ok_or_else(|| MnError::Network {
+        stage: "探测本地网关".to_string(),
+        reason: format!("无法连接 127.0.0.1:{port}。请先执行 `mangosteen ui start`"),
+    })?;
+    if status != 200 {
+        return Err(MnError::Network {
+            stage: "探测本地网关".to_string(),
+            reason: format!("HTTP {status}（鉴权失败时检查 gateway.key）"),
+        });
+    }
+    let v: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| MnError::bad_request(format!("网关响应不是合法 JSON：{e}")))?;
+    let ids: Vec<String> = v["data"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m["id"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if ids.is_empty() {
+        return Err(MnError::bad_request(
+            "网关 /v1/models 为空：先部署一个模型再连接",
+        ));
+    }
+    Ok(ids)
+}
+
+/// 写入结果。
+#[derive(Debug)]
+struct WriteOutcome {
+    /// 将写入（或已写入）的 JSON 文本。
+    text: String,
+    /// 备份文件路径（无既有文件时为 `None`）。
+    backup: Option<PathBuf>,
+    /// 写入的模型 ID 列表。
+    models: Vec<String>,
+}
+
+/// 读-合并-备份-写 models.json。
+///
+/// `path` 显式传入（而非内部读环境变量），便于测试用临时目录隔离。
+/// `dry_run`（`--print`）只返回将写入的文本，不落盘、不产生备份。
+///
+/// WorkBuddy models.json 的真实结构为 **JSON 数组**，条目字段：
+/// `id / name / vendor / url / apiKey / supportsToolCall / supportsImages /
+/// supportsReasoning / useCustomProtocol`。解析成功但顶层不是数组时，
+/// 与解析失败同等对待（默认报错，`--force` 备份后重建）。
+fn write_workbuddy_config(
+    path: &Path,
+    model_ids: &[String],
+    key: &str,
+    port: u16,
+    force: bool,
+    dry_run: bool,
+) -> MnResult<WriteOutcome> {
+    // 1. 读现有文件：不存在 → None；解析失败/结构不符 → 报错（--force 时置 None 走重建）
+    let existing: Option<Vec<serde_json::Value>> = match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(serde_json::Value::Array(arr)) => Some(arr),
+            Ok(_) => {
+                if !force {
+                    return Err(MnError::bad_request(format!(
+                        "{} 顶层不是 JSON 数组，与 WorkBuddy models.json 结构不符。\
+                         请检查其内容，或加 --force 覆盖（会先备份）",
+                        path.display()
+                    )));
+                }
+                None
+            }
+            Err(e) => {
+                if !force {
+                    return Err(MnError::bad_request(format!(
+                        "解析 {} 失败：{e}。该文件由 WorkBuddy 管理，请检查其内容，\
+                         或加 --force 覆盖（会先备份）",
+                        path.display()
+                    )));
+                }
+                None
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(MnError::io(format!("读取 {}", path.display()), &e)),
+    };
+
+    // 2. 备份（存在既有文件时；--force 重建场景下备份同样生效）
+    let backup = if path.is_file() {
+        Some(backup_file(path)?)
+    } else {
+        None
+    };
+
+    // 3. 合并 + 序列化
+    let doc = build_document(existing, model_ids, key, port);
+    let text = serde_json::to_string_pretty(&doc)
+        .map_err(|e| MnError::bad_request(format!("序列化失败：{e}")))?;
+
+    // 4. 原子写 0600（--print 跳过）
+    if !dry_run {
+        mangosteen_platform::fs::atomic_write_private(path, text.as_bytes())?;
+    }
+
+    Ok(WriteOutcome {
+        text,
+        backup,
+        models: model_ids.to_vec(),
+    })
+}
+
+/// 备份为 `models.json.bak-<unix_ts>`，返回备份路径。
+fn backup_file(path: &Path) -> MnResult<PathBuf> {
+    let ts = mangosteen_core::time::now_unix();
+    let bak = path.with_extension(format!("json.bak-{ts}"));
+    std::fs::copy(path, &bak).map_err(|e| MnError::io("备份 models.json", &e))?;
+    Ok(bak)
+}
+
+/// 构造/合并 WorkBuddy models.json（JSON 数组，`serde_json::Value` 合并保留未知字段）。
+///
+/// 每个模型生成一个条目；合并键：`vendor` 为 `Custom` 且 `url` 归一化
+/// （去首尾 `/`）后相同 → upsert（逐键覆盖已知字段、保留条目内未知字段，
+/// 如 WorkBuddy 自加的 `reasoning` / `maxInputTokens`）。
+fn build_document(
+    existing: Option<Vec<serde_json::Value>>,
+    model_ids: &[String],
+    key: &str,
+    port: u16,
+) -> serde_json::Value {
+    // 与用户现有条目的尾斜杠格式保持一致
+    let base_url = format!("http://127.0.0.1:{port}/v1/");
+    let norm = base_url.trim_matches('/').to_string();
+    let mut arr = existing.unwrap_or_default();
+    for model_id in model_ids {
+        let entry = serde_json::json!({
+            "id": model_id,
+            "name": model_id,
+            "vendor": "Custom",
+            "url": base_url,
+            "apiKey": key,
+            "supportsToolCall": true,
+            "supportsImages": false,
+            "supportsReasoning": false,
+            "useCustomProtocol": false,
+        });
+        match arr.iter_mut().find(|e| {
+            e["vendor"].as_str() == Some("Custom")
+                && e["url"].as_str().map(|u| u.trim_matches('/')) == Some(norm.as_str())
+        }) {
+            Some(slot) => {
+                if let Some(obj) = entry.as_object() {
+                    for (k, v) in obj {
+                        slot[k] = v.clone();
+                    }
+                }
+            }
+            None => arr.push(entry),
+        }
+    }
+    serde_json::Value::Array(arr)
+}
+
+/// 读-合并-备份-写 Claude Code `settings.json`。
+///
+/// 与 WorkBuddy 版不同：目标是 **JSON 对象**，只改 `env` 块里的 4 个键，
+/// 其余顶层键（`permissions` / `apiKeyHelper` 等）与其它 `env` 键原样保留。
+/// 解析失败或顶层非对象时默认报错，`--force` 备份后重建。
+fn write_claude_config(
+    path: &Path,
+    model: &str,
+    key: &str,
+    port: u16,
+    force: bool,
+    dry_run: bool,
+) -> MnResult<WriteOutcome> {
+    // 1. 读现有文件
+    let existing: Option<serde_json::Value> = match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(v @ serde_json::Value::Object(_)) => Some(v),
+            Ok(_) => {
+                if !force {
+                    return Err(MnError::bad_request(format!(
+                        "{} 顶层不是 JSON 对象，与 Claude Code settings.json 结构不符。\
+                         请检查其内容，或加 --force 覆盖（会先备份）",
+                        path.display()
+                    )));
+                }
+                None
+            }
+            Err(e) => {
+                if !force {
+                    return Err(MnError::bad_request(format!(
+                        "解析 {} 失败：{e}。该文件由 Claude Code 管理，请检查其内容，\
+                         或加 --force 覆盖（会先备份）",
+                        path.display()
+                    )));
+                }
+                None
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(MnError::io(format!("读取 {}", path.display()), &e)),
+    };
+
+    // 2. 备份
+    let backup = if path.is_file() {
+        Some(backup_file(path)?)
+    } else {
+        None
+    };
+
+    // 3. 合并 + 序列化
+    let doc = build_claude_document(existing, model, key, port);
+    let text = serde_json::to_string_pretty(&doc)
+        .map_err(|e| MnError::bad_request(format!("序列化失败：{e}")))?;
+
+    // 4. 原子写 0600（--print 跳过）
+    if !dry_run {
+        mangosteen_platform::fs::atomic_write_private(path, text.as_bytes())?;
+    }
+
+    Ok(WriteOutcome {
+        text,
+        backup,
+        models: vec![model.to_string()],
+    })
+}
+
+/// 构造/合并 Claude Code `settings.json`（JSON 对象，只改 `env` 块 4 个键）。
+///
+/// `ANTHROPIC_BASE_URL` 用裸 origin（不带 `/v1`）——Claude Code 会自行拼接
+/// `/v1/messages`。
+fn build_claude_document(
+    existing: Option<serde_json::Value>,
+    model: &str,
+    key: &str,
+    port: u16,
+) -> serde_json::Value {
+    let mut obj = existing
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    // 取出既有 env（非对象则丢弃重建），改完再放回
+    let mut env = match obj.remove("env") {
+        Some(serde_json::Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    env.insert(
+        "ANTHROPIC_BASE_URL".to_string(),
+        serde_json::json!(format!("http://127.0.0.1:{port}")),
+    );
+    env.insert("ANTHROPIC_AUTH_TOKEN".to_string(), serde_json::json!(key));
+    env.insert("ANTHROPIC_MODEL".to_string(), serde_json::json!(model));
+    env.insert(
+        "ANTHROPIC_SMALL_FAST_MODEL".to_string(),
+        serde_json::json!(model),
+    );
+    obj.insert("env".to_string(), serde_json::Value::Object(env));
+    serde_json::Value::Object(obj)
+}
+
+/// 打印 connect 帮助。
+fn print_connect_help() {
+    println!("mangosteen connect <类型> <目标> [选项]");
+    println!();
+    println!("把本机已就绪的 Mangosteen 网关接入外部 AI 客户端（OpenAI 兼容协议）。");
+    println!();
+    println!("{}", output::bold("类型与目标"));
+    println!("  {:<w$}  连接 AI 客户端", "agent <目标>", w = 14);
+    println!(
+        "  {:<w$}  WorkBuddy（写入其自定义模型配置）",
+        "workbuddy",
+        w = 14
+    );
+    println!(
+        "  {:<w$}  Claude Code（写入 ~/.claude/settings.json 的 env 块）",
+        "claude",
+        w = 14
+    );
+    println!();
+    println!("{}", output::bold("选项"));
+    println!(
+        "  {:<w$}  覆盖无法解析的既有 models.json（先备份）",
+        "--force",
+        w = 14
+    );
+    println!(
+        "  {:<w$}  只打印将写入的 JSON，不落盘（网关不可达时用占位模型名）",
+        "--print",
+        w = 14
+    );
+    println!();
+    println!("{}", output::bold("全局选项"));
+    println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 14);
+    println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 14);
+    println!("  {:<w$}  显示帮助", "--help, -h", w = 14);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Args {
+        crate::cli::parse_args(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+    }
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mn-connect-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /* ---- 参数分发（均在探测/落盘前失败，不触网） ---- */
+
+    #[test]
+    fn unknown_connect_type_rejected() {
+        let e = run(args(&["connect", "frobnicate"])).unwrap_err();
+        assert!(e.to_string().contains("未知连接类型"), "got {e}");
+    }
+
+    #[test]
+    fn unknown_agent_target_rejected() {
+        let e = run(args(&["connect", "agent", "cursor"])).unwrap_err();
+        assert!(e.to_string().contains("未知目标"), "got {e}");
+    }
+
+    #[test]
+    fn missing_agent_target_rejected() {
+        let e = run(args(&["connect", "agent"])).unwrap_err();
+        assert!(e.to_string().contains("<目标>"), "got {e}");
+    }
+
+    /* ---- build_document：合并语义（真实结构：JSON 数组 + vendor/url 字段） ---- */
+
+    #[test]
+    fn build_document_new_shape() {
+        let doc = build_document(None, &["m1".to_string()], "k", 11516);
+        let arr = doc.as_array().expect("顶层应为数组");
+        assert_eq!(arr.len(), 1);
+        let entry = &arr[0];
+        assert_eq!(entry["id"], "m1");
+        assert_eq!(entry["name"], "m1");
+        assert_eq!(entry["vendor"], "Custom");
+        assert_eq!(entry["url"], "http://127.0.0.1:11516/v1/");
+        assert_eq!(entry["apiKey"], "k");
+        assert_eq!(entry["supportsToolCall"], true);
+        assert_eq!(entry["supportsImages"], false);
+        assert_eq!(entry["supportsReasoning"], false);
+        assert_eq!(entry["useCustomProtocol"], false);
+    }
+
+    #[test]
+    fn build_document_upsert_preserves_unknown_fields() {
+        // 模拟用户已手动配置过的条目（带 WorkBuddy 自加字段）
+        let existing = vec![serde_json::json!({
+            "id": "old-id",
+            "name": "old-name",
+            "vendor": "Custom",
+            "url": "http://127.0.0.1:11516/v1",
+            "apiKey": "old-key",
+            "supportsToolCall": false,
+            "reasoning": { "defaultEffort": "high" },
+            "maxInputTokens": 8192
+        })];
+        let doc = build_document(Some(existing), &["new-model".to_string()], "new-key", 11516);
+        let arr = doc.as_array().unwrap();
+        assert_eq!(arr.len(), 1, "upsert 不应新增重复条目（url 归一化匹配）");
+        assert_eq!(arr[0]["apiKey"], "new-key");
+        assert_eq!(arr[0]["supportsToolCall"], true);
+        assert_eq!(
+            arr[0]["reasoning"]["defaultEffort"], "high",
+            "条目内未知字段必须保留"
+        );
+        assert_eq!(arr[0]["maxInputTokens"], 8192, "条目内未知字段必须保留");
+    }
+
+    #[test]
+    fn build_document_appends_other_vendor_entries() {
+        // 其他厂商条目（非 Custom / 不同 url）不受影响，新条目追加
+        let existing = vec![serde_json::json!({
+            "id": "glm-5.3",
+            "name": "glm-5.3",
+            "vendor": "Custom",
+            "url": "http://qiyovo.com:3000/v1",
+            "apiKey": "sk-xxx",
+            "supportsToolCall": true
+        })];
+        let doc = build_document(Some(existing), &["m".to_string()], "k", 11516);
+        let arr = doc.as_array().unwrap();
+        assert_eq!(arr.len(), 2, "不同 url 的条目应保留并追加新条目");
+        assert_eq!(arr[0]["id"], "glm-5.3");
+        assert_eq!(arr[1]["id"], "m");
+    }
+
+    /* ---- write_workbuddy_config：落盘行为 ---- */
+
+    #[test]
+    fn write_creates_file_then_backs_up_on_second_write() {
+        let dir = tmp_dir("write");
+        let path = dir.join("models.json");
+
+        // 第一次：新建，无备份
+        let out =
+            write_workbuddy_config(&path, &["m1".to_string()], "k", 11516, false, false).unwrap();
+        assert!(out.backup.is_none());
+        assert!(path.is_file());
+        let first = std::fs::read_to_string(&path).unwrap();
+
+        // 第二次：备份 + upsert
+        let out =
+            write_workbuddy_config(&path, &["m2".to_string()], "k2", 11516, false, false).unwrap();
+        let bak = out.backup.expect("第二次写入应产生备份");
+        assert!(bak.is_file());
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), first);
+        let second = std::fs::read_to_string(&path).unwrap();
+        assert!(second.contains("m2"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dry_run_does_not_create_file() {
+        let dir = tmp_dir("dry");
+        let path = dir.join("models.json");
+
+        let out =
+            write_workbuddy_config(&path, &["m".to_string()], "k", 11516, false, true).unwrap();
+        assert!(!path.exists(), "--print 不应落盘");
+        assert!(out.text.contains("\"vendor\""));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn corrupt_existing_requires_force() {
+        let dir = tmp_dir("corrupt");
+        let path = dir.join("models.json");
+        std::fs::write(&path, "not json {[}").unwrap();
+
+        // 默认：报错并提示 --force
+        let e =
+            write_workbuddy_config(&path, &["m".to_string()], "k", 11516, false, true).unwrap_err();
+        assert!(e.to_string().contains("--force"), "got {e}");
+
+        // --force：备份后重建
+        let out =
+            write_workbuddy_config(&path, &["m".to_string()], "k", 11516, true, true).unwrap();
+        assert!(out.backup.is_some(), "--force 重建也应先备份");
+        assert!(out.text.contains("\"vendor\""));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn non_array_existing_requires_force() {
+        // 合法 JSON 但顶层是对象：与解析失败同等对待
+        let dir = tmp_dir("nonarray");
+        let path = dir.join("models.json");
+        std::fs::write(&path, r#"{"models": []}"#).unwrap();
+
+        let e =
+            write_workbuddy_config(&path, &["m".to_string()], "k", 11516, false, true).unwrap_err();
+        assert!(e.to_string().contains("数组"), "got {e}");
+
+        // --force：备份后重建为数组
+        let out =
+            write_workbuddy_config(&path, &["m".to_string()], "k", 11516, true, true).unwrap();
+        assert!(out.backup.is_some());
+        let doc: serde_json::Value = serde_json::from_str(&out.text).unwrap();
+        assert!(doc.is_array());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /* ---- connect agent claude ---- */
+
+    #[test]
+    fn claude_build_document_new() {
+        let doc = build_claude_document(None, "qwen3.6-35b-a3b", "secret", 11516);
+        let env = doc["env"].as_object().expect("env 应为对象");
+        assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:11516");
+        assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], "secret");
+        assert_eq!(env["ANTHROPIC_MODEL"], "qwen3.6-35b-a3b");
+        assert_eq!(env["ANTHROPIC_SMALL_FAST_MODEL"], "qwen3.6-35b-a3b");
+    }
+
+    #[test]
+    fn claude_build_document_preserves_other_keys() {
+        let existing = serde_json::json!({
+            "permissions": {"allow": ["Bash"]},
+            "env": {"FOO": "bar", "ANTHROPIC_MODEL": "old"}
+        });
+        let doc = build_claude_document(Some(existing), "m", "k", 11516);
+        assert_eq!(doc["permissions"]["allow"][0], "Bash", "其它顶层键必须保留");
+        assert_eq!(doc["env"]["FOO"], "bar", "其它 env 键必须保留");
+        assert_eq!(doc["env"]["ANTHROPIC_MODEL"], "m", "目标键应被覆盖");
+    }
+
+    #[test]
+    fn claude_write_creates_then_backs_up() {
+        let dir = tmp_dir("claude-write");
+        let path = dir.join("settings.json");
+
+        let out = write_claude_config(&path, "m1", "k", 11516, false, false).unwrap();
+        assert!(out.backup.is_none());
+        assert!(path.is_file());
+        let first = std::fs::read_to_string(&path).unwrap();
+
+        let out = write_claude_config(&path, "m2", "k2", 11516, false, false).unwrap();
+        let bak = out.backup.expect("第二次写入应产生备份");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), first);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("m2"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn claude_dry_run_no_file() {
+        let dir = tmp_dir("claude-dry");
+        let path = dir.join("settings.json");
+        let out = write_claude_config(&path, "m", "k", 11516, false, true).unwrap();
+        assert!(!path.exists(), "--print 不应落盘");
+        assert!(out.text.contains("ANTHROPIC_BASE_URL"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn claude_corrupt_requires_force() {
+        let dir = tmp_dir("claude-corrupt");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "not json {[}").unwrap();
+
+        let e = write_claude_config(&path, "m", "k", 11516, false, true).unwrap_err();
+        assert!(e.to_string().contains("--force"), "got {e}");
+
+        let out = write_claude_config(&path, "m", "k", 11516, true, true).unwrap();
+        assert!(out.backup.is_some());
+        assert!(out.text.contains("ANTHROPIC_BASE_URL"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn claude_non_object_requires_force() {
+        let dir = tmp_dir("claude-nonobj");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"["a"]"#).unwrap();
+
+        let e = write_claude_config(&path, "m", "k", 11516, false, true).unwrap_err();
+        assert!(e.to_string().contains("对象"), "got {e}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

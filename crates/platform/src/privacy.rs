@@ -14,9 +14,9 @@ fn is_ipv4(s: &str) -> bool {
     if parts.len() != 4 {
         return false;
     }
-    parts.iter().all(|p| {
-        p.parse::<u8>().is_ok() && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())
-    })
+    parts
+        .iter()
+        .all(|p| p.parse::<u8>().is_ok() && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// 判断字符串是否可能是 IP 地址或主机名（简单启发式）。
@@ -110,11 +110,7 @@ pub fn redact_ip(s: &str) -> String {
 fn redact_host_port(word: &str) -> Option<String> {
     // 匹配 user@host:port 或 host:port
     let at_pos = word.find('@');
-    let host_start = if let Some(pos) = at_pos {
-        pos + 1
-    } else {
-        0
-    };
+    let host_start = if let Some(pos) = at_pos { pos + 1 } else { 0 };
     let host_part = &word[host_start..];
     if let Some(colon_pos) = host_part.rfind(':') {
         let host = &host_part[..colon_pos];
@@ -192,7 +188,8 @@ fn redact_token(s: &str) -> String {
                     let original = &result[val_start..val_end];
                     // 保留前几位，隐藏中间
                     if original.len() > 8 {
-                        let masked = format!("{}***{}", &original[..4], &original[original.len() - 4..]);
+                        let masked =
+                            format!("{}***{}", &original[..4], &original[original.len() - 4..]);
                         result.replace_range(val_start..val_end, &masked);
                     } else {
                         result.replace_range(val_start..val_end, "***");

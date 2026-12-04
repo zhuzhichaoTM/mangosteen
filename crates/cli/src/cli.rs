@@ -90,6 +90,8 @@ const BOOLEAN_FLAGS: &[&str] = &[
     // 不加进这里的话 `--create --yes` 会把 `--yes` 吃成 create 的值，
     // 表现是「明明加了 --create 却只查询不创建」，且不报错——很难查。
     "create",
+    // `connect --print`：不落盘的预览开关。
+    "print",
     // `cloud key <厂商> --enable / --disable`：开关语义。
     // 不加进这里的话会被当成带值选项，报「--enable 缺少值」。
     "enable",
@@ -200,6 +202,7 @@ fn commands() -> &'static [(&'static str, &'static str)] {
         ("device", "自定义节点管理"),
         ("models", "模型配置模板管理"),
         ("config", "配置管理"),
+        ("connect", "连接外部 AI 客户端"),
         ("ui", "启动 Web UI"),
         ("doctor", "环境自检"),
         ("version", "显示版本"),
@@ -241,6 +244,7 @@ pub fn run(argv: Vec<String>) -> MnResult<i32> {
         "device" => crate::commands::device::run(args),
         "models" => crate::commands::models::run(args),
         "config" => crate::commands::config::run(args),
+        "connect" => crate::commands::connect::run(args),
         "ui" => {
             if args.pos(1).is_some() {
                 crate::commands::ui::run_lifecycle(args)
@@ -268,6 +272,7 @@ pub fn run(argv: Vec<String>) -> MnResult<i32> {
                         "device" => crate::commands::device::run(sub),
                         "models" => crate::commands::models::run(sub),
                         "config" => crate::commands::config::run(sub),
+                        "connect" => crate::commands::connect::run(sub),
                         "ui" => crate::commands::ui::run(sub),
                         "doctor" => crate::commands::doctor::run(sub),
                         _ => {
@@ -360,6 +365,20 @@ fn print_help() {
     println!("  {:<w$}  显示配置", "show", w = 18);
     println!("  {:<w$}  初始化配置", "init", w = 18);
     println!("  {:<w$}  显示配置路径", "path", w = 18);
+    println!();
+    println!("{}", output::bold("connect 子命令"));
+    println!(
+        "  {:<w$}  接入 WorkBuddy 自定义模型配置",
+        "agent workbuddy",
+        w = 18
+    );
+    println!(
+        "  {:<w$}  接入 Claude Code（写 ~/.claude/settings.json）",
+        "agent claude",
+        w = 18
+    );
+    println!("  {:<w$}  仅打印将写入的 JSON（不落盘）", "--print", w = 18);
+    println!("  {:<w$}  覆盖坏文件（先备份）", "--force", w = 18);
     println!();
     println!("{}", output::bold("更多信息"));
     println!("  {:<w$}  docs/USAGE.md", "详细文档", w = 12);
@@ -491,7 +510,9 @@ mod tests {
     #[test]
     fn command_table_covers_help_listing() {
         let names: Vec<&str> = commands().iter().map(|(n, _)| *n).collect();
-        for expected in ["deploy", "stop", "status", "cloud", "config", "doctor"] {
+        for expected in [
+            "connect", "deploy", "stop", "status", "cloud", "config", "doctor",
+        ] {
             assert!(names.contains(&expected), "缺少命令 {expected}");
         }
     }

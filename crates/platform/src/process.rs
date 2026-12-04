@@ -487,6 +487,70 @@ pub fn probe_http_ok_with_auth(
     }
 }
 
+/// 本机回环 HTTP GET（供 CLI 探测自己拉起的网关），返回 `(状态码, 响应体)`。
+///
+/// 失败（连接拒绝/超时/响应超限）返回 `None`。`token` 为空时不带鉴权头。
+/// 不依赖 HTTP 客户端库：只发一个极简的 `GET` 并解析状态行与 body，
+/// 避免为「探测本机自己拉起的网关」这一用途引入 reqwest。
+///
+/// ## 安全边界
+/// 仅用于探测 `127.0.0.1` 回环地址上的本地服务，不接受外部传入的 host，
+/// 因此不会被滥用为 SSRF 向量。
+pub fn http_get_local(
+    host: &str,
+    port: u16,
+    path: &str,
+    token: &str,
+    per_op: Duration,
+    max_bytes: usize,
+) -> Option<(u16, String)> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    // 防御性：只允许回环地址（IPv4/IPv6），避免函数被误传外部地址
+    let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "::1";
+    if !is_loopback {
+        return None;
+    }
+    let addr = format!("{host}:{port}");
+    let Ok(sock) = addr.parse() else {
+        return None;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&sock, per_op) else {
+        return None;
+    };
+    let _ = stream.set_read_timeout(Some(per_op));
+    let _ = stream.set_write_timeout(Some(per_op));
+    let auth_header = if token.trim().is_empty() {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {}\r\n", token.trim())
+    };
+    let req =
+        format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{auth_header}Connection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > max_bytes {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let status = head.split_whitespace().nth(1)?.parse().ok()?;
+    Some((status, body.to_string()))
+}
+
 /// 轮询 HTTP 端点直到成功或超时。
 ///
 /// 用于等待 llama-server 的 `/health` 就绪。**不依赖 HTTP 客户端库**：
@@ -1124,5 +1188,100 @@ mod tests {
         );
         assert!(ok, "带正确 token 探活应返回 true");
         drop(handle);
+    }
+
+    /* ---- connect 子命令：本机回环 HTTP GET（带响应体） ---- */
+
+    /// http_get_local 对 mock 服务返回 (200, body)，且请求携带 Bearer 头。
+    #[test]
+    fn http_get_local_returns_status_and_body() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = r#"{"data":[{"id":"qwen3.6-35b-a3b"}]}"#;
+
+        let handle = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            // 断言鉴权头格式正确
+            assert!(req.contains("Authorization: Bearer sk-test-123\r\n"));
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+
+        let got = http_get_local(
+            "127.0.0.1",
+            port,
+            "/v1/models",
+            "sk-test-123",
+            Duration::from_secs(2),
+            4 * 1024 * 1024,
+        );
+        assert_eq!(got, Some((200, body.to_string())));
+        drop(handle);
+    }
+
+    /// http_get_local 对非 200 状态码原样返回状态码。
+    #[test]
+    fn http_get_local_returns_401() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let handle = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+        });
+
+        let got = http_get_local(
+            "127.0.0.1",
+            port,
+            "/v1/models",
+            "bad-key",
+            Duration::from_secs(2),
+            4096,
+        );
+        assert_eq!(got.map(|(s, _)| s), Some(401));
+        drop(handle);
+    }
+
+    /// http_get_local 对不可达地址返回 None（不 panic）。
+    #[test]
+    fn http_get_local_unreachable_returns_none() {
+        let got = http_get_local(
+            "127.0.0.1",
+            1, // 端口 1 几乎不可能有服务监听
+            "/v1/models",
+            "k",
+            Duration::from_millis(200),
+            4096,
+        );
+        assert!(got.is_none());
+    }
+
+    /// http_get_local 拒绝非回环地址（防 SSRF 误用）。
+    #[test]
+    fn http_get_local_rejects_non_loopback() {
+        let got = http_get_local(
+            "example.com",
+            80,
+            "/v1/models",
+            "k",
+            Duration::from_millis(200),
+            4096,
+        );
+        assert!(got.is_none());
     }
 }
