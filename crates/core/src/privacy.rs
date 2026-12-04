@@ -50,7 +50,10 @@ fn scan_ipv4_end(bytes: &[u8], start: usize) -> Option<usize> {
         if pos == num_start {
             return None;
         }
-        let part: u32 = std::str::from_utf8(&bytes[num_start..pos]).ok()?.parse().ok()?;
+        let part: u32 = std::str::from_utf8(&bytes[num_start..pos])
+            .ok()?
+            .parse()
+            .ok()?;
         if part > 255 {
             return None;
         }
@@ -76,7 +79,11 @@ pub fn redact_ssh(s: &str) -> String {
     if let Some(at) = bytes.iter().position(|b| *b == b'@') {
         let before = &s[..at];
         let after = &s[at + 1..];
-        let colon = after.as_bytes().iter().position(|b| *b == b':').unwrap_or(after.len());
+        let colon = after
+            .as_bytes()
+            .iter()
+            .position(|b| *b == b':')
+            .unwrap_or(after.len());
         let port_tail = &after[colon..];
         // host（IP 或域名）与端口均掩码为 ***。
         let host_masked = "***".to_string();
@@ -128,13 +135,19 @@ mod tests {
     #[test]
     fn redact_ip_masks_ipv4() {
         assert_eq!(redact_ip("192.168.1.100"), "***.***.***.***");
-        assert_eq!(redact_ip("实例 10.0.0.1:22 已就绪"), "实例 ***.***.***.***:22 已就绪");
+        assert_eq!(
+            redact_ip("实例 10.0.0.1:22 已就绪"),
+            "实例 ***.***.***.***:22 已就绪"
+        );
     }
 
     #[test]
     fn redact_ip_keeps_non_ip_numbers() {
         // 三段、版本号、单独端口不应被掩码
-        assert_eq!(redact_ip("qwen2.5-7b-instruct:q4_k_m"), "qwen2.5-7b-instruct:q4_k_m");
+        assert_eq!(
+            redact_ip("qwen2.5-7b-instruct:q4_k_m"),
+            "qwen2.5-7b-instruct:q4_k_m"
+        );
         assert_eq!(redact_ip("端口 22"), "端口 22");
     }
 
@@ -147,7 +160,10 @@ mod tests {
     #[test]
     fn redact_error_takes_first_line_and_truncates() {
         // 多行只取首行
-        assert_eq!(redact_error("连接 10.1.2.3 失败\n细节：password=x"), "连接 ***.***.***.*** 失败");
+        assert_eq!(
+            redact_error("连接 10.1.2.3 失败\n细节：password=x"),
+            "连接 ***.***.***.*** 失败"
+        );
         // 超 200 字符截断（字符数 ≤ 201 = 200 内容 + …）
         let long = "x".repeat(300);
         let out = redact_error(&long);
@@ -164,7 +180,10 @@ mod tests {
     #[test]
     fn instance_id_not_redacted() {
         // 实例 ID 保留明文（不敏感，便于运维定位）
-        assert_eq!(redact_error("实例 i-abc123 部署失败"), "实例 i-abc123 部署失败");
+        assert_eq!(
+            redact_error("实例 i-abc123 部署失败"),
+            "实例 i-abc123 部署失败"
+        );
         assert_eq!(redact_error("uhost-xyz timeout"), "uhost-xyz timeout");
     }
 }

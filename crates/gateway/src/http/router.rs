@@ -201,6 +201,7 @@ impl GatewayServer {
             ("POST", "/v1/embeddings") => self.embeddings(req),
             // Anthropic 兼容接口
             ("POST", "/v1/messages") => self.anthropic_messages(req),
+            ("POST", "/v1/messages/count_tokens") => self.anthropic_count_tokens(req),
             ("GET", "/api/status") => self.status(),
             ("POST", "/api/deploy") => self.deploy(req),
             ("GET", "/api/deployments") => self.deployments(),

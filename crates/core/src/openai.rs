@@ -174,6 +174,12 @@ pub struct ChatMessage {
     /// 工具调用 ID（`role=tool` 时使用）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// 工具调用列表（`role=assistant` 且请求工具时使用）。
+    ///
+    /// Anthropic 兼容层把 `tool_use` 内容块转成此字段；OpenAI 客户端
+    /// 也按此结构解析。`None` 时不序列化，保持与旧版报文一致。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
 }
 
 impl ChatMessage {
@@ -183,6 +189,7 @@ impl ChatMessage {
             role: Role::User,
             content: content.into(),
             tool_call_id: None,
+            tool_calls: None,
         }
     }
 
@@ -192,8 +199,30 @@ impl ChatMessage {
             role: Role::System,
             content: content.into(),
             tool_call_id: None,
+            tool_calls: None,
         }
     }
+}
+
+/// 一次工具调用（OpenAI `tool_calls[]` 元素）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    /// 调用 ID（`role=tool` 回传时按此关联）
+    pub id: String,
+    /// 固定为 `function`
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// 函数名与参数
+    pub function: ToolCallFunction,
+}
+
+/// 工具调用的函数体。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCallFunction {
+    /// 函数名
+    pub name: String,
+    /// 参数（JSON 字符串）
+    pub arguments: String,
 }
 
 /// 采样参数。字段与 OpenAI 对齐，全部可选。
@@ -393,6 +422,7 @@ impl ChatResponse {
                     role: Role::Assistant,
                     content: content.into(),
                     tool_call_id: None,
+                    tool_calls: None,
                 },
                 finish_reason: Some(finish_reason),
             }],
@@ -410,6 +440,36 @@ pub struct ChatDelta {
     /// 增量文本
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// 增量工具调用（按 `index` 分片累积）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<DeltaToolCall>>,
+}
+
+/// 流式工具调用分片（OpenAI `delta.tool_calls[]` 元素）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeltaToolCall {
+    /// 分片序号（同一调用的多个分片共享）
+    pub index: u32,
+    /// 调用 ID（仅首个分片携带）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// 固定为 `function`（仅首个分片携带）
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// 函数名/参数分片
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<DeltaToolCallFunction>,
+}
+
+/// 流式工具调用的函数分片。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeltaToolCallFunction {
+    /// 函数名（仅首个分片携带）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// 参数 JSON 分片（逐段累积）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
 }
 
 /// 流式 chunk 的选项。
@@ -452,6 +512,7 @@ impl ChatChunk {
                 delta: ChatDelta {
                     role: Some(Role::Assistant),
                     content: None,
+                    tool_calls: None,
                 },
                 finish_reason: None,
             }],
@@ -470,6 +531,7 @@ impl ChatChunk {
                 delta: ChatDelta {
                     role: None,
                     content: Some(text.to_string()),
+                    tool_calls: None,
                 },
                 finish_reason: None,
             }],
@@ -852,5 +914,50 @@ mod tests {
         let e = ErrorResponse::bad_request("bad", Some("messages"));
         assert_eq!(e.error.param.as_deref(), Some("messages"));
         assert_eq!(e.http_status(), 400);
+    }
+
+    #[test]
+    fn tool_call_roundtrip() {
+        let msg = ChatMessage {
+            role: Role::Assistant,
+            content: String::new(),
+            tool_call_id: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "t1".to_string(),
+                kind: "function".to_string(),
+                function: ToolCallFunction {
+                    name: "Bash".to_string(),
+                    arguments: r#"{"cmd":"ls"}"#.to_string(),
+                },
+            }]),
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains(r#""type":"function""#));
+        let back: ChatMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.tool_calls.unwrap()[0].id, "t1");
+    }
+
+    #[test]
+    fn tool_calls_none_is_omitted() {
+        let msg = ChatMessage::user("hi");
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(!json.contains("tool_calls"), "None 不应序列化：{json}");
+    }
+
+    #[test]
+    fn delta_tool_call_omits_none() {
+        let d = DeltaToolCall {
+            index: 0,
+            id: None,
+            kind: None,
+            function: Some(DeltaToolCallFunction {
+                name: None,
+                arguments: Some("{}".to_string()),
+            }),
+        };
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(!json.contains("\"id\""));
+        assert!(json.contains("\"index\":0"));
+        assert!(json.contains(r#""arguments":"{}""#));
     }
 }

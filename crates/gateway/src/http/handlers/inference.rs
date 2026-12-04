@@ -162,6 +162,13 @@ impl GatewayServer {
                 {
                     return Ok(target.clone());
                 }
+                // Claude Code 等 Anthropic 客户端发送 claude-* 模型名；个人级
+                // 单模型网关若已有唯一就绪后端，回退到它（精确匹配已在上面优先）。
+                if id.starts_with("claude") {
+                    if let Some(target) = snapshot.values().next() {
+                        return Ok(target.clone());
+                    }
+                }
                 return Err(MnError::bad_request(format!(
                     "模型 `{id}` 未在业务转发快照中运行，部署控制不会阻塞对话；请等待该模型就绪"
                 )));
@@ -359,6 +366,44 @@ impl GatewayServer {
                 });
             Response::json(response.status, &error)
         }
+    }
+
+    /// Anthropic token 计数端点（`/v1/messages/count_tokens`）。
+    ///
+    /// 本地 chars/4 估算，不打上游（llama.cpp 无 tokenizer 端点）。
+    /// Claude Code 用它做上下文预算展示，估算值足够。
+    pub(crate) fn anthropic_count_tokens(&self, req: &ParsedRequest) -> Response {
+        use mangosteen_core::anthropic::MessagesRequest;
+
+        let parsed: MessagesRequest = match serde_json::from_slice(&req.body) {
+            Ok(r) => r,
+            Err(e) => {
+                return Response::json(
+                    400,
+                    &mangosteen_core::anthropic::AnthropicErrorResponse::bad_request(format!(
+                        "请求体不是合法 MessagesRequest：{e}"
+                    )),
+                )
+            }
+        };
+
+        let mut chars = protocol::system_text(&parsed.system).len();
+        for m in &parsed.messages {
+            match &m.content {
+                serde_json::Value::String(s) => chars += s.len(),
+                serde_json::Value::Array(bs) => {
+                    for b in bs {
+                        chars += b.to_string().len();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(t) = parsed.extra.get("tools") {
+            chars += t.to_string().len();
+        }
+        let estimate = (chars / 4).max(1) as u32;
+        Response::json(200, &serde_json::json!({ "input_tokens": estimate }))
     }
 }
 

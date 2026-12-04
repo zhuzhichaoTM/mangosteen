@@ -75,9 +75,12 @@ pub struct MessagesRequest {
     pub model: String,
     /// 消息列表
     pub messages: Vec<AnthropicMessage>,
-    /// 系统提示（独立字段，不在 messages 中）
+    /// 系统提示（独立字段，不在 messages 中）。
+    ///
+    /// Anthropic 协议允许字符串**或**内容块数组（`[{type:"text",text:"..."}]`），
+    /// 故用 `serde_json::Value` 承载，转换时由 `system_text` 归一化。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system: Option<String>,
+    pub system: Option<serde_json::Value>,
     /// 最大生成 token 数
     pub max_tokens: u32,
     /// 是否流式返回
@@ -197,8 +200,14 @@ pub struct AnthropicError {
 }
 
 /// Anthropic 错误响应体。
+///
+/// 顶层 `type` 固定为 `"error"`——Anthropic 客户端（含 Claude Code）
+/// 依赖它识别错误信封，缺失会导致错误被当成正常响应解析。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnthropicErrorResponse {
+    /// 固定为 `"error"`
+    #[serde(rename = "type")]
+    pub kind: String,
     /// 错误详情
     pub error: AnthropicError,
 }
@@ -213,6 +222,7 @@ impl AnthropicErrorResponse {
             _ => "api_error",
         };
         Self {
+            kind: "error".to_string(),
             error: AnthropicError {
                 kind: kind.to_string(),
                 message: e.to_string(),
@@ -223,6 +233,7 @@ impl AnthropicErrorResponse {
     /// 构造请求参数错误。
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self {
+            kind: "error".to_string(),
             error: AnthropicError {
                 kind: "invalid_request_error".to_string(),
                 message: message.into(),

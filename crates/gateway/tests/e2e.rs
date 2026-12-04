@@ -124,14 +124,36 @@ class H(BaseHTTPRequestHandler):
         if self.path == '/v1/chat/completions':
             msgs = body.get('messages') or []
             last = msgs[-1]['content'] if msgs else ''
-            self._j(200, {
-              "id":"chatcmpl-fake","object":"chat.completion","created":0,
-              "model": body.get('model','fake'),
-              "choices":[{"index":0,
-                "message":{"role":"assistant","content":"echo:"+last},
-                "finish_reason":"stop"}],
-              "usage":{"prompt_tokens":len(last),"completion_tokens":4,
-                       "total_tokens":len(last)+4}})
+            tools = body.get('tools') or []
+            # 回显上游收到的 OpenAI 形状工具名，便于断言网关已完成
+            # Anthropic→OpenAI 的工具转换（未转换则 tools[0] 无 function 键，
+            # 这里会 KeyError 使假引擎崩溃，测试随之失败）。
+            note = (' tools=' + tools[0]['function']['name']) if tools else ''
+            text = 'echo:' + last + note
+            if body.get('stream'):
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                base = {"id": "chatcmpl-fake", "object": "chat.completion.chunk",
+                        "created": 0, "model": body.get('model', 'fake')}
+                def chunk(obj):
+                    self.wfile.write(('data: ' + json.dumps(obj) + '\n\n').encode())
+                    self.wfile.flush()
+                chunk({**base, "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]})
+                for ch in text:
+                    chunk({**base, "choices": [{"index": 0, "delta": {"content": ch}, "finish_reason": None}]})
+                chunk({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                self.wfile.write(b'data: [DONE]\n\n')
+                self.wfile.flush()
+            else:
+                self._j(200, {
+                  "id":"chatcmpl-fake","object":"chat.completion","created":0,
+                  "model": body.get('model','fake'),
+                  "choices":[{"index":0,
+                    "message":{"role":"assistant","content":text},
+                    "finish_reason":"stop"}],
+                  "usage":{"prompt_tokens":len(last),"completion_tokens":4,
+                           "total_tokens":len(last)+4}})
         elif self.path == '/v1/embeddings':
             self._j(200, {"object":"list","data":[{"object":"embedding","embedding":[0.1,0.2],"index":0}],
                           "model": body.get('model','fake'),
@@ -2432,4 +2454,185 @@ fn e2e_chat_with_stopped_model_reports_clearly() {
             || msg.contains("未在业务转发快照中运行"),
         "错误信息应说明模型未运行，实际：{msg}"
     );
+}
+
+// ---------------------------------------------------------------- Anthropic e2e
+
+const FAKE_MODEL: &str = "qwen2.5-0.5b-instruct:q4_k_m";
+
+/// 尝试部署假模型（云端链路）。测试环境无可用服务商时返回 `None`，
+/// 调用方据此跳过需要真实后端的断言——与 `e2e_deployments_report_pid`
+/// 等既有 e2e 的容错约定一致（本机/CI 无 GPU 时不假失败）。
+fn try_deploy_fake(env: &TestEnv) -> Option<Gateway> {
+    let engine = env.write_fake_engine();
+    let gguf = env.write_gguf("q.gguf", 4096);
+    let cfg = env.config(&engine);
+    let gw = env.gateway(cfg);
+    gw.models().register_local(&gguf, None).ok()?;
+    let mut req = DeploymentRequest::for_model("qwen2.5-0.5b-instruct");
+    req.context_len = Some(4096);
+    let plan = gw.deploy(&req).ok()?;
+    let port = plan.local_access_port()?;
+    if !wait_port("127.0.0.1", port, Duration::from_secs(10)) {
+        return None;
+    }
+    let _ = gw.refresh();
+    Some(gw)
+}
+
+/// 在临时端口上启动网关服务器，返回端口。
+fn spawn_gateway_server(gw: Gateway) -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = mangosteen_gateway::GatewayServer::new(
+        std::sync::Arc::new(gw),
+        false,
+        String::new(),
+        Duration::from_secs(20),
+    );
+    std::thread::spawn(move || {
+        let _ = server.serve(listener);
+    });
+    assert!(wait_port("127.0.0.1", port, Duration::from_secs(5)));
+    port
+}
+
+/// 构造一个空网关（无部署），用于不需要真实后端的 Anthropic 端点测试。
+fn empty_gateway(env: &TestEnv) -> Gateway {
+    let engine = env.write_fake_engine();
+    let cfg = env.config(&engine);
+    env.gateway(cfg)
+}
+
+#[test]
+fn e2e_anthropic_messages_non_streaming() {
+    let env = TestEnv::new("anth-ns");
+    let Some(gw) = try_deploy_fake(&env) else {
+        return; // 无可用后端（本机/CI 无 GPU 服务商），跳过
+    };
+    let port = spawn_gateway_server(gw);
+
+    let body = format!(
+        r#"{{"model":"{FAKE_MODEL}","max_tokens":16,"messages":[{{"role":"user","content":"hi"}}]}}"#
+    );
+    let (status, resp) = http("POST", "127.0.0.1", port, "/v1/messages", Some(&body));
+    assert_eq!(status, 200, "body={resp}");
+    let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+    assert_eq!(v["type"], "message");
+    assert_eq!(v["role"], "assistant");
+    assert_eq!(v["content"][0]["type"], "text");
+    assert_eq!(v["content"][0]["text"], "echo:hi");
+    assert_eq!(v["stop_reason"], "end_turn");
+}
+
+#[test]
+fn e2e_anthropic_messages_streaming() {
+    let env = TestEnv::new("anth-s");
+    let Some(gw) = try_deploy_fake(&env) else {
+        return;
+    };
+    let port = spawn_gateway_server(gw);
+
+    let body = format!(
+        r#"{{"model":"{FAKE_MODEL}","max_tokens":16,"stream":true,"messages":[{{"role":"user","content":"hi"}}]}}"#
+    );
+    let (status, resp) = http("POST", "127.0.0.1", port, "/v1/messages", Some(&body));
+    assert_eq!(status, 200, "body={resp}");
+
+    let start = resp.find("event: message_start").expect("缺 message_start");
+    let cb_start = resp
+        .find("event: content_block_start")
+        .expect("缺 content_block_start");
+    let delta = resp
+        .find("event: content_block_delta")
+        .expect("缺 content_block_delta");
+    let cb_stop = resp
+        .find("event: content_block_stop")
+        .expect("缺 content_block_stop");
+    let m_delta = resp.find("event: message_delta").expect("缺 message_delta");
+    let m_stop = resp.find("event: message_stop").expect("缺 message_stop");
+    assert!(
+        start < cb_start
+            && cb_start < delta
+            && delta < cb_stop
+            && cb_stop < m_delta
+            && m_delta < m_stop,
+        "事件顺序错误：{resp}"
+    );
+    assert!(
+        !resp.contains("[DONE]"),
+        "Anthropic 流不得含 [DONE]：{resp}"
+    );
+}
+
+#[test]
+fn e2e_anthropic_tools_request() {
+    let env = TestEnv::new("anth-tools");
+    let Some(gw) = try_deploy_fake(&env) else {
+        return;
+    };
+    let port = spawn_gateway_server(gw);
+
+    let body = format!(
+        r#"{{"model":"{FAKE_MODEL}","max_tokens":16,"messages":[{{"role":"user","content":"hi"}}],"tools":[{{"name":"get_time","description":"d","input_schema":{{"type":"object"}}}}]}}"#
+    );
+    let (status, resp) = http("POST", "127.0.0.1", port, "/v1/messages", Some(&body));
+    assert_eq!(status, 200, "body={resp}");
+    let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+    let text = v["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("tools=get_time"),
+        "上游应收 OpenAI 形状工具（function.name），实际：{text}"
+    );
+}
+
+#[test]
+fn e2e_anthropic_count_tokens() {
+    let env = TestEnv::new("anth-ct");
+    // count_tokens 本地估算，不需要真实后端
+    let gw = empty_gateway(&env);
+    let port = spawn_gateway_server(gw);
+
+    let body = format!(
+        r#"{{"model":"{FAKE_MODEL}","max_tokens":16,"messages":[{{"role":"user","content":"abcd"}}]}}"#
+    );
+    let (status, resp) = http(
+        "POST",
+        "127.0.0.1",
+        port,
+        "/v1/messages/count_tokens",
+        Some(&body),
+    );
+    assert_eq!(status, 200, "body={resp}");
+    let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+    assert!(v["input_tokens"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn e2e_anthropic_error_envelope() {
+    let env = TestEnv::new("anth-err");
+    // 校验在选后端之前失败，无需部署
+    let gw = empty_gateway(&env);
+    let port = spawn_gateway_server(gw);
+
+    let body = format!(r#"{{"model":"{FAKE_MODEL}","max_tokens":16,"messages":[]}}"#);
+    let (status, resp) = http("POST", "127.0.0.1", port, "/v1/messages", Some(&body));
+    assert_eq!(status, 400, "body={resp}");
+    let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+    assert_eq!(v["type"], "error", "错误信封缺顶层 type：{resp}");
+    assert_eq!(v["error"]["type"], "invalid_request_error");
+}
+
+#[test]
+fn e2e_anthropic_model_fallback() {
+    let env = TestEnv::new("anth-fb");
+    let Some(gw) = try_deploy_fake(&env) else {
+        return;
+    };
+    let port = spawn_gateway_server(gw);
+
+    // Claude Code 风格模型名 → 回退到唯一就绪后端（不再 400）
+    let body = r#"{"model":"claude-3-5-sonnet-20241022","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    let (status, resp) = http("POST", "127.0.0.1", port, "/v1/messages", Some(body));
+    assert_eq!(status, 200, "claude-* 模型名应回退，实际 body={resp}");
 }

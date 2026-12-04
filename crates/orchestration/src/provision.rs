@@ -182,6 +182,10 @@ impl Orchestrator {
     /// 执行云端/远端部署的**设备配置阶段**。
     ///
     /// `why_cloud` 说明「为什么走云端」，用于无可用服务商时给出准确原因。
+    // clippy 1.93 起 too_many_arguments 阈值收紧到 7；本函数的参数都是
+    // 部署阶段必需的上下文（评估、计划、审计、原因、设备、模板、进度），
+    // 拆分会破坏「一次调用完成一个阶段」的编排语义，故显式豁免。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_cloud(
         &self,
         evaluated: &Evaluated,

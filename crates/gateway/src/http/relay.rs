@@ -93,7 +93,53 @@ impl GatewayServer {
             }
         }
         let target = self.backend_for_model(model.as_deref())?;
-        let url = target.url_for(&req.path);
+
+        // ---- Anthropic 路径：出站请求改写为 OpenAI chat/completions ----
+        //
+        // Claude Code 调 /v1/messages，但上游 llama.cpp 无此端点，直转必失败。
+        // 这里把 Anthropic 请求规范化成 OpenAI 请求，URL 改打 chat/completions，
+        // 响应侧再由 AnthropicStreamTranslator 转回 Anthropic 事件序列。
+        let is_anthropic = req.path == "/v1/messages";
+        let (out_body, out_path): (Vec<u8>, &str) = if is_anthropic {
+            let parsed: mangosteen_core::anthropic::MessagesRequest =
+                match serde_json::from_slice(&req.body) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let err = mangosteen_core::anthropic::AnthropicErrorResponse::bad_request(
+                            format!("请求体不是合法 MessagesRequest：{e}"),
+                        );
+                        let _ = client.write_all(&Response::json(400, &err).to_bytes());
+                        return Ok(());
+                    }
+                };
+            if let Err((p, r)) = parsed.validate() {
+                let err = mangosteen_core::anthropic::AnthropicErrorResponse::bad_request(format!(
+                    "参数 `{p}` 非法：{r}"
+                ));
+                let _ = client.write_all(&Response::json(400, &err).to_bytes());
+                return Ok(());
+            }
+            match protocol::normalize_anthropic_to_openai(&parsed, &target) {
+                Ok(r) => match serde_json::to_vec(&r) {
+                    Ok(b) => (b, "chat/completions"),
+                    Err(e) => {
+                        let err = mangosteen_core::anthropic::AnthropicErrorResponse::bad_request(
+                            format!("序列化失败：{e}"),
+                        );
+                        let _ = client.write_all(&Response::json(500, &err).to_bytes());
+                        return Ok(());
+                    }
+                },
+                Err(e) => {
+                    let err = mangosteen_core::anthropic::AnthropicErrorResponse::from_mn(&e);
+                    let _ = client.write_all(&Response::json(400, &err).to_bytes());
+                    return Ok(());
+                }
+            }
+        } else {
+            (req.body.clone(), req.path.as_str())
+        };
+        let url = target.url_for(out_path);
 
         // P1-3 熔断覆盖（2026-11-19）：流式路径也接入 UpstreamGuard——
         // 熔断打开时直接拒绝（503 + Retry-After），curl 非零退出时
@@ -188,7 +234,7 @@ impl GatewayServer {
 
         // 写请求体后立即关闭 stdin（否则上游一直等 body）
         if let Some(mut si) = child.stdin.take() {
-            let _ = si.write_all(&req.body);
+            let _ = si.write_all(&out_body);
         }
 
         let Some(stdout) = child.stdout.take() else {
@@ -245,7 +291,13 @@ impl GatewayServer {
                 stage: "上游推理服务".to_string(),
                 reason: summarize_body(&body),
             };
-            let _ = client.write_all(&Response::error(&e).to_bytes());
+            if is_anthropic {
+                // Anthropic 客户端只认 Anthropic 错误信封
+                let err = mangosteen_core::anthropic::AnthropicErrorResponse::from_mn(&e);
+                let _ = client.write_all(&Response::json(502, &err).to_bytes());
+            } else {
+                let _ = client.write_all(&Response::error(&e).to_bytes());
+            }
             let _ = client.flush();
             return Ok(());
         }
@@ -269,14 +321,53 @@ impl GatewayServer {
         let _ = client.flush();
 
         // ---- 逐行转发 ----
-        let relay_line = |c: &mut TcpStream, line: &str| -> bool {
-            let rewritten = protocol::rewrite_sse_line(line, &target.model_id);
-            let payload = format!("{rewritten}\n");
-            write_chunk(c, payload.as_bytes())
+        //
+        // Anthropic 路径用有状态 translator 把 OpenAI chunk 转成 Anthropic 事件
+        // （message_start → content_block_* → message_delta → message_stop）；
+        // 其余路径保持原直通（只改 model 字段）。
+        let mut translator = if is_anthropic {
+            Some(protocol::AnthropicStreamTranslator::new(&target.model_id))
+        } else {
+            None
+        };
+
+        // 把一个上游 SSE 行（含 `data:` 前缀）转换为一组待写出的帧。
+        let convert =
+            |t: &mut Option<protocol::AnthropicStreamTranslator>, line: &str| -> Vec<String> {
+                if let Some(tr) = t {
+                    let payload = line
+                        .strip_prefix("data:")
+                        .map(str::trim_start)
+                        .unwrap_or("");
+                    if payload.is_empty() {
+                        return Vec::new();
+                    }
+                    if payload == "[DONE]" {
+                        // Anthropic 流以 message_stop 结束，绝不外发 [DONE]
+                        tr.finish()
+                    } else {
+                        tr.push(payload)
+                    }
+                } else {
+                    vec![format!(
+                        "{}\n",
+                        protocol::rewrite_sse_line(line, &target.model_id)
+                    )]
+                }
+            };
+
+        let emit = |c: &mut TcpStream, frames: &[String]| -> bool {
+            for f in frames {
+                if !write_chunk(c, f.as_bytes()) {
+                    return false;
+                }
+            }
+            true
         };
 
         for l in &head_lines {
-            if !relay_line(client, l) {
+            let frames = convert(&mut translator, l);
+            if !emit(client, &frames) {
                 let _ = child.kill();
                 return Ok(());
             }
@@ -292,12 +383,22 @@ impl GatewayServer {
             let text = String::from_utf8_lossy(&line)
                 .trim_end_matches(['\r', '\n'])
                 .to_string();
-            if !relay_line(client, &text) {
+            let frames = convert(&mut translator, &text);
+            if !emit(client, &frames) {
                 // 客户端断开（用户点「停止」/关页面）→ 立刻停上游，
                 // 否则引擎会继续把剩下的 token 全部生成完，白烧 CPU
                 let _ = child.kill();
                 let _ = child.wait();
                 return Ok(());
+            }
+        }
+
+        // 流结束：若 translator 尚未 finish（上游 EOF 但没发 [DONE]），补发结束帧。
+        // finish() 幂等：已结束时返回空，不会重复发。
+        if let Some(tr) = translator.as_mut() {
+            let frames = tr.finish();
+            if !frames.is_empty() {
+                let _ = emit(client, &frames);
             }
         }
 
