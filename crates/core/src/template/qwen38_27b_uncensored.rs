@@ -60,6 +60,8 @@ model_params:
 # 注：本模板**不使用外置草稿模型**。
 # 主权重 GGUF 自带 Qwen3.8 原生内嵌 MTP 头，只传 --spec-type draft-mtp
 # 即可获得投机解码加速，无需任何额外文件。
+# draft_gpu_layers/draft_cache_k/v 仅适用于外置草稿模型（draft_model_path），
+# 内嵌 MTP 头不需要（层数/KV 精度跟随主模型顶层声明）。
 "#;
 
 
