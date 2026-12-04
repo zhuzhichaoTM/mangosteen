@@ -203,15 +203,14 @@ impl GatewayBuilder {
         // 现在改为优先沿用调用方传入的 store；仅在未指定时（生产默认路径）
         // 才回落到平台默认。测试侧只要传入自己的 store，就绝不会触碰真实文件。
         {
+            // seed_builtin_templates 把内置模板补进内存 config.model_whitelist，
+            // 让 models list / UI / 部署能看到内置模板（builtin_default_template 兜底）。
+            // 故意不 store.save()：内置模板不落盘到 config.toml，
+            // 这样网关重启后 config.toml 不会被写入 model_whitelist。
+            // 用户自定义模板仍通过 models add / PUT /api/model-templates
+            // 的独立 persist_config() / store.save() 落盘。
             let mut config = self.config.clone();
             if seed_builtin_templates(&mut config) {
-                let store = self.config_store_override.clone().unwrap_or_else(|| {
-                    mangosteen_base::config::ConfigStore::platform_default(None)
-                });
-                match store.save(&config) {
-                    Ok(_) => eprintln!("[config] ✓ 已写入内置模型配置模板（仅补充缺失项）"),
-                    Err(e) => eprintln!("[config] 写入内置模板失败（忽略，使用内存配置）：{e}"),
-                }
                 self.config = config;
             }
         }
