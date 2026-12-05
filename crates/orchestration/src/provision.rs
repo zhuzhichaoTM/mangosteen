@@ -1311,9 +1311,12 @@ impl Orchestrator {
                     .unwrap_or(0);
             if model_size > 0 {
                 if let Some(p) = engine_plugin {
+                    // alias 透传（2026-12-05 用户裁决）：Strata --custom-label
+                    // 让上游模型 ID 与网关 alias 一致，避免 model_not_found。
                     p.adapt_launch_args(
                         &mut cloud_plan.engine.extra_args,
                         &cloud_plan.engine.model_path,
+                        cloud_plan.engine.model_alias.as_deref(),
                     );
                 }
                 sink(

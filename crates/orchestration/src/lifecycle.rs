@@ -1077,15 +1077,25 @@ impl Orchestrator {
             .get(id)?
             .ok_or_else(|| MnError::bad_request(format!("部署 `{id}` 不存在")))?;
 
-        // 关闭范围（2026-11-20 实测需求）：Ready 与 Failed 都可 stop——
-        // Failed 部署的实例可能还在运行（计费中），必须能关闭避免幽灵计费。
-        // Provisioning（正在创建）不能停：实例还没建好，停了会留下半成品。
+        // 关闭范围（2026-12-05 用户裁决）：Ready / Failed / Provisioning 都可 stop。
+        // - Ready：正常部署成功，关闭后标记 `Stopped`。
+        // - Failed：部署失败（实例可能还在运行计费中），必须能关闭避免幽灵计费，
+        //   关闭后仍标记 `Failed`（保持失败语义）。
+        // - Provisioning：正在创建/下载/启动中，允许中途取消——关闭后标记 `Failed`
+        //   （中途停止不是正常关闭，语义上是失败/取消）。
+        // 最终落盘状态（2026-12-05 用户裁决）：只有 Ready（正常部署成功）关闭
+        // 才标记 Stopped；Provisioning 中途停止与 Failed 都标记 Failed。
+        let final_status = if record.status == DeploymentStatus::Ready {
+            DeploymentStatus::Stopped
+        } else {
+            DeploymentStatus::Failed
+        };
         if !matches!(
             record.status,
-            DeploymentStatus::Ready | DeploymentStatus::Failed
+            DeploymentStatus::Ready | DeploymentStatus::Failed | DeploymentStatus::Provisioning
         ) {
             return Err(MnError::bad_request(format!(
-                "部署 `{id}` 当前状态为 {}，不能 stop。只有 ready / failed 状态的部署可停止",
+                "部署 `{id}` 当前状态为 {}，不能 stop。只有 ready / failed / provisioning 状态的部署可停止",
                 record.status.as_str()
             )));
         }
@@ -1191,7 +1201,7 @@ impl Orchestrator {
                         } else {
                             Some(format!("{note}（但：{}）", warnings.join("；")))
                         };
-                        self.state.set_status(id, DeploymentStatus::Stopped, note)?;
+                        self.state.set_status(id, final_status, note)?;
                         return Ok(());
                     }
 
@@ -1249,7 +1259,7 @@ impl Orchestrator {
                 }
             }
         }
-        self.state.set_status(id, DeploymentStatus::Stopped, None)?;
+        self.state.set_status(id, final_status, None)?;
         Ok(())
     }
 

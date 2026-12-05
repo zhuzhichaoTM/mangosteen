@@ -3536,15 +3536,12 @@ pub fn download_model_node_inner(
         },
     };
     let remote_size = mangosteen_engine::remote::remote_file_size(target, remote_model)?;
-    // `.download.ok` 由下载器在所有分片成功退出后写入，是「传输真的跑完」的
-    // 权威证据；大小相等只是无标记时的快速通道（如手工放置的文件）。
+    // `.download.ok` 由下载器 0 退出后写入，是「传输完整跑完」的权威证据。
+    // 2026-12-05 用户裁决：必须强制 `.download.ok`，确保下载真正完成，
+    // 不接受「GGUF 魔数正确即复用」的宽松通道（魔数只校验前 4 字节，
+    // 半截文件/中断下载同样可能过魔数，完整性没有保证）。
     let marked_complete =
         mangosteen_engine::remote::remote_download_completed(target, remote_model)?;
-    // 2026-11-23 实测收紧：完成判定必须以下载器 0 退出写的 `.download.ok`
-    // 为唯一权威信号。`want.is_none()` 的无标记快速通道撞上了
-    // 「aria2c 拉起后文件还没落盘」的窗口（qwen2.5-0.5b 30.5s 假完成，
-    // 启动阶段才报 No such file or directory）。大小相等通道保留但
-    // 要求标记共存——手工放置的文件场景用 touch 补标记即可。
     let size_ready = remote_size > 0 && marked_complete;
     // 模型加密已取消（用户裁决）：明文 GGUF 直接就绪，无 .enc 逻辑。
     let ready = size_ready && mangosteen_engine::remote::remote_file_is_gguf(target, remote_model)?;

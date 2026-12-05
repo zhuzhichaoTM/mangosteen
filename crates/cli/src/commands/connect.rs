@@ -178,6 +178,30 @@ fn connect_claude(args: Args) -> MnResult<i32> {
         .cloned()
         .unwrap_or_else(|| DEFAULT_MODEL.to_string());
 
+    // 2026-12-05 用户裁决：connect 写入的模型必须处于 **Active 运行状态**，
+    // 确保 Claude Code 连接后立即可用；未 Active 时拒绝写入并给出可操作的
+    // 指引（先启动服务再连接）。--print 离线预览跳过校验。
+    if !dry_run {
+        let active = gw.status()?;
+        match active.active.iter().find(|a| a.model == model) {
+            Some(a) if a.run_status == mangosteen_base::state::RunStatus::Active => {}
+            Some(a) => {
+                return Err(MnError::bad_request(format!(
+                    "模型 {model} 当前未处于 Active 运行状态（run_status={}），\
+                     请先执行 `mangosteen start-service {}` 启动后再连接",
+                    a.run_status.as_str(),
+                    a.id
+                )));
+            }
+            None => {
+                return Err(MnError::bad_request(format!(
+                    "模型 {model} 不在活跃部署列表中（可能未部署或已停止），\
+                     请先执行 `mangosteen deploy {model}` 部署并启动"
+                )));
+            }
+        }
+    }
+
     let path =
         mangosteen_platform::paths::claude_settings_file(&mangosteen_platform::paths::real_env);
 

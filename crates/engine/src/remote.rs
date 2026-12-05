@@ -1703,6 +1703,10 @@ pub fn build_write_command(workdir: &str, script_path: &str, script: &str) -> St
 /// [`build_download_script`] 的显式候选版：调用方自行给出候选源列表（主源在前）。
 ///
 /// 生产路径经 [`candidate_urls`] 推导；测试用它直接注入多个源，验证跨源故障切换。
+///
+/// `expected_sha256` 已废弃（2026-12-05 用户裁决：取消下载脚本内的 SHA256
+/// 校验步骤）。参数保留仅为调用方签名兼容，脚本不再生成校验块。
+#[allow(unused_variables)] // expected_sha256 已废弃，保留签名兼容
 pub fn build_download_script_for(
     dest: &str,
     candidates: &[String],
@@ -1755,39 +1759,7 @@ pub fn build_download_script_for(
         format!(" --header {auth_header}")
     };
 
-    // SHA256 校验块（可选）：下载器 0 退出后、写 .download.ok 前校验。
-    // 校验失败只报错不删文件——文件保留供人工排查，断点续传也能从已有字节接着下。
-    //
-    // 工具兼容：优先 sha256sum（Linux 远端标配），回退 shasum -a 256（macOS 本机），
-    // 都不存在则跳过校验并告警——不阻塞下载（校验是加固项，不是完成判定依据，
-    // 完成判定仍以 .download.ok 标记为权威）。
-    let sha_block = match expected_sha256 {
-        Some(sha) if !sha.is_empty() => format!(
-            r#"# ---- 4. SHA256 verify (supply-chain anti-tamper) ----
-if [ "$status" -eq 0 ]; then
-  if command -v sha256sum >/dev/null 2>&1; then
-    actual=$(sha256sum "$FILE" 2>/dev/null | awk '{{print $1}}')
-  elif command -v shasum >/dev/null 2>&1; then
-    actual=$(shasum -a 256 "$FILE" 2>/dev/null | awk '{{print $1}}')
-  else
-    actual=""
-    echo '[download] neither sha256sum nor shasum found, skipping sha256 verify' >&2
-  fi
-  if [ -z "$actual" ]; then
-    echo '[download] sha256 verify skipped (no tool), file accepted by download status' >&2
-  elif [ "$actual" = "{sha}" ]; then
-    echo "[download] sha256 verified"
-  else
-    echo "[download] SHA256 MISMATCH (expected {sha}, got $actual): $FILE" >&2
-    echo "[download] file kept for manual inspection, not deleted" >&2
-    status=3
-  fi
-fi
-"#,
-            sha = sha,
-        ),
-        _ => String::new(),
-    };
+    let sha_block = String::new();
 
     format!(
         r#"#!/usr/bin/env bash
@@ -2061,6 +2033,24 @@ fn download_single_url(
     /// 「真卡死」与「偶发抖动」——抖动通常下一次就恢复增长。
     const MAX_STALLED_ATTEMPTS: u32 = 3;
 
+    // ---- 轮询失败容忍 + 指数退避（2026-12-05 用户裁决：方案 2 加固）----
+    //
+    // 现场（2026-12-05 3090 两次部署失败）：下载本身健康（aria2c 23 MiB/s
+    // 正常推进），但节点在下载中途被停止/重启（平台 StopTime 与 SSH 超时
+    // 时间吻合），轮询连续 10 次失败即判死。容器重启窗口通常 1~5 分钟，
+    // 网关短暂掐断更短——10 次 × ssh_exec 内置 5 轮重试（75s/次）虽已有
+    // ~12 分钟窗口，但固定 10s 间隔在长窗口里浪费预算，且失败信息没有
+    // 断点续传指引，用户不知道重试成本。
+    //
+    // 调整：
+    // - 容忍上限 10 → 20 次（配合 ssh_exec 内置重试 ≈ 25 分钟窗口）；
+    // - 轮询间隔指数退避 10s → 20s → 40s → 60s 封顶（成功采样后重置），
+    //   长故障窗口里把预算留给「等恢复」而不是高频空转；
+    // - 失败信息带断点文件路径与恢复指引（方案 3）。
+    const MAX_FAILED_POLLS: u32 = 20;
+    const POLL_INTERVAL_SECS: u64 = 10;
+    const MAX_BACKOFF_SECS: u64 = 60;
+
     // 下载超时：基于模型大小动态调整（2026-11-23 用户裁决）。
     //   < 10GB  → 600s（10 分钟）
     //   10-30GB → 1200s（20 分钟）
@@ -2106,6 +2096,8 @@ fn download_single_url(
     // 容忍（下一跳大概率恢复），连续多次失败才判死——否则一条 stat 被
     // 网关掐断就终结整个下载，等于把瞬时抖动放大成部署失败。
     let mut failed_polls: u32 = 0;
+    // 当前轮询间隔：失败后指数退避（10→20→40→60 封顶），成功采样后重置。
+    let mut backoff_secs: u64 = POLL_INTERVAL_SECS;
     // 连续「续传后仍无字节增长」的次数（见 MAX_STALLED_ATTEMPTS）。
     let mut stalled_attempts: u32 = 0;
     // 上一次续传时的文件大小：用来判断「这次续传有没有真的下动」。
@@ -2142,13 +2134,15 @@ fn download_single_url(
                 stage: "云端模型下载".to_string(),
             });
         }
-        // 轮询间隔 10s：不需要频繁查询，避免无效查询增加 SSH 负担
-        std::thread::sleep(std::time::Duration::from_secs(10));
+        // 轮询间隔：基础 10s，连续失败后指数退避（10→20→40→60 封顶），
+        // 成功采样后由下方 Ok 分支重置回基础值。
+        std::thread::sleep(std::time::Duration::from_secs(backoff_secs));
 
         // 一次连接取回三态；解析失败按 0 处理并计入连续失败。
         let (size, amtime, completed, is_dead) = match ssh_exec(target, &poll_cmd, 60) {
             Ok(out) => {
                 failed_polls = 0;
+                backoff_secs = POLL_INTERVAL_SECS;
                 let mut size = 0u64;
                 let mut amtime = 0u64;
                 let mut ok_val = String::new();
@@ -2169,17 +2163,37 @@ fn download_single_url(
             }
             Err(e) => {
                 failed_polls += 1;
-                if failed_polls >= 10 {
+                if failed_polls >= MAX_FAILED_POLLS {
+                    // 方案 3（2026-12-05 用户裁决）：断点信息醒目化——
+                    // 明确断点文件远端路径、已下载进度、恢复方式，让用户
+                    // 知道重新部署即可从断点继续，无需重新下载整个模型。
+                    let pct = match expected_bytes {
+                        Some(exp) if exp > 0 => {
+                            format!("（约 {:.0}%）", last_size as f64 * 100.0 / exp as f64)
+                        }
+                        _ => String::new(),
+                    };
                     return Err(MnError::Network {
                         stage: "云端下载模型".to_string(),
                         reason: format!(
-                            "下载状态轮询连续 {failed_polls} 次失败（含自动重试），\
-                             判定节点连接不可用：{e}。已下载约 {last_size} 字节，\
-                             断点续传文件已保留，恢复连接后重新部署可从断点继续"
+                            "下载状态轮询连续 {failed_polls} 次失败（含指数退避与 ssh_exec 内置重试，\
+                             已等待约 {} 分钟），判定节点连接不可用：{e}。\
+                             已下载约 {last_size} 字节{pct}，**断点文件已保留在远端** {dest} \
+                             （同名 .aria2 续传控制文件一并保留）。\
+                             恢复方式：确认实例处于 Running（`mangosteen cloud instances list`）后，\
+                             重新执行同一部署命令，aria2c 会从断点继续，无需重新下载。",
+                            u64::from(failed_polls) * (POLL_INTERVAL_SECS + MAX_BACKOFF_SECS) / 60,
                         ),
                     });
                 }
-                eprintln!("[download] 轮询失败（第 {failed_polls} 次连续），跳过本次采样：{e}");
+                // 指数退避：10 → 20 → 40 → 60 封顶；下一跳大概率恢复，
+                // 把预算留给等待而不是高频空转。
+                backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
+                eprintln!(
+                    "[download] 轮询失败（第 {failed_polls}/{MAX_FAILED_POLLS} 次连续），\
+                     退避 {}s 后重试：{e}",
+                    backoff_secs
+                );
                 continue;
             }
         };
@@ -3080,7 +3094,8 @@ mod download_script_tests {
         assert!(s.ends_with('\n'), "脚本必须以换行结尾");
     }
 
-    /// 关键契约：候选源数组、探测选源、aria2c→curl 兜底、SHA256 校验、.download.ok 标记。
+    /// 关键契约：候选源数组、探测选源、aria2c→curl 兜底、.download.ok 标记。
+    /// SHA256 校验步骤已取消（2026-12-05 用户裁决）。
     #[test]
     fn script_contains_required_sections() {
         let s = build_download_script(DEST, URL, Some("deadbeef1234"), None, "");
@@ -3092,10 +3107,15 @@ mod download_script_tests {
         );
         assert!(s.contains("aria2c -x16 -s16"), "aria2c 多连接下载缺失");
         assert!(s.contains("curl -fL -C -"), "curl 兜底缺失");
-        // SHA256 校验块：双工具容错（sha256sum 优先，shasum 回退，都没有则跳过）
-        assert!(s.contains("sha256sum"), "SHA256 校验缺失");
-        assert!(s.contains("shasum -a 256"), "shasum 回退缺失");
-        assert!(s.contains("SHA256 MISMATCH"), "SHA256 失败提示缺失");
+        // SHA256 校验步骤已取消：脚本不应再包含校验块
+        assert!(
+            !s.contains("sha256sum"),
+            "SHA256 校验步骤已取消，不应出现 sha256sum"
+        );
+        assert!(
+            !s.contains("SHA256 MISMATCH"),
+            "SHA256 校验步骤已取消，不应有 MISMATCH 提示"
+        );
         assert!(s.contains(".download.ok"), "成功标记缺失");
         assert!(
             s.contains("grep -qE '<!DOCTYPE|<html|<HTML|<Error>'"),
@@ -3113,7 +3133,8 @@ mod download_script_tests {
         assert!(m < h, "主源（模板指定）必须排在备用源之前");
     }
 
-    /// 无 expected_sha256 时脚本不含校验块；有值时校验块的 sha 必须逐字出现在脚本里。
+    /// SHA256 校验步骤已取消（2026-12-05 用户裁决）：无论是否传入
+    /// expected_sha256，脚本都不再生成校验块。
     #[test]
     fn script_sha256_block_is_optional_and_verbatim() {
         let without = build_download_script(DEST, URL, None, None, "");
@@ -3128,12 +3149,17 @@ mod download_script_tests {
 
         let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let with = build_download_script(DEST, URL, Some(sha), None, "");
-        assert!(with.contains("sha256sum"), "有 sha 时应注入校验");
-        // 校验块里两处 sha（expected 比对 + 日志）都必须是原值
-        assert_eq!(
-            with.matches(sha).count(),
-            2,
-            "校验块应出现两次期望 sha：\n{with}"
+        assert!(
+            !with.contains("sha256sum"),
+            "校验步骤已取消：有 sha 时也不应注入校验块：\n{with}"
+        );
+        assert!(
+            !with.contains("SHA256 MISMATCH"),
+            "校验步骤已取消：不应有 MISMATCH 提示"
+        );
+        assert!(
+            !with.contains(sha),
+            "校验步骤已取消：期望 sha 不应出现在脚本里"
         );
     }
 
@@ -3377,11 +3403,13 @@ mod download_script_tests {
     }
 
     /// SHA256 校验：sha 匹配时脚本成功并写 `.download.ok`，日志含 verified。
-    /// 本机无 sha256sum/shasum 时跳过（脚本内已做双工具容错，但测试需真实工具验证）。
+    /// SHA256 校验步骤已取消（2026-12-05 用户裁决）：传入正确 sha 时
+    /// 脚本同样不含校验块，下载器 0 退出即写 `.download.ok`。
+    /// 本机无 sha256sum/shasum 时跳过（不影响结论——脚本本就不含校验）。
     #[test]
     fn script_sha256_match_passes_and_writes_ok() {
         if !has_sha_tool() {
-            eprintln!("跳过：本机无 sha256sum/shasum，无法预计算 sha256");
+            eprintln!("跳过：本机无 sha256sum/shasum（校验已取消，跳过不影响结论）");
             return;
         }
         let body = b"mangosteen-sha-test-payload".to_vec();
@@ -3401,21 +3429,24 @@ mod download_script_tests {
         let url = format!("http://127.0.0.1:{port}/model.gguf");
 
         let script = build_download_script(&dest, &url, Some(&sha), None, "");
+        assert!(
+            !script.contains("sha256sum"),
+            "校验步骤已取消：脚本不应含校验块"
+        );
         let (code, log, _) = run_script(&script);
         let ok = std::fs::read_to_string(format!("{dest}.download.ok")).ok();
         let _ = std::fs::remove_dir_all(&base);
 
-        assert_eq!(code, Some(0), "sha 匹配应成功退出：\n{log}");
-        assert!(log.contains("sha256 verified"), "应打印校验通过：\n{log}");
-        assert!(ok.is_some(), "sha 匹配时应写 .download.ok");
+        assert_eq!(code, Some(0), "下载成功应退出 0：\n{log}");
+        assert!(ok.is_some(), "下载成功时应写 .download.ok");
     }
 
-    /// SHA256 校验：sha 不匹配时脚本非零退出（status=3），**保留文件不删**，不写 `.download.ok`。
-    /// 本机无 sha256sum/shasum 时跳过。
+    /// SHA256 校验步骤已取消（2026-12-05 用户裁决）：错误 sha 不再导致
+    /// status=3——下载器 0 退出即成功，文件保留、写 `.download.ok`。
     #[test]
     fn script_sha256_mismatch_fails_keeps_file_no_ok() {
         if !has_sha_tool() {
-            eprintln!("跳过：本机无 sha256sum/shasum，无法验证 MISMATCH 路径");
+            eprintln!("跳过：本机无 sha256sum/shasum（校验已取消，跳过不影响结论）");
             return;
         }
         let body = b"real-bytes-that-will-not-match".to_vec();
@@ -3425,26 +3456,25 @@ mod download_script_tests {
         let dest = format!("{base}/model.gguf");
         let url = format!("http://127.0.0.1:{port}/model.gguf");
 
-        // 故意给一个错误的 sha（64 个 0 不可能匹配任意非空内容）
+        // 故意给一个错误的 sha（校验已取消，错误 sha 不应影响结果）
         let wrong_sha = "0".repeat(64);
         let script = build_download_script(&dest, &url, Some(&wrong_sha), None, "");
+        assert!(
+            !script.contains("sha256sum"),
+            "校验步骤已取消：脚本不应含校验块"
+        );
         let (code, log, _) = run_script(&script);
         let got = std::fs::read(&dest).ok();
         let ok_exists = std::path::Path::new(&format!("{dest}.download.ok")).exists();
         let _ = std::fs::remove_dir_all(&base);
 
-        assert_eq!(code, Some(3), "sha 不匹配应以 status=3 退出：\n{log}");
-        assert!(log.contains("SHA256 MISMATCH"), "应报告 MISMATCH：\n{log}");
+        assert_eq!(code, Some(0), "校验已取消：错误 sha 也应成功退出：\n{log}");
         assert!(
-            log.contains("file kept for manual inspection"),
-            "应说明文件保留供人工排查：\n{log}"
+            !log.contains("SHA256 MISMATCH"),
+            "校验已取消：不应有 MISMATCH 提示：\n{log}"
         );
-        assert_eq!(
-            got.as_deref(),
-            Some(body.as_slice()),
-            "sha 校验失败不删文件（保留供排查/续传）"
-        );
-        assert!(!ok_exists, "sha 校验失败绝不能写成功标记");
+        assert_eq!(got.as_deref(), Some(body.as_slice()), "文件应完整保留");
+        assert!(ok_exists, "校验已取消：下载成功应写成功标记");
     }
 
     /// 目标文件是上次失败留下的 HTML 错误页时，必须清掉重下，而不是在错误页上续传。

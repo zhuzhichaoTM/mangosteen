@@ -363,6 +363,15 @@ impl EnginePlugin for StrataEngine {
              pkill -9 -f 'strata_control.runtime' 2>/dev/null || true\n\
              pkill -9 -f 'serve.server' 2>/dev/null || true\n\
              pkill -9 -f 'strata.*launch' 2>/dev/null || true\n\
+             # 2026-12-05 修复：引擎包（613MB）下载中断后组件目录被锁，\n\
+             # 后续 launch 报「The engine could not be installed. Another update\n\
+             # is already running for this component folder」。杀掉残留的引擎\n\
+             # 下载/terminal 进程并清理锁与临时文件，让本次 launch 重新安装引擎。\n\
+             pkill -9 -f 'strata-data' 2>/dev/null || true\n\
+             pkill -9 -f 'strata-bin/strata' 2>/dev/null || true\n\
+             find {wd}/strata-data -name '*.lock' -delete 2>/dev/null || true\n\
+             find {wd}/strata-data -name '*.tmp' -delete 2>/dev/null || true\n\
+             find {wd}/strata-data -name '*.part' -delete 2>/dev/null || true\n\
              rm -rf /home/deploy/.local/state/strata/runtime/* 2>/dev/null || true\n\
              rm -f /home/deploy/.local/state/strata/launch/*.json 2>/dev/null || true\n\
              sleep 1\n\
@@ -555,7 +564,13 @@ impl EnginePlugin for StrataEngine {
     ///
     /// 同时移除 --family/--model（带这两个 flag 会让 Strata 走名字下载
     /// 路径，忽略 --model-path，重新下载 23.8GB）。
-    fn adapt_launch_args(&self, args: &mut Vec<String>, model_path: &str) {
+    ///
+    /// 2026-12-05 用户裁决：`--custom-label <alias>`——`--model-path`
+    /// 模式下 Strata 默认以「文件自身名」作为 /v1/models 的模型 ID（如
+    /// `qwen3.8-flash-next-iq2_xs`），与网关 alias（`qwen3.8-flash-next-125b`）
+    /// 不一致导致 404 model_not_found。alias 存在时追加 --custom-label，
+    /// 让上游模型 ID 与网关/客户端预期一致。alias 为空时不追加（保持引擎默认）。
+    fn adapt_launch_args(&self, args: &mut Vec<String>, model_path: &str, alias: Option<&str>) {
         // --model-path 必须优先于 --family/--model（Strata 同时收到两者时
         // 会走名字下载路径，忽略 --model-path，重新下载 23.8GB）。
         // 2026-11-23 用户裁决：无论 --model-path 是否已存在，都必须移除
@@ -612,6 +627,15 @@ impl EnginePlugin for StrataEngine {
             out.push(dir);
         }
         *args = out;
+        // --custom-label <alias>（2026-12-05 用户裁决）：上游模型 ID 与网关
+        // alias 一致，避免 model_not_found。幂等：已存在不重复追加；空 alias 不追加。
+        let alias = alias.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(alias) = alias {
+            if !args.iter().any(|a| a == "--custom-label") {
+                args.push("--custom-label".into());
+                args.push(alias.to_string());
+            }
+        }
     }
 
     /// Strata 自管存储：预下载文件不存在也允许启动（引擎自行下载）。
@@ -777,5 +801,71 @@ mod tests {
         assert_eq!(caps.default_port, 8080);
         assert!(!caps.supports_tls, "Strata 不支持 TLS（依赖 SSH 隧道）");
         assert_eq!(caps.pid_name, "strata");
+    }
+
+    /// adapt_launch_args：alias 存在时追加 --custom-label（2026-12-05 用户裁决）。
+    #[test]
+    fn adapt_args_appends_custom_label_from_alias() {
+        let e = StrataEngine::new();
+        let mut args = vec![
+            "--family".into(),
+            "qwen".into(),
+            "--model".into(),
+            "iq2_xs".into(),
+        ];
+        e.adapt_launch_args(
+            &mut args,
+            "/home/deploy/mangosteen/models/qwen/iq2_xs/IQ2_XS/model.gguf",
+            Some("qwen3.8-flash-next-125b"),
+        );
+        // --family/--model 被移除
+        assert!(
+            !args.contains(&"--family".to_string()),
+            "应移除 --family：{args:?}"
+        );
+        assert!(
+            !args.contains(&"--model".to_string()),
+            "应移除 --model：{args:?}"
+        );
+        // --model-path 指向目录
+        assert!(
+            args.contains(&"--model-path".to_string()),
+            "应追加 --model-path：{args:?}"
+        );
+        // --custom-label 为 alias
+        let idx = args
+            .iter()
+            .position(|a| a == "--custom-label")
+            .expect("应追加 --custom-label");
+        assert_eq!(args[idx + 1], "qwen3.8-flash-next-125b");
+    }
+
+    /// adapt_launch_args：alias 为空/None 时不追加 --custom-label（保持引擎默认）。
+    #[test]
+    fn adapt_args_skips_custom_label_when_alias_empty() {
+        let e = StrataEngine::new();
+        let mut args = vec![];
+        e.adapt_launch_args(&mut args, "/models/qwen/model.gguf", None);
+        assert!(
+            !args.contains(&"--custom-label".to_string()),
+            "None alias 不应追加：{args:?}"
+        );
+
+        let mut args2 = vec![];
+        e.adapt_launch_args(&mut args2, "/models/qwen/model.gguf", Some("  "));
+        assert!(
+            !args2.contains(&"--custom-label".to_string()),
+            "空 alias 不应追加：{args2:?}"
+        );
+    }
+
+    /// adapt_launch_args 幂等：已存在 --custom-label 时不重复追加。
+    #[test]
+    fn adapt_args_custom_label_idempotent() {
+        let e = StrataEngine::new();
+        let mut args = vec!["--custom-label".into(), "old-name".into()];
+        e.adapt_launch_args(&mut args, "/models/qwen/model.gguf", Some("new-name"));
+        let count = args.iter().filter(|a| *a == "--custom-label").count();
+        assert_eq!(count, 1, "--custom-label 应恰好一次：{args:?}");
     }
 }
