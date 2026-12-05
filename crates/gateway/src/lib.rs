@@ -35,6 +35,11 @@
 pub mod gateway;
 pub mod http;
 
+/// Anthropic (Claude) 兼容协议数据结构。
+pub mod anthropic;
+/// OpenAI / Anthropic 兼容协议数据结构（统一协议适配层，聚合于网关）。
+pub mod openai;
+
 /// 部署超时看门狗（`provisioning` 超时 → failed + 回收节点）。
 pub mod deploywatch;
 pub mod protocol;

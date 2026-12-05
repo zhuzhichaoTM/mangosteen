@@ -49,12 +49,14 @@ pub struct ErrorDetail {
 
 impl ErrorResponse {
     /// 由内部错误构造。网关是唯一调用点，保证错误语义对外统一。
-    pub fn from_mn(e: &crate::MnError) -> Self {
+    pub fn from_mn(e: &mangosteen_core::MnError) -> Self {
         let kind = match e {
-            crate::MnError::BadRequest { .. } => "invalid_request_error",
-            crate::MnError::ModelNotFound { .. } => "invalid_request_error",
-            crate::MnError::AccessDenied { .. } => "permission_error",
-            crate::MnError::Config { .. } | crate::MnError::ConfigIo { .. } => "server_error",
+            mangosteen_core::MnError::BadRequest { .. } => "invalid_request_error",
+            mangosteen_core::MnError::ModelNotFound { .. } => "invalid_request_error",
+            mangosteen_core::MnError::AccessDenied { .. } => "permission_error",
+            mangosteen_core::MnError::Config { .. } | mangosteen_core::MnError::ConfigIo { .. } => {
+                "server_error"
+            }
             _ => "server_error",
         };
         Self {
@@ -721,25 +723,25 @@ mod tests {
 
     #[test]
     fn error_response_maps_statuses() {
-        let e = crate::MnError::bad_request("x");
+        let e = mangosteen_core::MnError::bad_request("x");
         let r = ErrorResponse::from_mn(&e);
         assert_eq!(r.http_status(), 400);
 
-        let e = crate::MnError::ModelNotFound {
+        let e = mangosteen_core::MnError::ModelNotFound {
             path: std::path::PathBuf::from("/m"),
         };
         assert_eq!(ErrorResponse::from_mn(&e).http_status(), 400);
 
         // 本地资源不足属于「暂时无法服务」，语义上应对应 503 而非 500
-        let e = crate::MnError::InsufficientLocalResource { detail: "x".into() };
+        let e = mangosteen_core::MnError::InsufficientLocalResource { detail: "x".into() };
         assert_eq!(ErrorResponse::from_mn(&e).http_status(), 503);
 
         // 无可用云端节点同样是 503
-        let e = crate::MnError::NoViableCandidate { reason: "x".into() };
+        let e = mangosteen_core::MnError::NoViableCandidate { reason: "x".into() };
         assert_eq!(ErrorResponse::from_mn(&e).http_status(), 503);
 
         // 配置类错误是真正的服务端问题
-        let e = crate::MnError::config("a.b", "x");
+        let e = mangosteen_core::MnError::config("a.b", "x");
         assert_eq!(ErrorResponse::from_mn(&e).http_status(), 500);
     }
 

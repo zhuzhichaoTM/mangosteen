@@ -30,11 +30,9 @@
 //! | [`policy`] | 算力执行层·后端节点选择器 | 多维加权打分与排序 |
 //! | [`config`] | 基础能力层·配置管理 | 配置驱动模型（服务商/策略/硬件/存储） |
 //! | [`gguf`] | 基础能力层·模型管理 | GGUF 头部与元数据解析 |
-//! | [`openai`] | 网关层·统一协议适配层 | OpenAI 兼容协议数据结构 |
 //! | [`net`] | 算力执行层·云端网络工具集 | 端口映射、隧道、存储映射描述 |
 //! | [`error`] | 跨层 | 统一错误类型 |
 
-pub mod anthropic;
 pub mod cloud;
 pub mod config;
 pub mod error;
@@ -43,7 +41,6 @@ pub mod gguf;
 pub mod hardware;
 pub mod model;
 pub mod net;
-pub mod openai;
 pub mod plan;
 pub mod policy;
 pub mod privacy;

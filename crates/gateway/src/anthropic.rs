@@ -217,11 +217,11 @@ pub struct AnthropicErrorResponse {
 
 impl AnthropicErrorResponse {
     /// 由内部错误构造。
-    pub fn from_mn(e: &crate::MnError) -> Self {
+    pub fn from_mn(e: &mangosteen_core::MnError) -> Self {
         let kind = match e {
-            crate::MnError::BadRequest { .. } => "invalid_request_error",
-            crate::MnError::ModelNotFound { .. } => "not_found_error",
-            crate::MnError::AccessDenied { .. } => "permission_error",
+            mangosteen_core::MnError::BadRequest { .. } => "invalid_request_error",
+            mangosteen_core::MnError::ModelNotFound { .. } => "not_found_error",
+            mangosteen_core::MnError::AccessDenied { .. } => "permission_error",
             _ => "api_error",
         };
         Self {
