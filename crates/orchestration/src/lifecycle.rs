@@ -428,6 +428,56 @@ impl Orchestrator {
         Some(inst.state)
     }
 
+    /// 卸载前预判远端节点是否仍在运行（2026-12-05 用户裁决）。
+    ///
+    /// 通过云 API（`describe`，非 SSH）查询实例状态：仅当明确返回
+    /// [`InstanceState::Running`] 时返回 `true`。`Stopped`/`Stopping`/
+    /// `Created`/`Destroyed` 等非运行态返回 `false`，调用方据此短路
+    /// 全部远端 SSH 操作（停进程、端口确认、GPU 进程检查、关机），
+    /// 只做本地清理——避免节点已关机时 SSH 烧满 ConnectTimeout 把
+    /// 卸载拖成数十秒假死。
+    ///
+    /// 保守策略：以下情况一律返回 `true`（视为可能仍在运行，走原有
+    /// SSH 流程，不引入新的误判）：
+    /// - 自定义节点（device_id 非空）——云 API 查不到用户自己的机器；
+    /// - `origin` 的 provider/instance_id 为空；
+    /// - 云编排器不可用、driver 未注册、`describe` 查询失败。
+    fn node_is_running(&self, record: &mangosteen_base::state::DeploymentRecord) -> bool {
+        // 自定义节点：云 API 无法判断，保守走 SSH。
+        if record
+            .plan
+            .cloud
+            .as_ref()
+            .and_then(|c| c.device_id.as_deref())
+            .map(|d| !d.trim().is_empty())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        let ComputeOrigin::Cloud {
+            provider,
+            instance_id,
+        } = &record.plan.origin;
+        if provider.trim().is_empty() || instance_id.trim().is_empty() {
+            return true;
+        }
+        let state = self.query_instance_state(record);
+        match state {
+            Some(s) => Self::state_means_running(s),
+            None => true, // 查询失败/无 driver：保守视为运行中，走原有 SSH 流程
+        }
+    }
+
+    /// 云 API 明确返回的实例状态 → 节点是否仍在运行（纯判定，可测）。
+    ///
+    /// 仅 [`InstanceState::Running`] 为 true；`Stopped`/`Stopping`/`Created`/
+    /// `Destroyed`/`Pending`/`Creating`/`Starting` 均为 false（已关闭或未启动，
+    /// 卸载时短路远端 SSH，只做本地清理）。查询失败（`None`）不在此处
+    /// 判定，由调用方按保守策略返回 `true`。
+    fn state_means_running(state: mangosteen_core::cloud::InstanceState) -> bool {
+        matches!(state, mangosteen_core::cloud::InstanceState::Running)
+    }
+
     /// 卸载一个部署：停止推理服务、关隧道、**停止实例**（不销毁）。
     ///
     /// ## 为什么不再销毁实例
@@ -477,45 +527,85 @@ impl Orchestrator {
             );
         }
 
+        // 0.5) 节点状态预判（2026-12-05 用户裁决）：卸载前先用云 API
+        // （describe，非 SSH）判断远端实例是否仍在运行。
+        //
+        // 为什么必须在任何 SSH 之前：节点已关机时，后续每一步 SSH（停进程、
+        // 端口空闲确认、Zhipu AI-smi 查 GPU 进程）都会烧满 ConnectTimeout
+        // （5s × ConnectionAttempts 2，外层 ssh_exec 还有 2 次重试），把
+        // 「卸载一个已关机的部署」拖成数十秒假死（用户实测 stop 卡在
+        // SSH 连接上）。云 API 查询是毫秒级，先判后用即可短路全部远端动作。
+        //
+        // 判定保守：只有云 API 明确返回非 Running（Stopped/Stopping/
+        // Created/Destroyed 等）才短路；查询失败、无 driver、自定义节点
+        // （device_id 非空，云 API 查不到）一律视为「可能仍在运行」，
+        // 走原有 SSH 流程，不引入新的误判。
+        let node_running = self.node_is_running(&record);
+
         // 1) 先停远端推理进程：无论哪种来源，GPU 显存都该释放。
         //    端口与大模型强绑定且全局唯一（2026-12-02 用户裁决）：
         //    统一按 engine_port 精确停止，不再按模型名模糊匹配。
-        if let Some(c) = cloud.as_ref() {
-            match self.device_target_for(c) {
-                Some(target) => {
-                    let workdir = self.config().cloud.remote_workdir.clone();
-                    let port = c.engine_port;
-                    let model_name = {
-                        let p = c.model_path.rsplit('/').next().unwrap_or(&c.model_path);
-                        if p.is_empty() {
-                            None
-                        } else {
-                            Some(p.to_string())
+        //    节点已关机（node_running=false）时跳过：远端无进程可停，
+        //    SSH 必然超时，直接短路。
+        if node_running {
+            if let Some(c) = cloud.as_ref() {
+                match self.device_target_for(c) {
+                    Some(target) => {
+                        let workdir = self.config().cloud.remote_workdir.clone();
+                        let port = c.engine_port;
+                        let model_name = {
+                            let p = c.model_path.rsplit('/').next().unwrap_or(&c.model_path);
+                            if p.is_empty() {
+                                None
+                            } else {
+                                Some(p.to_string())
+                            }
+                        };
+                        // 引擎感知（2026-11-27 下沉）：统一走 EnginePlugin 插件方法
+                        let engine = record
+                            .plan
+                            .cloud
+                            .as_ref()
+                            .map(|c| c.engine.engine)
+                            .unwrap_or_default();
+                        let plugin = mangosteen_engine::builtin_plugin(engine);
+                        let stop_res = plugin
+                            .as_ref()
+                            .map(|p| p.stop_on_port(&target, &workdir, port))
+                            .unwrap_or(Ok(()));
+                        if let Err(e) = stop_res {
+                            // 停止脚本失败不等于进程还在：SSH 抖动（连接层中断、
+                            // 厂商网关限流）可能发生在「已发出 kill、确认命令
+                            // 未返回」的半程。此时按实际状态判定——进程确实
+                            // 不在了就视为停止成功，继续卸载；仍在运行才报错。
+                            // 否则一次网络抖动会把已经成功的卸载误报成失败，
+                            // 而 UI 也随之弹出多余的错误窗口。
+                            let still_running = plugin.as_ref().is_some_and(|p| {
+                                p.is_running(&target, &workdir, port).unwrap_or(false)
+                            });
+                            if still_running {
+                                let engine_name = record
+                                    .plan
+                                    .cloud
+                                    .as_ref()
+                                    .map(|c| c.engine.engine.display_name())
+                                    .or_else(|| Some(engine.display_name()))
+                                    .unwrap_or("未知引擎");
+                                return Err(MnError::Network {
+                                    stage: "卸载（停止模型进程）".to_string(),
+                                    reason: format!(
+                                        "模型 {} 的 {engine_name} 停止失败：{e}",
+                                        model_name.as_deref().unwrap_or("远端端口模型")
+                                    ),
+                                });
+                            }
                         }
-                    };
-                    // 引擎感知（2026-11-27 下沉）：统一走 EnginePlugin 插件方法
-                    let engine = record
-                        .plan
-                        .cloud
-                        .as_ref()
-                        .map(|c| c.engine.engine)
-                        .unwrap_or_default();
-                    let plugin = mangosteen_engine::builtin_plugin(engine);
-                    let stop_res = plugin
-                        .as_ref()
-                        .map(|p| p.stop_on_port(&target, &workdir, port))
-                        .unwrap_or(Ok(()));
-                    if let Err(e) = stop_res {
-                        // 停止脚本失败不等于进程还在：SSH 抖动（连接层中断、
-                        // 厂商网关限流）可能发生在「已发出 kill、确认命令
-                        // 未返回」的半程。此时按实际状态判定——进程确实
-                        // 不在了就视为停止成功，继续卸载；仍在运行才报错。
-                        // 否则一次网络抖动会把已经成功的卸载误报成失败，
-                        // 而 UI 也随之弹出多余的错误窗口。
-                        let still_running = plugin.as_ref().is_some_and(|p| {
+                        // 二次校验同样只作辅助证据：它的 SSH 错误不能推翻
+                        // 主操作的成功结论（详见 stop_service_on_self_hosted）。
+                        let still_running2 = plugin.as_ref().is_some_and(|p| {
                             p.is_running(&target, &workdir, port).unwrap_or(false)
                         });
-                        if still_running {
+                        if still_running2 {
                             let engine_name = record
                                 .plan
                                 .cloud
@@ -523,134 +613,118 @@ impl Orchestrator {
                                 .map(|c| c.engine.engine.display_name())
                                 .or_else(|| Some(engine.display_name()))
                                 .unwrap_or("未知引擎");
-                            return Err(MnError::Network {
-                                stage: "卸载（停止模型进程）".to_string(),
-                                reason: format!(
-                                    "模型 {} 的 {engine_name} 停止失败：{e}",
-                                    model_name.as_deref().unwrap_or("远端端口模型")
-                                ),
-                            });
+                            return Err(MnError::bad_request(format!(
+                                "模型远端端口 {port} 的 {engine_name} 仍在运行，已阻止后续关机"
+                            )));
                         }
+                        // 已停止 / 校验没跑完（网络抖动）：都继续后续流程
                     }
-                    // 二次校验同样只作辅助证据：它的 SSH 错误不能推翻
-                    // 主操作的成功结论（详见 stop_service_on_self_hosted）。
-                    let still_running2 = plugin
-                        .as_ref()
-                        .is_some_and(|p| p.is_running(&target, &workdir, port).unwrap_or(false));
-                    if still_running2 {
-                        let engine_name = record
-                            .plan
-                            .cloud
-                            .as_ref()
-                            .map(|c| c.engine.engine.display_name())
-                            .or_else(|| Some(engine.display_name()))
-                            .unwrap_or("未知引擎");
-                        return Err(MnError::bad_request(format!(
-                            "模型远端端口 {port} 的 {engine_name} 仍在运行，已阻止后续关机"
-                        )));
-                    }
-                    // 已停止 / 校验没跑完（网络抖动）：都继续后续流程
-                }
-                None => {
-                    // 云厂商实例：直接由驱动停止服务（内部走 ssh）。
-                    //
-                    // 方案3：停止后**等待端口确认空闲**，最多 10 秒。停止命令
-                    // 返回成功不代表端口已释放（TIME_WAIT / 进程收尾），直接
-                    // 关机或复用会撞 address in use。查询失败只记录不阻断：
-                    // 它是辅助证据，不是主判据（见 stop_service_on_self_hosted）。
-                    let ComputeOrigin::Cloud {
-                        provider,
-                        instance_id,
-                    } = &record.plan.origin;
-                    if let Some(o) = self.cloud().as_mut() {
-                        if !provider.trim().is_empty() && !instance_id.trim().is_empty() {
-                            let port = record
-                                .plan
-                                .cloud
-                                .as_ref()
-                                .map(|c| c.engine_port)
-                                .unwrap_or(8080);
-                            let engine = record.plan.cloud.as_ref().map(|c| c.engine.engine);
-                            if let Err(e) = o.stop_service_on_port_with_engine(
-                                provider,
-                                instance_id,
-                                port,
-                                engine,
-                            ) {
-                                // 停止命令失败不等于进程还在：SSH 抖动可能发生在
-                                // 「已发出 kill、确认命令未返回」的半程（与上方
-                                // 自建设备路径同一判据）。进程确实不在了就继续
-                                // 卸载，否则一次网络抖动会把成功的卸载误报成失败。
-                                // 2026-11-18 死锁修复：用 o（外层已持锁），
-                                // 不能再调 self.vendor_wait_target（重入死锁）。
-                                let still_running = o
-                                    .service_target(provider, instance_id)
-                                    .ok()
-                                    .map(|wt| {
-                                        let engine_plugin = mangosteen_engine::builtin_plugin(
-                                            engine.unwrap_or_default(),
-                                        );
-                                        engine_plugin.map_or(true, |p| {
-                                            p.is_running(
-                                                &wt,
-                                                &self.config().cloud.remote_workdir,
-                                                port,
-                                            )
-                                            .unwrap_or(true)
+                    None => {
+                        // 云厂商实例：直接由驱动停止服务（内部走 ssh）。
+                        //
+                        // 方案3：停止后**等待端口确认空闲**，最多 10 秒。停止命令
+                        // 返回成功不代表端口已释放（TIME_WAIT / 进程收尾），直接
+                        // 关机或复用会撞 address in use。查询失败只记录不阻断：
+                        // 它是辅助证据，不是主判据（见 stop_service_on_self_hosted）。
+                        let ComputeOrigin::Cloud {
+                            provider,
+                            instance_id,
+                        } = &record.plan.origin;
+                        if let Some(o) = self.cloud().as_mut() {
+                            if !provider.trim().is_empty() && !instance_id.trim().is_empty() {
+                                let port = record
+                                    .plan
+                                    .cloud
+                                    .as_ref()
+                                    .map(|c| c.engine_port)
+                                    .unwrap_or(8080);
+                                let engine = record.plan.cloud.as_ref().map(|c| c.engine.engine);
+                                if let Err(e) = o.stop_service_on_port_with_engine(
+                                    provider,
+                                    instance_id,
+                                    port,
+                                    engine,
+                                ) {
+                                    // 停止命令失败不等于进程还在：SSH 抖动可能发生在
+                                    // 「已发出 kill、确认命令未返回」的半程（与上方
+                                    // 自建设备路径同一判据）。进程确实不在了就继续
+                                    // 卸载，否则一次网络抖动会把成功的卸载误报成失败。
+                                    // 2026-11-18 死锁修复：用 o（外层已持锁），
+                                    // 不能再调 self.vendor_wait_target（重入死锁）。
+                                    let still_running = o
+                                        .service_target(provider, instance_id)
+                                        .ok()
+                                        .map(|wt| {
+                                            let engine_plugin = mangosteen_engine::builtin_plugin(
+                                                engine.unwrap_or_default(),
+                                            );
+                                            engine_plugin.map_or(true, |p| {
+                                                p.is_running(
+                                                    &wt,
+                                                    &self.config().cloud.remote_workdir,
+                                                    port,
+                                                )
+                                                .unwrap_or(true)
+                                            })
                                         })
-                                    })
-                                    .unwrap_or(true);
-                                if still_running {
-                                    return Err(MnError::Network {
-                                        stage: "卸载（停止模型进程）".to_string(),
-                                        reason: format!("模型远端进程停止失败：{e}"),
-                                    });
-                                }
-                                eprintln!("[unload] 停止命令报错但进程已不在，视为停止成功：{e}");
-                            }
-                            // 端口空闲确认轮询（方案3）
-                            // 2026-11-18 死锁修复：直接用 o（外层已持有
-                            // cloud 写锁），不能再调 self.vendor_wait_target
-                            // ——它内部重新 self.cloud() 重入同一把锁 → 死锁。
-                            let wait_target = o.service_target(provider, instance_id).ok();
-                            let deadline = Instant::now() + Duration::from_secs(10);
-                            loop {
-                                let Some(wt) = wait_target.clone() else {
-                                    eprintln!("[unload] 端口空闲确认跳过（无法获取 SSH 目标）");
-                                    break;
-                                };
-                                let engine_plugin =
-                                    mangosteen_engine::builtin_plugin(engine.unwrap_or_default());
-                                match engine_plugin.map(|p| {
-                                    p.is_running(&wt, &self.config().cloud.remote_workdir, port)
-                                }) {
-                                    Some(Ok(false)) => break,
-                                    Some(Ok(true)) if Instant::now() >= deadline => {
-                                        let engine_name =
-                                            engine.unwrap_or_default().display_name().to_string();
+                                        .unwrap_or(true);
+                                    if still_running {
                                         return Err(MnError::Network {
+                                            stage: "卸载（停止模型进程）".to_string(),
+                                            reason: format!("模型远端进程停止失败：{e}"),
+                                        });
+                                    }
+                                    eprintln!(
+                                        "[unload] 停止命令报错但进程已不在，视为停止成功：{e}"
+                                    );
+                                }
+                                // 端口空闲确认轮询（方案3）
+                                // 2026-11-18 死锁修复：直接用 o（外层已持有
+                                // cloud 写锁），不能再调 self.vendor_wait_target
+                                // ——它内部重新 self.cloud() 重入同一把锁 → 死锁。
+                                let wait_target = o.service_target(provider, instance_id).ok();
+                                let deadline = Instant::now() + Duration::from_secs(10);
+                                loop {
+                                    let Some(wt) = wait_target.clone() else {
+                                        eprintln!("[unload] 端口空闲确认跳过（无法获取 SSH 目标）");
+                                        break;
+                                    };
+                                    let engine_plugin = mangosteen_engine::builtin_plugin(
+                                        engine.unwrap_or_default(),
+                                    );
+                                    match engine_plugin.map(|p| {
+                                        p.is_running(&wt, &self.config().cloud.remote_workdir, port)
+                                    }) {
+                                        Some(Ok(false)) => break,
+                                        Some(Ok(true)) if Instant::now() >= deadline => {
+                                            let engine_name = engine
+                                                .unwrap_or_default()
+                                                .display_name()
+                                                .to_string();
+                                            return Err(MnError::Network {
                                             stage: "卸载（停止模型进程）".to_string(),
                                             reason: format!(
                                                 "停止命令已返回，但端口 {port} 10 秒后仍有 {engine_name} 监听"
                                             ),
                                         });
-                                    }
-                                    Some(Ok(true)) => {
-                                        std::thread::sleep(Duration::from_millis(500))
-                                    }
-                                    Some(Err(e)) => {
-                                        // 查询失败不推翻停止成功：网络抖动下的辅助证据
-                                        eprintln!(
+                                        }
+                                        Some(Ok(true)) => {
+                                            std::thread::sleep(Duration::from_millis(500))
+                                        }
+                                        Some(Err(e)) => {
+                                            // 查询失败不推翻停止成功：网络抖动下的辅助证据
+                                            eprintln!(
                                             "[unload] 端口空闲确认跳过（查询失败，不阻断）：{e}"
                                         );
-                                        break;
-                                    }
-                                    None => {
-                                        // 查询失败不推翻停止成功：网络抖动下的辅助证据
-                                        eprintln!(
-                                            "[unload] 端口空闲确认跳过（插件未注册，不阻断）"
-                                        );
-                                        break;
+                                            break;
+                                        }
+                                        None => {
+                                            // 查询失败不推翻停止成功：网络抖动下的辅助证据
+                                            eprintln!(
+                                                "[unload] 端口空闲确认跳过（插件未注册，不阻断）"
+                                            );
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -658,7 +732,7 @@ impl Orchestrator {
                     }
                 }
             }
-        }
+        } // end if node_running（第 1 步：停远端推理进程）
 
         // 2) 关隧道并释放端口预留。
         //
@@ -697,7 +771,9 @@ impl Orchestrator {
             .unwrap_or(false);
         let keep_node = is_custom_device && shared_node;
         let mut stopped_instance = None;
-        if !keep_node {
+        // 节点已关机（node_running=false）时跳过：GPU 进程检查与关机都走
+        // SSH，节点已关时必然超时；且已关机的实例无需再关机。
+        if !keep_node && node_running {
             let ComputeOrigin::Cloud {
                 provider,
                 instance_id,
@@ -1130,24 +1206,35 @@ impl Orchestrator {
                     let engine_port = cloud_ref.map(|c| c.engine_port).unwrap_or(8080);
                     let mut warnings = Vec::new();
 
+                    // 0) 节点状态预判（2026-12-05 用户裁决）：节点已关机时
+                    //    跳过所有远端 SSH（端口占用检查、密文 shred），直接
+                    //    走云 API teardown（关机幂等）+ 本地台账更新。
+                    let node_running = self.node_is_running(&record);
+
                     // 1) 台账检查：同实例是否还有其他部署（提示用）
                     let others = self.other_deployments_on_instance(&provider, instance_id, id);
                     // 2) 端口占用检查（关实例的唯一判据，用户策略）：
                     //    引擎端口 8080/8081 都空闲 → 关实例；
                     //    任一被占 → 实例保留（可能有其他模型在推理）。
                     const ENGINE_PORTS: [u16; 2] = [8080, 8081];
-                    let busy_ports = match self.cloud().as_ref() {
-                        Some(o) => match o.engine_ports_busy(&provider, instance_id, &ENGINE_PORTS)
-                        {
-                            Ok(v) => v,
-                            // SSH 不可达（实例已关机等）：无法探测，
-                            // 视为无占用（已关机的实例上没有监听）。
-                            Err(e) => {
-                                warnings.push(format!("端口占用检查跳过：{e}"));
-                                Vec::new()
+                    let busy_ports = if node_running {
+                        match self.cloud().as_ref() {
+                            Some(o) => {
+                                match o.engine_ports_busy(&provider, instance_id, &ENGINE_PORTS) {
+                                    Ok(v) => v,
+                                    // SSH 不可达（实例已关机等）：无法探测，
+                                    // 视为无占用（已关机的实例上没有监听）。
+                                    Err(e) => {
+                                        warnings.push(format!("端口占用检查跳过：{e}"));
+                                        Vec::new()
+                                    }
+                                }
                             }
-                        },
-                        None => Vec::new(),
+                            None => Vec::new(),
+                        }
+                    } else {
+                        // 节点已关机：不再 SSH 探测端口，视为无占用。
+                        Vec::new()
                     };
 
                     if !busy_ports.is_empty() {
@@ -1214,7 +1301,18 @@ impl Orchestrator {
                     // 显式 destroy 实例时才随磁盘一并清除。
                     // stop_keep_ciphertext=false 时 shred（高安全/合规场景）。
                     let keep_ciphertext = self.config().cloud.stop_keep_ciphertext;
-                    let shred_target = self.vendor_wait_target(&provider, instance_id);
+                    // 节点已关机时跳过 shred：密文与密钥都在远端磁盘，SSH
+                    // 不可达无法销毁；密文随实例磁盘保留（AES-256 加密，
+                    // 密钥文件权限 600），销毁实例时一并清除。
+                    let shred_target = if node_running {
+                        self.vendor_wait_target(&provider, instance_id)
+                    } else {
+                        eprintln!(
+                            "[cloud] ⚠ 部署 {} 节点已关机，密文随实例磁盘保留（销毁实例可彻底清除）",
+                            id
+                        );
+                        None
+                    };
                     if let Some(target) = shred_target {
                         if keep_ciphertext {
                             eprintln!(
@@ -2610,5 +2708,363 @@ mod tests {
         let others =
             filter_other_deployments_on_instance(&records, "compshare", "uhost-1", "dep-a");
         assert!(others.is_empty(), "空实例号不应命中：{others:?}");
+    }
+
+    // ===== 卸载节点状态预判（2026-12-05）：node_is_running 看护测试 =====
+
+    use mangosteen_base::guard::AccessGuard;
+    use mangosteen_base::models::ModelStore;
+    use mangosteen_base::state::StateStore;
+    use mangosteen_core::cloud::{
+        AvailableSpec, DriverCapabilities, DriverRegistry, GpuSpec, Instance, InstanceSpec,
+        InstanceState, NetworkEndpoint, ProviderDriver,
+    };
+    use mangosteen_core::estimate::{Assessment, KvCacheType, Placement, ResourceRequirement};
+    use mangosteen_core::hardware::{HardwareProfile, HostProfile};
+    use mangosteen_core::model::{ModelSpec, Quantization};
+    use mangosteen_core::plan::ComputeOrigin;
+    use mangosteen_core::plan::{CloudPlan, DeploymentPlan, LocalPlan};
+    use mangosteen_core::policy::{NodeSelector, ScoreWeights};
+    use mangosteen_core::MnResult;
+    use mangosteen_engine::LlamaCppEngine;
+    use mangosteen_provider::net::TunnelManager;
+    use mangosteen_provider::orchestrator::{CloudOrchestrator, OrchestratorConfig};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// 云 API 明确状态 → 节点是否仍在运行的纯判定（表驱动）。
+    ///
+    /// 仅 `Running` 为 true（走 SSH 停进程）；其余状态均为 false（已关闭/
+    /// 未启动，卸载时短路远端 SSH，只做本地清理）。
+    #[test]
+    fn state_means_running_only_for_running() {
+        use mangosteen_core::cloud::InstanceState::*;
+        assert!(
+            Orchestrator::state_means_running(Running),
+            "Running 应走 SSH"
+        );
+        for s in [
+            Pending, Creating, Created, Starting, Stopping, Stopped, Destroyed,
+        ] {
+            assert!(
+                !Orchestrator::state_means_running(s),
+                "{s:?} 已关闭/未启动，应短路 SSH"
+            );
+        }
+    }
+
+    /// 可编排的 mock 驱动：describe 返回可配置状态或错误，并记录调用次数。
+    struct MockDriver {
+        name: String,
+        describe_result: Mutex<Option<Result<InstanceState, mangosteen_core::MnError>>>,
+        describe_calls: Arc<AtomicU64>,
+    }
+
+    impl MockDriver {
+        fn new(name: &str, result: Result<InstanceState, mangosteen_core::MnError>) -> Self {
+            Self {
+                name: name.into(),
+                describe_result: Mutex::new(Some(result)),
+                describe_calls: Arc::new(AtomicU64::new(0)),
+            }
+        }
+    }
+
+    fn make_instance(id: &str, state: InstanceState) -> Instance {
+        Instance {
+            id: id.into(),
+            provider: "mock".into(),
+            state,
+            spec: InstanceSpec {
+                gpu: GpuSpec {
+                    model: "RTX 4090".into(),
+                    count: 1,
+                    vram_bytes: 24 << 30,
+                },
+                cpu_cores: 8,
+                memory_bytes: 32 << 30,
+                disk_bytes: 50 << 30,
+                image: "cuda".into(),
+            },
+            network: NetworkEndpoint {
+                ssh_host: Some("1.2.3.4".into()),
+                ssh_port: Some(23),
+                inference_host: None,
+                inference_port: None,
+                public_url: None,
+                ssh_password: None,
+                ssh_login_command: None,
+            },
+            created_at: 0,
+            price: None,
+            display_name: None,
+        }
+    }
+
+    impl ProviderDriver for MockDriver {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn display_name(&self) -> &str {
+            &self.name
+        }
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+        fn list_available_specs(&self) -> MnResult<Vec<AvailableSpec>> {
+            Ok(vec![])
+        }
+        fn create(&self, _spec_id: &str, _name: Option<&str>) -> MnResult<Instance> {
+            unreachable!("create 不应被调用")
+        }
+        fn start(&self, _id: &str) -> MnResult<Instance> {
+            unreachable!("start 不应被调用")
+        }
+        fn stop(&self, _id: &str) -> MnResult<Instance> {
+            unreachable!("stop 不应被调用")
+        }
+        fn destroy(&self, _id: &str) -> MnResult<()> {
+            unreachable!("destroy 不应被调用")
+        }
+        fn describe(&self, id: &str) -> MnResult<Instance> {
+            self.describe_calls.fetch_add(1, Ordering::Relaxed);
+            match self.describe_result.lock().unwrap().take() {
+                Some(Ok(s)) => Ok(make_instance(id, s)),
+                Some(Err(e)) => Err(e),
+                None => Ok(make_instance(id, InstanceState::Running)),
+            }
+        }
+        fn list(&self) -> MnResult<Vec<Instance>> {
+            Ok(vec![])
+        }
+    }
+
+    /// 构造仅关心 node_is_running 的云端部署记录。
+    fn cloud_record(
+        provider: &str,
+        instance_id: &str,
+        device_id: Option<&str>,
+    ) -> mangosteen_base::state::DeploymentRecord {
+        let spec = ModelSpec {
+            name: "qwen".into(),
+            alias: None,
+            params_b: 0.5,
+            quant: Quantization::Q4KM,
+            n_layers: 24,
+            n_heads: 14,
+            n_kv_heads: 2,
+            embedding_dim: 896,
+            vocab_size: 151_936,
+            native_context: 32_768,
+            file_size_bytes: 491_400_032,
+        };
+        let assessment = Assessment {
+            placement: Placement::FullGpu,
+            requirement: ResourceRequirement {
+                weights_bytes: 400 << 20,
+                kv_cache_bytes: 100 << 20,
+                compute_buffer_bytes: 64 << 20,
+                runtime_overhead_bytes: 200 << 20,
+            },
+            context_len: 8192,
+            kv_cache: KvCacheType::F16,
+            quant: Quantization::Q4KM,
+            threads: 4,
+            batch_size: 512,
+            accelerator_budget_bytes: 24 << 30,
+            host_budget_bytes: 48 << 30,
+            warnings: vec![],
+        };
+        let engine = LocalPlan::from_assessment(
+            &spec,
+            "/root/mangosteen/models/qwen.gguf".to_string(),
+            &assessment,
+            8080,
+        );
+        let plan = DeploymentPlan {
+            id: "dep-test".into(),
+            model: spec,
+            origin: ComputeOrigin::Cloud {
+                provider: provider.to_string(),
+                instance_id: instance_id.to_string(),
+            },
+            cloud: Some(CloudPlan {
+                provider: provider.to_string(),
+                gpu_model: "RTX 4090".to_string(),
+                gpu_count: 1,
+                vram_bytes_per_gpu: 24 << 30,
+                cpu_cores: 8,
+                memory_bytes: 32 << 30,
+                disk_bytes: 50 << 30,
+                image: "cuda128".to_string(),
+                model_path: "/root/mangosteen/models/qwen.gguf".to_string(),
+                engine_port: 8080,
+                mmproj_path: None,
+                draft_model_path: None,
+                api_key: None,
+                auxiliary_downloads: Vec::new(),
+                local_port: 0,
+                engine,
+                max_price_per_hour: None,
+                download_url: Some("https://example.com/qwen.gguf".to_string()),
+                download_bytes: Some(491_400_032),
+                download_sha256: None,
+                tls: false,
+                tls_cert_path: None,
+                remote_model: None,
+                node_ip: None,
+                requested_spec_id: None,
+                requested_gpu_model: None,
+                node_ssh_port: None,
+                node_ssh_user: None,
+                device_id: device_id.map(|d| d.to_string()),
+                reuse_instance_id: None,
+                reuse_provider: None,
+                search_candidates: None,
+                engine_name: None,
+                engine_download_url: None,
+            }),
+            assessment,
+            created_at: 1_700_000_000,
+            fallback_trail: vec![],
+        };
+        let mut r = mangosteen_base::state::DeploymentRecord::from_plan(plan);
+        r.status = DeploymentStatus::Ready;
+        r.updated_at = 1_700_000_000;
+        r
+    }
+
+    /// 构造带 mock 驱动的编排器（临时台账，不触真实文件系统业务路径）。
+    ///
+    /// 返回 `(编排器, describe 调用计数)`：driver 已 move 进 registry，
+    /// 用 Arc 共享计数句柄供断言。
+    fn test_orchestrator(driver: MockDriver) -> (Orchestrator, Arc<AtomicU64>) {
+        let calls = driver.calls_handle();
+        let config: mangosteen_core::config::Config = serde_json::from_str("{}").unwrap();
+        let assessor = crate::assess::Assessor::new(HardwareProfile {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            host: HostProfile {
+                total_memory_bytes: 48 << 30,
+                available_memory_bytes: 32 << 30,
+                physical_cores: 8,
+                logical_cores: 16,
+                cpu_model: "test".into(),
+            },
+            accelerators: vec![],
+        });
+        let engine = LlamaCppEngine::new(None, vec![], None);
+        let mut reg = DriverRegistry::new();
+        reg.register(Box::new(driver));
+        let selector = NodeSelector::with_weights(ScoreWeights::default()).unwrap();
+        let tunnels = TunnelManager::new(30500, 30510, "/nonexistent/ssh", None).unwrap();
+        let cloud = CloudOrchestrator::new(reg, selector, tunnels, OrchestratorConfig::default());
+        let tmp = std::env::temp_dir().join(format!(
+            "mangosteen-node-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let state = StateStore::new(tmp.join("state.json"));
+        let models = ModelStore::new(
+            tmp.join("models.json"),
+            AccessGuard::new(vec![], u64::MAX),
+            false,
+        );
+        let orch = Orchestrator::new(config, assessor, engine, Some(cloud), state, models).unwrap();
+        (orch, calls)
+    }
+
+    impl MockDriver {
+        /// describe 调用计数的共享句柄（driver move 后仍可读）。
+        fn calls_handle(&self) -> Arc<AtomicU64> {
+            self.describe_calls.clone()
+        }
+    }
+
+    /// 实例 Running：node_is_running=true（走 SSH 停进程），describe 被调用。
+    #[test]
+    fn node_running_true_for_running_instance() {
+        let driver = MockDriver::new("mock", Ok(InstanceState::Running));
+        let (orch, calls) = test_orchestrator(driver);
+        let rec = cloud_record("mock", "i-1", None);
+        assert!(orch.node_is_running(&rec), "Running 应走 SSH");
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "describe 应被调用一次");
+    }
+
+    /// 实例 Stopped：node_is_running=false（短路 SSH），describe 被调用。
+    #[test]
+    fn node_not_running_for_stopped_instance() {
+        let driver = MockDriver::new("mock", Ok(InstanceState::Stopped));
+        let (orch, calls) = test_orchestrator(driver);
+        let rec = cloud_record("mock", "i-1", None);
+        assert!(!orch.node_is_running(&rec), "Stopped 应短路 SSH");
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "describe 应被调用一次");
+    }
+
+    /// describe 查询失败：保守 true（走 SSH，由原有错误处理兜底）。
+    #[test]
+    fn node_running_true_when_describe_fails() {
+        let driver = MockDriver::new(
+            "mock",
+            Err(mangosteen_core::MnError::Provider {
+                provider: "mock".into(),
+                code: "boom".into(),
+                message: "查询失败".into(),
+            }),
+        );
+        let (orch, _drv) = test_orchestrator(driver);
+        let rec = cloud_record("mock", "i-1", None);
+        assert!(orch.node_is_running(&rec), "查询失败应保守视为运行中");
+    }
+
+    /// driver 未注册：保守 true（走 SSH）。
+    #[test]
+    fn node_running_true_when_driver_missing() {
+        let driver = MockDriver::new("other", Ok(InstanceState::Stopped));
+        let (orch, _drv) = test_orchestrator(driver);
+        let rec = cloud_record("mock", "i-1", None);
+        assert!(orch.node_is_running(&rec), "无 driver 应保守视为运行中");
+    }
+
+    /// 自定义节点（device_id 非空）：保守 true，且不调用 describe。
+    #[test]
+    fn node_running_true_for_custom_device_without_describe() {
+        let driver = MockDriver::new("mock", Ok(InstanceState::Stopped));
+        let (orch, calls) = test_orchestrator(driver);
+        let rec = cloud_record("mock", "i-1", Some("dev-1"));
+        assert!(orch.node_is_running(&rec), "自定义节点应保守视为运行中");
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            0,
+            "自定义节点不应调用 describe"
+        );
+    }
+
+    /// provider 为空：保守 true，且不调用 describe。
+    #[test]
+    fn node_running_true_when_provider_empty() {
+        let driver = MockDriver::new("mock", Ok(InstanceState::Stopped));
+        let (orch, calls) = test_orchestrator(driver);
+        let rec = cloud_record("", "i-1", None);
+        assert!(orch.node_is_running(&rec), "provider 空应保守视为运行中");
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            0,
+            "provider 空不应调用 describe"
+        );
+    }
+
+    /// instance_id 为空：保守 true，且不调用 describe。
+    #[test]
+    fn node_running_true_when_instance_id_empty() {
+        let driver = MockDriver::new("mock", Ok(InstanceState::Stopped));
+        let (orch, calls) = test_orchestrator(driver);
+        let rec = cloud_record("mock", "", None);
+        assert!(orch.node_is_running(&rec), "instance_id 空应保守视为运行中");
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            0,
+            "instance_id 空不应调用 describe"
+        );
     }
 }

@@ -10,8 +10,15 @@
 //! | `workbuddy` | 写入 WorkBuddy 自定义模型配置（`~/.workbuddy/models.json`） |
 //! | `claude` | 写入 Claude Code 环境变量（`~/.claude/settings.json` 的 `env` 块） |
 //!
-//! 流水线：装载配置 → 探测本机网关 `/v1/models`（默认写入**全部**模型）→
-//! 读/合并/备份/写入目标配置 → 输出后续步骤指引。
+//! 流水线：装载配置 → 读取部署台账，筛出**部署成功（Ready）且运行中（Active）**的模型
+//! → 读/合并/备份/写入目标配置 → 输出后续步骤指引。
+//!
+//! ## 为什么只连 Ready + Active 模型
+//!
+//! 网关的 `GET /v1/models` 会列出**全部已下载模型**（含 stopped / failed 的历史部署），
+//! 若直接取用，会把未运行的模型写进 Claude Code / WorkBuddy 配置——表现为
+//! 「连接成功，但一发消息就报模型不可用」。因此 connect 只信任部署台账：
+//! 仅 `status == Ready && run_status == Active` 的部署才可连接。
 //!
 //! ## WorkBuddy models.json 真实结构
 //!
@@ -20,24 +27,22 @@
 //! 可能带 `reasoning` / `maxInputTokens` 等可选字段）。
 //!
 //! ## 安全边界
-//! * 探测只针对 `127.0.0.1` 回环网关（经 `mangosteen_platform::process::http_get_local`，
-//!   源码不出现 `TcpStream::connect`，C1 架构约束自动满足）；
+//! * 模型来源只读本地部署台账（`Gateway::status`），不触网、不依赖网关进程是否在跑；
 //! * models.json 写前自动备份（`models.json.bak-<ts>`），0600 原子写；
 //! * 既有文件解析失败/结构不符时默认中止，`--force` 才覆盖（且先备份）。
 
 use std::path::{Path, PathBuf};
 
+use mangosteen_base::state::{DeploymentStatus, RunStatus};
 use mangosteen_core::{MnError, MnResult};
+use mangosteen_gateway::{ActiveDeployment, Gateway};
 
 use crate::cli::Args;
 use crate::commands::{build_gateway, reject_unknown_options};
 use crate::output;
 
 /// 允许的选项（--json / --quiet 为全局开关，由 reject_unknown_options 放行）。
-const ALLOWED: &[&str] = &["force", "print"];
-
-/// `--print` 且网关探测失败时的占位模型名（仅用于离线预览格式）。
-const DEFAULT_MODEL: &str = "qwen3.6-35b-a3b";
+const ALLOWED: &[&str] = &["force", "print", "model"];
 
 /// 入口。
 pub fn run(args: Args) -> MnResult<i32> {
@@ -67,9 +72,10 @@ fn run_agent(args: Args) -> MnResult<i32> {
     }
 }
 
-/// `connect agent workbuddy`：探测网关并写入 WorkBuddy models.json。
+/// `connect agent workbuddy`：把**部署成功（Ready）且运行中（Active）**的模型
+/// 写入 WorkBuddy models.json。
 ///
-/// 默认把网关 `/v1/models` 返回的**全部模型**写入（不提供模型选择选项）。
+/// 默认写入全部可连接模型；`--model <id>` 只写指定模型（必须是 Ready + Active）。
 fn connect_workbuddy(args: Args) -> MnResult<i32> {
     let gw = build_gateway(&args)?;
     let port = gw.config().gateway.port;
@@ -84,17 +90,13 @@ fn connect_workbuddy(args: Args) -> MnResult<i32> {
 
     let dry_run = args.has("print");
 
-    // 模型列表：探测网关，全部写入；--print 探测失败时退回占位模型名（离线预览）
-    let model_ids: Vec<String> = match probe_gateway_models(port, &key) {
-        Ok(ids) => ids,
-        Err(e) if dry_run => {
-            output::print_warning(&format!(
-                "探测网关失败（{e}），--print 预览使用占位模型名 {DEFAULT_MODEL}"
-            ));
-            vec![DEFAULT_MODEL.to_string()]
-        }
-        Err(e) => return Err(e),
-    };
+    // 模型来源：只取「部署成功（Ready）且运行中（Active）」的部署，
+    // 不再用 /v1/models（它会混入 stopped/failed 的历史模型）。
+    let connectable = connectable_models(&gw)?;
+    let model_ids = select_models(&connectable, args.get("model"))?;
+    if model_ids.is_empty() {
+        return Err(no_connectable_error());
+    }
 
     let path =
         mangosteen_platform::paths::workbuddy_models_file(&mangosteen_platform::paths::real_env);
@@ -143,11 +145,12 @@ fn connect_workbuddy(args: Args) -> MnResult<i32> {
     Ok(0)
 }
 
-/// `connect agent claude`：探测网关并写入 Claude Code 配置（`~/.claude/settings.json`）。
+/// `connect agent claude`：把**部署成功（Ready）且运行中（Active）**的模型
+/// 写入 Claude Code 配置（`~/.claude/settings.json`）。
 ///
 /// Claude Code 通过 `env` 块读取 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` /
 /// `ANTHROPIC_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL`。单模型网关下主模型与
-/// 小模型都取 `/v1/models` 的第一个。
+/// 小模型都取同一个可连接模型；多模型时用 `--model <id>` 指定。
 fn connect_claude(args: Args) -> MnResult<i32> {
     let gw = build_gateway(&args)?;
     let port = gw.config().gateway.port;
@@ -162,45 +165,15 @@ fn connect_claude(args: Args) -> MnResult<i32> {
 
     let dry_run = args.has("print");
 
-    // 模型列表：探测网关；--print 探测失败时退回占位模型名（离线预览）
-    let model_ids: Vec<String> = match probe_gateway_models(port, &key) {
-        Ok(ids) => ids,
-        Err(e) if dry_run => {
-            output::print_warning(&format!(
-                "探测网关失败（{e}），--print 预览使用占位模型名 {DEFAULT_MODEL}"
-            ));
-            vec![DEFAULT_MODEL.to_string()]
-        }
-        Err(e) => return Err(e),
-    };
-    let model = model_ids
-        .first()
-        .cloned()
-        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
-
-    // 2026-12-05 用户裁决：connect 写入的模型必须处于 **Active 运行状态**，
-    // 确保 Claude Code 连接后立即可用；未 Active 时拒绝写入并给出可操作的
-    // 指引（先启动服务再连接）。--print 离线预览跳过校验。
-    if !dry_run {
-        let active = gw.status()?;
-        match active.active.iter().find(|a| a.model == model) {
-            Some(a) if a.run_status == mangosteen_base::state::RunStatus::Active => {}
-            Some(a) => {
-                return Err(MnError::bad_request(format!(
-                    "模型 {model} 当前未处于 Active 运行状态（run_status={}），\
-                     请先执行 `mangosteen start-service {}` 启动后再连接",
-                    a.run_status.as_str(),
-                    a.id
-                )));
-            }
-            None => {
-                return Err(MnError::bad_request(format!(
-                    "模型 {model} 不在活跃部署列表中（可能未部署或已停止），\
-                     请先执行 `mangosteen deploy {model}` 部署并启动"
-                )));
-            }
-        }
+    // 模型来源：只取「部署成功（Ready）且运行中（Active）」的部署，
+    // 不再用 /v1/models（它会混入 stopped/failed 的历史模型）。
+    let connectable = connectable_models(&gw)?;
+    let mut model_ids = select_models(&connectable, args.get("model"))?;
+    if model_ids.is_empty() {
+        return Err(no_connectable_error());
     }
+    // Claude Code 单模型：取第一个可连接模型（--model 已收敛为唯一）。
+    let model = model_ids.remove(0);
 
     let path =
         mangosteen_platform::paths::claude_settings_file(&mangosteen_platform::paths::real_env);
@@ -245,44 +218,58 @@ fn connect_claude(args: Args) -> MnResult<i32> {
     Ok(0)
 }
 
-/// 探测本地网关 `/v1/models`，返回模型 ID 列表。
+/// 读取部署台账，返回**可连接**的部署（`status == Ready && run_status == Active`）。
 ///
-/// 连接失败 / 非 200 / 列表为空均视为「网关未就绪」，给出可操作的指引。
-fn probe_gateway_models(port: u16, key: &str) -> MnResult<Vec<String>> {
-    let (status, body) = mangosteen_platform::process::http_get_local(
-        "127.0.0.1",
-        port,
-        "/v1/models",
-        key,
-        std::time::Duration::from_secs(3),
-        4 * 1024 * 1024,
+/// 这是 connect 的唯一模型来源：只读本地台账，不触网、不依赖网关进程是否在跑。
+fn connectable_models(gw: &Gateway) -> MnResult<Vec<ActiveDeployment>> {
+    Ok(filter_connectable(gw.status()?.active))
+}
+
+/// 从活跃部署列表中筛出「Ready + Active」的可连接部署（纯函数，便于单测）。
+fn filter_connectable(active: Vec<ActiveDeployment>) -> Vec<ActiveDeployment> {
+    active
+        .into_iter()
+        .filter(|a| a.status == DeploymentStatus::Ready && a.run_status == RunStatus::Active)
+        .collect()
+}
+
+/// 从可连接部署中解析要写入的模型 ID 列表（纯函数，便于单测）。
+///
+/// - `want` 为 `None` / 空串：返回全部可连接模型 ID；
+/// - `want` 指定：精确匹配 `model`，或去量化后缀（`:` 前段）宽松匹配；
+///   未命中返回错误，并列出当前可连接模型。
+fn select_models(connectable: &[ActiveDeployment], want: Option<&str>) -> MnResult<Vec<String>> {
+    let want = want.map(str::trim).filter(|s| !s.is_empty());
+    let Some(want) = want else {
+        return Ok(connectable.iter().map(|a| a.model.clone()).collect());
+    };
+    let hit = connectable
+        .iter()
+        .find(|a| a.model == want || a.model.split(':').next() == Some(want));
+    match hit {
+        Some(a) => Ok(vec![a.model.clone()]),
+        None => {
+            let running: Vec<&str> = connectable.iter().map(|a| a.model.as_str()).collect();
+            Err(MnError::bad_request(format!(
+                "模型 `{want}` 未部署成功或未运行，无法连接。\n\
+                 当前可连接（Ready + Active）：{}",
+                if running.is_empty() {
+                    "（无）".to_string()
+                } else {
+                    running.join(", ")
+                }
+            )))
+        }
+    }
+}
+
+/// 没有任何可连接模型时的错误（部署成功 + 运行 active 缺一不可）。
+fn no_connectable_error() -> MnError {
+    MnError::bad_request(
+        "没有可连接的模型：未找到部署成功（ready）且运行中（active）的部署。\n\
+         请先执行 `mangosteen deploy <模型>` 部署并等待就绪后再连接"
+            .to_string(),
     )
-    .ok_or_else(|| MnError::Network {
-        stage: "探测本地网关".to_string(),
-        reason: format!("无法连接 127.0.0.1:{port}。请先执行 `mangosteen ui start`"),
-    })?;
-    if status != 200 {
-        return Err(MnError::Network {
-            stage: "探测本地网关".to_string(),
-            reason: format!("HTTP {status}（鉴权失败时检查 gateway.key）"),
-        });
-    }
-    let v: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|e| MnError::bad_request(format!("网关响应不是合法 JSON：{e}")))?;
-    let ids: Vec<String> = v["data"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| m["id"].as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    if ids.is_empty() {
-        return Err(MnError::bad_request(
-            "网关 /v1/models 为空：先部署一个模型再连接",
-        ));
-    }
-    Ok(ids)
 }
 
 /// 写入结果。
@@ -521,6 +508,7 @@ fn print_connect_help() {
     println!("mangosteen connect <类型> <目标> [选项]");
     println!();
     println!("把本机已就绪的 Mangosteen 网关接入外部 AI 客户端（OpenAI 兼容协议）。");
+    println!("仅连接「部署成功（ready）且运行中（active）」的模型，未运行的模型不会写入。");
     println!();
     println!("{}", output::bold("类型与目标"));
     println!("  {:<w$}  连接 AI 客户端", "agent <目标>", w = 14);
@@ -541,9 +529,10 @@ fn print_connect_help() {
         "--force",
         w = 14
     );
+    println!("  {:<w$}  只打印将写入的 JSON，不落盘", "--print", w = 14);
     println!(
-        "  {:<w$}  只打印将写入的 JSON，不落盘（网关不可达时用占位模型名）",
-        "--print",
+        "  {:<w$}  只连接指定模型（必须是 Ready + Active）",
+        "--model <id>",
         w = 14
     );
     println!();
@@ -808,5 +797,110 @@ mod tests {
         assert!(e.to_string().contains("对象"), "got {e}");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /* ---- 可连接模型筛选（Ready + Active）与选择（--model） ---- */
+
+    /// 构造一条只关心筛选字段字段的活跃部署。
+    fn dep(id: &str, model: &str, status: DeploymentStatus, run: RunStatus) -> ActiveDeployment {
+        ActiveDeployment {
+            id: id.to_string(),
+            model: model.to_string(),
+            origin: mangosteen_core::plan::ComputeOrigin::Cloud {
+                provider: "compshare".to_string(),
+                instance_id: id.to_string(),
+            },
+            status,
+            ready: run == RunStatus::Active,
+            run_status: run,
+            port: Some(11435),
+            remote_port: Some(8080),
+            tls: false,
+            api_key: None,
+        }
+    }
+
+    #[test]
+    fn filter_connectable_keeps_only_ready_active() {
+        // 复刻用户现场：仅 qwen2.5-0.5b 是 Ready + Active，其余为 stopped/failed/未运行。
+        let active = vec![
+            dep(
+                "dep-1a24663c2f0000-qwen2.5-0.5b",
+                "qwen2.5-0.5b",
+                DeploymentStatus::Ready,
+                RunStatus::Active,
+            ),
+            dep(
+                "dep-1a243b89b9b000",
+                "qwen3.8-27b-uncensored",
+                DeploymentStatus::Stopped,
+                RunStatus::Unactive,
+            ),
+            dep(
+                "dep-1a246631eba000",
+                "qwen3.8-flash-next-125b",
+                DeploymentStatus::Failed,
+                RunStatus::Unactive,
+            ),
+            // Ready 但未运行（服务已停）→ 不可连接
+            dep(
+                "dep-ready-unactive",
+                "qwen3.6-35b-a3b",
+                DeploymentStatus::Ready,
+                RunStatus::Unactive,
+            ),
+            // 运行中但尚未就绪（provisioning）→ 不可连接
+            dep(
+                "dep-provisioning",
+                "qwen-provisioning",
+                DeploymentStatus::Provisioning,
+                RunStatus::Active,
+            ),
+        ];
+        let connectable = filter_connectable(active);
+        let got: Vec<&str> = connectable.iter().map(|a| a.model.as_str()).collect();
+        assert_eq!(
+            got,
+            vec!["qwen2.5-0.5b"],
+            "只有 Ready + Active 的部署才可连接"
+        );
+    }
+
+    #[test]
+    fn select_models_returns_all_when_no_filter() {
+        let connectable = vec![
+            dep("d1", "m1", DeploymentStatus::Ready, RunStatus::Active),
+            dep("d2", "m2", DeploymentStatus::Ready, RunStatus::Active),
+        ];
+        let ids = select_models(&connectable, None).unwrap();
+        assert_eq!(ids, vec!["m1".to_string(), "m2".to_string()]);
+    }
+
+    #[test]
+    fn select_models_exact_and_loose_match() {
+        let connectable = vec![dep(
+            "d1",
+            "qwen2.5-0.5b:q4_k_m",
+            DeploymentStatus::Ready,
+            RunStatus::Active,
+        )];
+        // 精确匹配
+        assert_eq!(
+            select_models(&connectable, Some("qwen2.5-0.5b:q4_k_m")).unwrap(),
+            vec!["qwen2.5-0.5b:q4_k_m".to_string()]
+        );
+        // 去量化后缀宽松匹配
+        assert_eq!(
+            select_models(&connectable, Some("qwen2.5-0.5b")).unwrap(),
+            vec!["qwen2.5-0.5b:q4_k_m".to_string()]
+        );
+    }
+
+    #[test]
+    fn select_models_unknown_errors_and_lists_running() {
+        let connectable = vec![dep("d1", "m1", DeploymentStatus::Ready, RunStatus::Active)];
+        let e = select_models(&connectable, Some("nope")).unwrap_err();
+        assert!(e.to_string().contains("nope"), "got {e}");
+        assert!(e.to_string().contains("m1"), "应列出当前可连接模型：{e}");
     }
 }

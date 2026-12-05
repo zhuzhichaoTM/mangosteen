@@ -1226,6 +1226,7 @@ mangosteen connect agent workbuddy        # 一键接入 WorkBuddy
 mangosteen connect agent workbuddy --print   # 只打印将写入的 JSON，不落盘
 mangosteen connect agent workbuddy --json    # 机器可读输出
 mangosteen connect agent claude           # 一键接入 Claude Code
+mangosteen connect agent claude --model qwen2.5-0.5b   # 多模型时指定要连接的模型
 ```
 
 **执行结果：**
@@ -1244,7 +1245,8 @@ mangosteen connect agent claude           # 一键接入 Claude Code
 
 **行为说明：**
 
-- 探测网关 `/v1/models`，把**全部在线模型**写入 WorkBuddy 配置（`~/.workbuddy/models.json`）；
+- 只把**部署成功（ready）且运行中（active）**的模型写入 WorkBuddy 配置（`~/.workbuddy/models.json`）；stopped / failed 的历史部署不会写入，避免「连接成功但一发消息就报模型不可用」；
+- 模型来源为本地部署台账（`mangosteen status` 的活跃部署），不依赖网关进程是否在运行；
 - 写前自动备份（`models.json.bak-<时间戳>`），0600 权限原子写；
 - 已有条目（vendor + url 匹配）时原地更新，不重复添加；
 - 既有文件解析失败/结构不符时默认中止，`--force` 备份后重建。
@@ -1253,7 +1255,8 @@ mangosteen connect agent claude           # 一键接入 Claude Code
 
 | 选项 | 说明 |
 |------|------|
-| `--print` | 只打印将写入的 JSON，不落盘（网关不可达时用占位模型名） |
+| `--print` | 只打印将写入的 JSON，不落盘 |
+| `--model <id>` | 只连接指定模型（必须是 ready + active） |
 | `--force` | 覆盖无法解析的既有 models.json（先备份） |
 | `--json` | 以 JSON 输出 |
 | `--quiet` | 抑制 banner |
@@ -1286,6 +1289,7 @@ mangosteen connect agent claude --force   # 覆盖无法解析的 settings.json�
 
 **行为说明：**
 
+- 只连接**部署成功（ready）且运行中（active）**的模型；多模型时用 `--model <id>` 指定，未指定则取第一个可连接模型；
 - `ANTHROPIC_BASE_URL` 为裸 origin（不带 `/v1`），Claude Code 自行拼接 `/v1/messages`；
 - 只改 `env` 块 4 个键，`permissions` / `apiKeyHelper` 等其它设置原样保留；
 - 写前自动备份（`settings.json.bak-<时间戳>`），0600 权限原子写；

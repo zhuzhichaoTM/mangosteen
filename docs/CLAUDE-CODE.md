@@ -10,7 +10,7 @@
 | 项目 | 说明 |
 |------|------|
 | 网关入口 | `http://127.0.0.1:11516`（Anthropic 兼容端点 `/v1/messages`） |
-| 在线模型 | 由 `GET /v1/models` 返回，`connect` 默认取第一个作为主模型 |
+| 在线模型 | `connect` 只取**部署成功且运行中（ready + active）**的模型；多模型时用 `--model <id>` 指定，未指定则取第一个可连接模型 |
 | API Key | `~/Library/Application Support/mangosteen/gateway.key`（macOS）/ `%APPDATA%\mangosteen\gateway.key`（Windows）/ `~/.config/mangosteen/gateway.key`（Linux） |
 | 鉴权方式 | `x-api-key: <key>` 或 `Authorization: Bearer <key>`（Claude Code 默认发 `x-api-key`） |
 | 工具调用 | ✅ 支持 OpenAI `tools` 参数的完整互转（Bash/Read/Write/Edit/Glob/Grep 等） |
@@ -56,7 +56,7 @@ mangosteen connect agent claude
 
 命令自动完成：
 
-1. 探测本地网关 `/v1/models`，取第一个模型作为主模型；
+1. 从部署台账取**部署成功且运行中（ready + active）**的模型作为主模型（多模型时用 `--model <id>` 指定）；
 2. 把 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_MODEL` /
    `ANTHROPIC_SMALL_FAST_MODEL` 写入 `~/.claude/settings.json` 的 `env` 块；
 3. 写前自动备份（`settings.json.bak-<时间戳>`），0600 原子写；
@@ -66,7 +66,8 @@ mangosteen connect agent claude
 
 | 选项 | 作用 |
 |------|------|
-| `--print` | 只打印将写入的 JSON，不落盘（网关不可达时用占位模型名） |
+| `--print` | 只打印将写入的 JSON，不落盘 |
+| `--model <id>` | 只连接指定模型（必须是 ready + active） |
 | `--force` | 既有 settings.json 解析失败/顶层非对象时，备份后重建 |
 | `--json` | 机器可读输出 |
 | `--quiet` | 抑制 banner |
