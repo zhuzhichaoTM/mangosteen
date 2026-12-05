@@ -51,11 +51,14 @@ pub enum ContentBlock {
         name: String,
         input: serde_json::Value,
     },
-    /// 工具结果块
+    /// 工具结果块。content 可为字符串或块数组（text/image）；
+    /// is_error 标记工具执行失败。
     #[serde(rename = "tool_result")]
     ToolResult {
         tool_use_id: String,
-        content: String,
+        content: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_error: Option<bool>,
     },
 }
 

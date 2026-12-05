@@ -330,7 +330,7 @@ pub fn normalize_anthropic_to_openai(
     req: &mangosteen_core::anthropic::MessagesRequest,
     target: &BackendTarget,
 ) -> MnResult<mangosteen_core::openai::ChatRequest> {
-    use mangosteen_core::anthropic::{AnthropicRole, ContentBlock};
+    use mangosteen_core::anthropic::AnthropicRole;
     use mangosteen_core::openai::{
         ChatMessage, ChatRequest, Role, SamplingParams, ToolCall, ToolCallFunction,
     };
@@ -355,47 +355,112 @@ pub fn normalize_anthropic_to_openai(
             serde_json::Value::String(s) => {
                 messages.push(ChatMessage {
                     role,
-                    content: s.clone(),
+                    content: serde_json::Value::String(s.clone()),
                     tool_call_id: None,
                     tool_calls: None,
                 });
             }
             serde_json::Value::Array(blocks) => {
                 let mut text = String::new();
+                let mut images: Vec<serde_json::Value> = Vec::new();
                 let mut tool_calls: Vec<ToolCall> = Vec::new();
-                let mut tool_results: Vec<(String, String)> = Vec::new();
+                let mut tool_results: Vec<(String, serde_json::Value, bool)> = Vec::new();
                 for b in blocks {
-                    match serde_json::from_value::<ContentBlock>(b.clone()) {
-                        Ok(ContentBlock::Text { text: t }) => {
-                            if !text.is_empty() {
-                                text.push('\n');
+                    match b.get("type").and_then(|t| t.as_str()) {
+                        Some("text") => {
+                            if let Some(t) = b.get("text").and_then(|x| x.as_str()) {
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                text.push_str(t);
                             }
-                            text.push_str(&t);
                         }
-                        Ok(ContentBlock::ToolUse { id, name, input }) => {
+                        // Anthropic image → OpenAI image_url（base64 转 data URL，
+                        // url 直通），端到端多模态（llama.cpp mmproj）。
+                        Some("image") => {
+                            if let Some(src) = b.get("source") {
+                                let url = match src.get("type").and_then(|x| x.as_str()) {
+                                    Some("base64") => {
+                                        let media = src
+                                            .get("media_type")
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or("image/png");
+                                        let data =
+                                            src.get("data").and_then(|x| x.as_str()).unwrap_or("");
+                                        format!("data:{};base64,{}", media, data)
+                                    }
+                                    Some("url") => src
+                                        .get("url")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    _ => String::new(),
+                                };
+                                if !url.is_empty() {
+                                    images.push(serde_json::json!({
+                                        "type": "image_url",
+                                        "image_url": {"url": url}
+                                    }));
+                                }
+                            }
+                        }
+                        Some("tool_use") => {
                             tool_calls.push(ToolCall {
-                                id,
+                                id: b
+                                    .get("id")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
                                 kind: "function".to_string(),
                                 function: ToolCallFunction {
-                                    name,
-                                    arguments: serde_json::to_string(&input)
-                                        .unwrap_or_else(|_| "{}".to_string()),
+                                    name: b
+                                        .get("name")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    arguments: serde_json::to_string(
+                                        b.get("input").unwrap_or(&serde_json::Value::Null),
+                                    )
+                                    .unwrap_or_else(|_| "{}".to_string()),
                                 },
                             });
                         }
-                        Ok(ContentBlock::ToolResult {
-                            tool_use_id,
-                            content,
-                        }) => {
-                            tool_results.push((tool_use_id, content));
+                        // tool_result：content 可为字符串或块数组；is_error 标注失败
+                        Some("tool_result") => {
+                            let content =
+                                b.get("content").cloned().unwrap_or(serde_json::Value::Null);
+                            let is_error =
+                                b.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false);
+                            tool_results.push((
+                                b.get("tool_use_id")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                content,
+                                is_error,
+                            ));
                         }
-                        Err(_) => {}
+                        // thinking / redacted_thinking / 未知块：llama.cpp 不需要
+                        // 历史思考内容，跳过。
+                        _ => {}
                     }
                 }
+                // OpenAI 内容：纯文本用字符串（向后兼容），含图片用块数组
+                let has_text = !text.is_empty();
+                let content = if images.is_empty() {
+                    serde_json::Value::String(text)
+                } else {
+                    let mut parts: Vec<serde_json::Value> = Vec::new();
+                    if has_text {
+                        parts.push(serde_json::json!({"type": "text", "text": text}));
+                    }
+                    parts.extend(images);
+                    serde_json::Value::Array(parts)
+                };
                 if role == Role::Assistant {
                     messages.push(ChatMessage {
                         role,
-                        content: text,
+                        content,
                         tool_call_id: None,
                         tool_calls: if tool_calls.is_empty() {
                             None
@@ -404,21 +469,27 @@ pub fn normalize_anthropic_to_openai(
                         },
                     });
                 } else {
-                    // 用户轮：tool_result 先转成 role:tool 消息（保留 tool_call_id
+                    // 用户轮：tool_result 先转成 role:tool 消息（保留 tool_use_id
                     // 关联，OpenAI 要求 tool 消息必须引用前一条 assistant tool_calls），
                     // 再追加剩余文本。
-                    for (id, c) in &tool_results {
+                    for (id, c, is_error) in &tool_results {
+                        let content = match c {
+                            serde_json::Value::String(s) if *is_error => {
+                                serde_json::Value::String(format!("[错误] {s}"))
+                            }
+                            other => other.clone(),
+                        };
                         messages.push(ChatMessage {
                             role: Role::Tool,
-                            content: c.clone(),
+                            content,
                             tool_call_id: Some(id.clone()),
                             tool_calls: None,
                         });
                     }
-                    if !text.is_empty() || tool_results.is_empty() {
+                    if has_text || tool_results.is_empty() {
                         messages.push(ChatMessage {
                             role,
-                            content: text,
+                            content,
                             tool_call_id: None,
                             tool_calls: None,
                         });
@@ -1175,6 +1246,70 @@ mod tests {
         assert_eq!(system_text(&Some(arr)), "a\nb");
         assert_eq!(system_text(&Some(serde_json::json!("solo"))), "solo");
         assert_eq!(system_text(&None), "");
+    }
+
+    /// Anthropic image / tool_result 块 → OpenAI 多模态内容（P0 适配）。
+    #[test]
+    fn anthropic_image_and_tool_result_blocks_translate() {
+        // user：text + image(base64) → OpenAI content 块数组
+        let req = anthropic_req(
+            None,
+            vec![serde_json::json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "这是什么图？"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA"}}
+                ]
+            })],
+        );
+        let out = normalize_anthropic_to_openai(&req, &target()).unwrap();
+        let content = out.messages[0].content.as_array().unwrap();
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["image_url"]["url"], "data:image/png;base64,AAA");
+
+        // tool_result is_error 字符串 → role:tool + [错误] 前缀
+        let req2 = anthropic_req(
+            None,
+            vec![
+                serde_json::json!({"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}
+                ]}),
+                serde_json::json!({"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": "boom"}
+                ]}),
+            ],
+        );
+        let out2 = normalize_anthropic_to_openai(&req2, &target()).unwrap();
+        let tool_msg = out2
+            .messages
+            .iter()
+            .find(|m| m.role == mangosteen_core::openai::Role::Tool)
+            .unwrap();
+        assert_eq!(tool_msg.tool_call_id.as_deref(), Some("t1"));
+        assert_eq!(tool_msg.content_text(), "[错误] boom");
+
+        // tool_result 数组 content（无 is_error）→ 原样数组透传
+        let req3 = anthropic_req(
+            None,
+            vec![
+                serde_json::json!({"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t2", "name": "Read", "input": {}}
+                ]}),
+                serde_json::json!({"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t2", "content": [
+                        {"type": "text", "text": "file-body"}
+                    ]}
+                ]}),
+            ],
+        );
+        let out3 = normalize_anthropic_to_openai(&req3, &target()).unwrap();
+        let tool_msg3 = out3
+            .messages
+            .iter()
+            .find(|m| m.role == mangosteen_core::openai::Role::Tool)
+            .unwrap();
+        assert_eq!(tool_msg3.content_text(), "file-body");
     }
 
     /// Anthropic thinking → reasoning_effort 适配（Claude Code 简单问答提速）。

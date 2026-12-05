@@ -169,8 +169,9 @@ impl Role {
 pub struct ChatMessage {
     /// 角色
     pub role: Role,
-    /// 文本内容。多模态内容在个人级部署中不展开，仅支持纯文本。
-    pub content: String,
+    /// 内容：字符串或多模态块数组（`[{type:"text"},{type:"image_url"}]`）。
+    /// 数组原样透传给后端 llama.cpp（mmproj 多模态）。
+    pub content: serde_json::Value,
     /// 工具调用 ID（`role=tool` 时使用）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
@@ -187,7 +188,7 @@ impl ChatMessage {
     pub fn user(content: impl Into<String>) -> Self {
         Self {
             role: Role::User,
-            content: content.into(),
+            content: serde_json::Value::String(content.into()),
             tool_call_id: None,
             tool_calls: None,
         }
@@ -197,9 +198,23 @@ impl ChatMessage {
     pub fn system(content: impl Into<String>) -> Self {
         Self {
             role: Role::System,
-            content: content.into(),
+            content: serde_json::Value::String(content.into()),
             tool_call_id: None,
             tool_calls: None,
+        }
+    }
+
+    /// 文本内容：字符串直取；多模态数组拼接 text 块（非 text 块忽略）。
+    pub fn content_text(&self) -> String {
+        match &self.content {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Array(parts) => parts
+                .iter()
+                .filter(|p| p.get("type").and_then(|t| t.as_str()) == Some("text"))
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => other.to_string(),
         }
     }
 }
@@ -307,7 +322,7 @@ impl ChatRequest {
         if self.messages.is_empty() {
             return Err(("messages", "至少需要一条消息".to_string()));
         }
-        let total: usize = self.messages.iter().map(|m| m.content.len()).sum();
+        let total: usize = self.messages.iter().map(|m| m.content_text().len()).sum();
         if total > 16 * 1024 * 1024 {
             return Err(("messages", "总内容超过 16MiB 上限".to_string()));
         }
@@ -315,12 +330,12 @@ impl ChatRequest {
     }
 
     /// 从最后一条用户消息取提示文本（用于 token 估算）。
-    pub fn last_user_content(&self) -> Option<&str> {
+    pub fn last_user_content(&self) -> Option<String> {
         self.messages
             .iter()
             .rev()
             .find(|m| m.role == Role::User)
-            .map(|m| m.content.as_str())
+            .map(|m| m.content_text())
     }
 }
 
@@ -420,7 +435,7 @@ impl ChatResponse {
                 index: 0,
                 message: ChatMessage {
                     role: Role::Assistant,
-                    content: content.into(),
+                    content: serde_json::Value::String(content.into()),
                     tool_call_id: None,
                     tool_calls: None,
                 },
@@ -748,7 +763,7 @@ mod tests {
         assert_eq!(req.sampling.temperature, Some(0.7));
         assert_eq!(req.sampling.max_tokens, Some(128));
         assert!(req.validate().is_ok());
-        assert_eq!(req.last_user_content(), Some("hi"));
+        assert_eq!(req.last_user_content(), Some("hi".to_string()));
     }
 
     #[test]
@@ -920,7 +935,7 @@ mod tests {
     fn tool_call_roundtrip() {
         let msg = ChatMessage {
             role: Role::Assistant,
-            content: String::new(),
+            content: serde_json::Value::String(String::new()),
             tool_call_id: None,
             tool_calls: Some(vec![ToolCall {
                 id: "t1".to_string(),
