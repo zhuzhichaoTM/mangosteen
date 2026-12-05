@@ -25,7 +25,7 @@
 
 use std::collections::BTreeMap;
 
-use mangosteen_core::openai::{
+use crate::openai::{
     ChatRequest, ChatResponse, CompletionRequest, EmbeddingRequest, ErrorResponse, ModelList,
     ModelObject, AUTO_MODEL_ID,
 };
@@ -252,7 +252,7 @@ fn rewrite_sse_model(body: &str, model_id: &str) -> String {
 pub fn parse_embedding_response(
     body: &str,
     status: u16,
-) -> MnResult<mangosteen_core::openai::EmbeddingResponse> {
+) -> MnResult<crate::openai::EmbeddingResponse> {
     if !(200..300).contains(&status) {
         return Err(upstream_error(body, status));
     }
@@ -327,11 +327,11 @@ pub fn system_text(system: &Option<serde_json::Value>) -> String {
 /// assistant `tool_use` → `tool_calls`；user `tool_result` → `role:tool` 消息；
 /// `stop_sequences` → `stop`。
 pub fn normalize_anthropic_to_openai(
-    req: &mangosteen_core::anthropic::MessagesRequest,
+    req: &crate::anthropic::MessagesRequest,
     target: &BackendTarget,
-) -> MnResult<mangosteen_core::openai::ChatRequest> {
-    use mangosteen_core::anthropic::AnthropicRole;
-    use mangosteen_core::openai::{
+) -> MnResult<crate::openai::ChatRequest> {
+    use crate::anthropic::AnthropicRole;
+    use crate::openai::{
         ChatMessage, ChatRequest, Role, SamplingParams, ToolCall, ToolCallFunction,
     };
 
@@ -601,8 +601,8 @@ pub fn parse_openai_to_anthropic_response(
     body: &str,
     status: u16,
     model_id: &str,
-) -> MnResult<mangosteen_core::anthropic::MessagesResponse> {
-    use mangosteen_core::anthropic::{ContentBlock, MessagesResponse, Usage};
+) -> MnResult<crate::anthropic::MessagesResponse> {
+    use crate::anthropic::{ContentBlock, MessagesResponse, Usage};
 
     if !(200..300).contains(&status) {
         return Err(upstream_error(body, status));
@@ -755,9 +755,7 @@ impl AnthropicStreamTranslator {
 
     /// 喂一个 OpenAI chunk 载荷，返回 Anthropic SSE 帧（可能为空）。
     pub fn push(&mut self, payload_json: &str) -> Vec<String> {
-        use mangosteen_core::anthropic::{
-            ContentBlock, Delta, MessageStreamEvent, MessagesResponse, Usage,
-        };
+        use crate::anthropic::{ContentBlock, Delta, MessageStreamEvent, MessagesResponse, Usage};
 
         let mut events: Vec<String> = Vec::new();
 
@@ -948,7 +946,7 @@ impl AnthropicStreamTranslator {
     ///
     /// 调用后标记 finished，后续 push 不再产生帧。
     pub fn finish(&mut self) -> Vec<String> {
-        use mangosteen_core::anthropic::{MessageDelta, MessageStreamEvent, Usage};
+        use crate::anthropic::{MessageDelta, MessageStreamEvent, Usage};
 
         let mut events: Vec<String> = Vec::new();
         if self.finished {
@@ -995,7 +993,7 @@ impl AnthropicStreamTranslator {
     fn push_event(
         &mut self,
         events: &mut Vec<String>,
-        event: mangosteen_core::anthropic::MessageStreamEvent,
+        event: crate::anthropic::MessageStreamEvent,
     ) {
         if let Ok(v) = serde_json::to_value(&event) {
             if let Some(t) = v.get("type").and_then(|x| x.as_str()) {
@@ -1013,7 +1011,7 @@ impl AnthropicStreamTranslator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mangosteen_core::openai::{ChatMessage, FinishReason, SamplingParams, Usage};
+    use crate::openai::{ChatMessage, FinishReason, SamplingParams, Usage};
 
     fn target() -> BackendTarget {
         BackendTarget {
@@ -1098,13 +1096,13 @@ mod tests {
     fn embedding_normalization_rejects_blank_input() {
         let r = EmbeddingRequest {
             model: "auto".into(),
-            input: mangosteen_core::openai::EmbeddingInput::Multiple(vec!["  ".into(), "".into()]),
+            input: crate::openai::EmbeddingInput::Multiple(vec!["  ".into(), "".into()]),
         };
         assert!(normalize_embedding(r, &target()).is_err());
 
         let ok = EmbeddingRequest {
             model: "auto".into(),
-            input: mangosteen_core::openai::EmbeddingInput::Single("text".into()),
+            input: crate::openai::EmbeddingInput::Single("text".into()),
         };
         assert_eq!(
             normalize_embedding(ok, &target()).unwrap().model,
@@ -1208,8 +1206,8 @@ mod tests {
     fn anthropic_req(
         system: Option<serde_json::Value>,
         messages: Vec<serde_json::Value>,
-    ) -> mangosteen_core::anthropic::MessagesRequest {
-        mangosteen_core::anthropic::MessagesRequest {
+    ) -> crate::anthropic::MessagesRequest {
+        crate::anthropic::MessagesRequest {
             model: "claude-3".to_string(),
             messages: messages
                 .into_iter()
@@ -1284,7 +1282,7 @@ mod tests {
         let tool_msg = out2
             .messages
             .iter()
-            .find(|m| m.role == mangosteen_core::openai::Role::Tool)
+            .find(|m| m.role == crate::openai::Role::Tool)
             .unwrap();
         assert_eq!(tool_msg.tool_call_id.as_deref(), Some("t1"));
         assert_eq!(tool_msg.content_text(), "[错误] boom");
@@ -1307,7 +1305,7 @@ mod tests {
         let tool_msg3 = out3
             .messages
             .iter()
-            .find(|m| m.role == mangosteen_core::openai::Role::Tool)
+            .find(|m| m.role == crate::openai::Role::Tool)
             .unwrap();
         assert_eq!(tool_msg3.content_text(), "file-body");
     }
@@ -1404,7 +1402,7 @@ mod tests {
         let assistant = out
             .messages
             .iter()
-            .find(|m| m.role == mangosteen_core::openai::Role::Assistant)
+            .find(|m| m.role == crate::openai::Role::Assistant)
             .unwrap();
         let tc = assistant.tool_calls.as_ref().unwrap();
         assert_eq!(tc[0].id, "t1");
@@ -1414,7 +1412,7 @@ mod tests {
         let tool_msg = out
             .messages
             .iter()
-            .find(|m| m.role == mangosteen_core::openai::Role::Tool)
+            .find(|m| m.role == crate::openai::Role::Tool)
             .unwrap();
         assert_eq!(tool_msg.tool_call_id.as_deref(), Some("t1"));
         assert_eq!(tool_msg.content, "file.txt");
@@ -1444,7 +1442,7 @@ mod tests {
             .content
             .iter()
             .find_map(|b| match b {
-                mangosteen_core::anthropic::ContentBlock::ToolUse { id, name, input } => {
+                crate::anthropic::ContentBlock::ToolUse { id, name, input } => {
                     Some((id, name, input))
                 }
                 _ => None,
@@ -1542,7 +1540,7 @@ mod tests {
 
     #[test]
     fn anthropic_error_envelope_has_top_level_type() {
-        let e = mangosteen_core::anthropic::AnthropicErrorResponse::bad_request("x");
+        let e = crate::anthropic::AnthropicErrorResponse::bad_request("x");
         let v = serde_json::to_value(&e).unwrap();
         assert_eq!(v["type"], "error");
         assert_eq!(v["error"]["type"], "invalid_request_error");

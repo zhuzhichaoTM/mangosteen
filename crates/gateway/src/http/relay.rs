@@ -81,7 +81,7 @@ impl GatewayServer {
         // 防高频流式请求绕过限流。
         if let Some(m) = &model {
             if let Err(retry) = self.rate_limiter.lock().unwrap().try_acquire(m) {
-                let payload = mangosteen_core::openai::ErrorResponse::bad_request(
+                let payload = crate::openai::ErrorResponse::bad_request(
                     format!("请求过于频繁，请 {retry}s 后重试"),
                     None,
                 );
@@ -101,19 +101,19 @@ impl GatewayServer {
         // 响应侧再由 AnthropicStreamTranslator 转回 Anthropic 事件序列。
         let is_anthropic = req.path == "/v1/messages";
         let (out_body, out_path): (Vec<u8>, &str) = if is_anthropic {
-            let parsed: mangosteen_core::anthropic::MessagesRequest =
-                match serde_json::from_slice(&req.body) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let err = mangosteen_core::anthropic::AnthropicErrorResponse::bad_request(
-                            format!("请求体不是合法 MessagesRequest：{e}"),
-                        );
-                        let _ = client.write_all(&Response::json(400, &err).to_bytes());
-                        return Ok(());
-                    }
-                };
+            let parsed: crate::anthropic::MessagesRequest = match serde_json::from_slice(&req.body)
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let err = crate::anthropic::AnthropicErrorResponse::bad_request(format!(
+                        "请求体不是合法 MessagesRequest：{e}"
+                    ));
+                    let _ = client.write_all(&Response::json(400, &err).to_bytes());
+                    return Ok(());
+                }
+            };
             if let Err((p, r)) = parsed.validate() {
-                let err = mangosteen_core::anthropic::AnthropicErrorResponse::bad_request(format!(
+                let err = crate::anthropic::AnthropicErrorResponse::bad_request(format!(
                     "参数 `{p}` 非法：{r}"
                 ));
                 let _ = client.write_all(&Response::json(400, &err).to_bytes());
@@ -123,15 +123,15 @@ impl GatewayServer {
                 Ok(r) => match serde_json::to_vec(&r) {
                     Ok(b) => (b, "chat/completions"),
                     Err(e) => {
-                        let err = mangosteen_core::anthropic::AnthropicErrorResponse::bad_request(
-                            format!("序列化失败：{e}"),
-                        );
+                        let err = crate::anthropic::AnthropicErrorResponse::bad_request(format!(
+                            "序列化失败：{e}"
+                        ));
                         let _ = client.write_all(&Response::json(500, &err).to_bytes());
                         return Ok(());
                     }
                 },
                 Err(e) => {
-                    let err = mangosteen_core::anthropic::AnthropicErrorResponse::from_mn(&e);
+                    let err = crate::anthropic::AnthropicErrorResponse::from_mn(&e);
                     let _ = client.write_all(&Response::json(400, &err).to_bytes());
                     return Ok(());
                 }
@@ -149,7 +149,7 @@ impl GatewayServer {
         // 累计失败。此前熔断只覆盖 forward_json（chat/completion），
         // 流式请求可绕过。
         if let Some(retry_after) = self.upstream_guard.lock().unwrap().retry_after() {
-            let payload = mangosteen_core::openai::ErrorResponse::bad_request(
+            let payload = crate::openai::ErrorResponse::bad_request(
                 format!("上游推理服务暂时不可用（熔断中），请 {retry_after}s 后重试"),
                 None,
             );
@@ -291,7 +291,7 @@ impl GatewayServer {
             };
             if is_anthropic {
                 // Anthropic 客户端只认 Anthropic 错误信封
-                let err = mangosteen_core::anthropic::AnthropicErrorResponse::from_mn(&e);
+                let err = crate::anthropic::AnthropicErrorResponse::from_mn(&e);
                 let _ = client.write_all(&Response::json(502, &err).to_bytes());
             } else {
                 let _ = client.write_all(&Response::error(&e).to_bytes());

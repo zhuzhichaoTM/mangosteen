@@ -4,7 +4,7 @@
 //! 对外行为与拆分前完全一致。
 
 use crate::http::server::*;
-use mangosteen_core::openai::ErrorResponse;
+use crate::openai::ErrorResponse;
 
 impl GatewayServer {
     /// 部署预估：不创建任何资源，只回答「会发生什么、要花多少钱」。

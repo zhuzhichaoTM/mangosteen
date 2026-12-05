@@ -3,7 +3,7 @@
 //! 归属：第二层 API Server。处理器通过 `pub(crate)` 字段访问网关状态，
 //! 对外行为与拆分前完全一致。
 
-use mangosteen_core::openai::{ChatRequest, ErrorResponse};
+use crate::openai::{ChatRequest, ErrorResponse};
 use mangosteen_core::{MnError, MnResult};
 
 use crate::http::server::*;
@@ -54,19 +54,18 @@ impl GatewayServer {
         self.forward_json("chat/completions", &body, &target)
     }
     pub(crate) fn completion(&self, req: &ParsedRequest) -> Response {
-        let parsed: mangosteen_core::openai::CompletionRequest =
-            match serde_json::from_slice(&req.body) {
-                Ok(r) => r,
-                Err(e) => {
-                    return Response::json(
-                        400,
-                        &ErrorResponse::bad_request(
-                            format!("请求体不是合法 CompletionRequest：{e}"),
-                            None,
-                        ),
-                    )
-                }
-            };
+        let parsed: crate::openai::CompletionRequest = match serde_json::from_slice(&req.body) {
+            Ok(r) => r,
+            Err(e) => {
+                return Response::json(
+                    400,
+                    &ErrorResponse::bad_request(
+                        format!("请求体不是合法 CompletionRequest：{e}"),
+                        None,
+                    ),
+                )
+            }
+        };
         // P2 速率限制（2026-11-21）：按模型分桶 token bucket，防成本型 DoS。
         if let Err(retry) = self.rate_limiter.lock().unwrap().try_acquire(&parsed.model) {
             let mut resp = Response::json(
@@ -92,19 +91,18 @@ impl GatewayServer {
         self.forward_json("completions", &body, &target)
     }
     pub(crate) fn embeddings(&self, req: &ParsedRequest) -> Response {
-        let parsed: mangosteen_core::openai::EmbeddingRequest =
-            match serde_json::from_slice(&req.body) {
-                Ok(r) => r,
-                Err(e) => {
-                    return Response::json(
-                        400,
-                        &ErrorResponse::bad_request(
-                            format!("请求体不是合法 EmbeddingRequest：{e}"),
-                            None,
-                        ),
-                    )
-                }
-            };
+        let parsed: crate::openai::EmbeddingRequest = match serde_json::from_slice(&req.body) {
+            Ok(r) => r,
+            Err(e) => {
+                return Response::json(
+                    400,
+                    &ErrorResponse::bad_request(
+                        format!("请求体不是合法 EmbeddingRequest：{e}"),
+                        None,
+                    ),
+                )
+            }
+        };
         let target = match self.backend() {
             Ok(t) => t,
             Err(e) => return Response::error(&e),
@@ -189,7 +187,7 @@ impl GatewayServer {
         {
             let guard = self.upstream_guard.lock().unwrap();
             if let Some(retry_after) = guard.retry_after() {
-                let payload = mangosteen_core::openai::ErrorResponse::bad_request(
+                let payload = crate::openai::ErrorResponse::bad_request(
                     format!("上游推理服务暂时不可用（熔断中），请 {retry_after}s 后重试"),
                     None,
                 );
@@ -222,7 +220,7 @@ impl GatewayServer {
                     // 重试用尽：503 + Retry-After（模型加载估算 30s；429 取 5s）
                     self.upstream_guard.lock().unwrap().on_failure();
                     let ra = if status == 503 { 30u64 } else { 5u64 };
-                    let payload = mangosteen_core::openai::ErrorResponse::bad_request(
+                    let payload = crate::openai::ErrorResponse::bad_request(
                         format!("上游推理服务暂时不可用（HTTP {status}），请稍后重试"),
                         None,
                     );
@@ -266,14 +264,14 @@ impl GatewayServer {
     ///
     /// 将 Anthropic 请求转换为 OpenAI 格式，转发给后端，再将响应转换回 Anthropic 格式。
     pub(crate) fn anthropic_messages(&self, req: &ParsedRequest) -> Response {
-        use mangosteen_core::anthropic::MessagesRequest;
+        use crate::anthropic::MessagesRequest;
 
         let parsed: MessagesRequest = match serde_json::from_slice(&req.body) {
             Ok(r) => r,
             Err(e) => {
                 return Response::json(
                     400,
-                    &mangosteen_core::anthropic::AnthropicErrorResponse::bad_request(format!(
+                    &crate::anthropic::AnthropicErrorResponse::bad_request(format!(
                         "请求体不是合法 MessagesRequest：{e}"
                     )),
                 )
@@ -284,7 +282,7 @@ impl GatewayServer {
         if let Err((param, reason)) = parsed.validate() {
             return Response::json(
                 400,
-                &mangosteen_core::anthropic::AnthropicErrorResponse::bad_request(format!(
+                &crate::anthropic::AnthropicErrorResponse::bad_request(format!(
                     "参数 `{param}` 非法：{reason}"
                 )),
             );
@@ -294,7 +292,7 @@ impl GatewayServer {
         if let Err(retry) = self.rate_limiter.lock().unwrap().try_acquire(&parsed.model) {
             let mut resp = Response::json(
                 429,
-                &mangosteen_core::anthropic::AnthropicErrorResponse::bad_request(format!(
+                &crate::anthropic::AnthropicErrorResponse::bad_request(format!(
                     "请求过于频繁，请 {retry}s 后重试"
                 )),
             );
@@ -306,10 +304,7 @@ impl GatewayServer {
         let target = match self.backend_for_model(Some(parsed.model.as_str())) {
             Ok(t) => t,
             Err(e) => {
-                return Response::json(
-                    400,
-                    &mangosteen_core::anthropic::AnthropicErrorResponse::from_mn(&e),
-                )
+                return Response::json(400, &crate::anthropic::AnthropicErrorResponse::from_mn(&e))
             }
         };
 
@@ -317,10 +312,7 @@ impl GatewayServer {
         let openai_req = match protocol::normalize_anthropic_to_openai(&parsed, &target) {
             Ok(r) => r,
             Err(e) => {
-                return Response::json(
-                    400,
-                    &mangosteen_core::anthropic::AnthropicErrorResponse::from_mn(&e),
-                )
+                return Response::json(400, &crate::anthropic::AnthropicErrorResponse::from_mn(&e))
             }
         };
 
@@ -330,7 +322,7 @@ impl GatewayServer {
             Err(e) => {
                 return Response::json(
                     500,
-                    &mangosteen_core::anthropic::AnthropicErrorResponse::bad_request(format!(
+                    &crate::anthropic::AnthropicErrorResponse::bad_request(format!(
                         "序列化失败：{e}"
                     )),
                 )
@@ -349,18 +341,16 @@ impl GatewayServer {
                 &target.model_id,
             ) {
                 Ok(anthropic_resp) => Response::json(200, &anthropic_resp),
-                Err(e) => Response::json(
-                    500,
-                    &mangosteen_core::anthropic::AnthropicErrorResponse::from_mn(&e),
-                ),
+                Err(e) => {
+                    Response::json(500, &crate::anthropic::AnthropicErrorResponse::from_mn(&e))
+                }
             }
         } else {
             // 错误响应也需要转换为 Anthropic 格式
-            let error =
-                mangosteen_core::anthropic::AnthropicErrorResponse::from_mn(&MnError::Network {
-                    stage: format!("上游推理服务（HTTP {}）", response.status),
-                    reason: String::from_utf8_lossy(&response.body).to_string(),
-                });
+            let error = crate::anthropic::AnthropicErrorResponse::from_mn(&MnError::Network {
+                stage: format!("上游推理服务（HTTP {}）", response.status),
+                reason: String::from_utf8_lossy(&response.body).to_string(),
+            });
             Response::json(response.status, &error)
         }
     }
@@ -370,14 +360,14 @@ impl GatewayServer {
     /// 本地 chars/4 估算，不打上游（llama.cpp 无 tokenizer 端点）。
     /// Claude Code 用它做上下文预算展示，估算值足够。
     pub(crate) fn anthropic_count_tokens(&self, req: &ParsedRequest) -> Response {
-        use mangosteen_core::anthropic::MessagesRequest;
+        use crate::anthropic::MessagesRequest;
 
         let parsed: MessagesRequest = match serde_json::from_slice(&req.body) {
             Ok(r) => r,
             Err(e) => {
                 return Response::json(
                     400,
-                    &mangosteen_core::anthropic::AnthropicErrorResponse::bad_request(format!(
+                    &crate::anthropic::AnthropicErrorResponse::bad_request(format!(
                         "请求体不是合法 MessagesRequest：{e}"
                     )),
                 )

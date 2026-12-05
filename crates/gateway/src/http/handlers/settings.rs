@@ -5,7 +5,7 @@
 
 use crate::http::request::percent_decode_path;
 use crate::http::server::*;
-use mangosteen_core::openai::ErrorResponse;
+use crate::openai::ErrorResponse;
 
 impl GatewayServer {
     /// 设置页「云端节点」：列出云厂商托管的全部实例（含已关机）。

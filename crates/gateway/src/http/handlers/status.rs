@@ -4,8 +4,8 @@
 //! 对外行为与拆分前完全一致。
 
 use crate::http::server::*;
+use crate::openai::HealthResponse;
 use crate::protocol;
-use mangosteen_core::openai::HealthResponse;
 
 impl GatewayServer {
     pub(crate) fn health(&self) -> Response {

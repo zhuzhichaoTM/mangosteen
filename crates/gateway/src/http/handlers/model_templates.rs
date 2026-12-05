@@ -14,7 +14,7 @@
 
 use crate::http::request::percent_decode_path;
 use crate::http::server::*;
-use mangosteen_core::openai::ErrorResponse;
+use crate::openai::ErrorResponse;
 
 impl GatewayServer {
     /// 列出全部模型的配置模板。

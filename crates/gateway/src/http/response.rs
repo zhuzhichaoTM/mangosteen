@@ -2,7 +2,7 @@
 //!
 //! 归属：**第二层 · API Server**。
 
-use mangosteen_core::openai::ErrorResponse;
+use crate::openai::ErrorResponse;
 use mangosteen_core::MnError;
 
 use crate::protocol;

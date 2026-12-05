@@ -4,7 +4,7 @@
 //! 不承载部署、模型或推理业务。
 
 use super::*;
-use mangosteen_core::openai::ErrorResponse;
+use crate::openai::ErrorResponse;
 use mangosteen_core::MnError;
 
 /// 恒定时间密钥比较（防时序侧信道）：比较长度与内容均不提前退出。

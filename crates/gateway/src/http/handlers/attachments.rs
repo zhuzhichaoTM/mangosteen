@@ -5,7 +5,7 @@
 
 use crate::http::request::base64_decode;
 use crate::http::server::*;
-use mangosteen_core::openai::ErrorResponse;
+use crate::openai::ErrorResponse;
 
 impl GatewayServer {
     pub(crate) fn extract_attachment(&self, req: &ParsedRequest) -> Response {

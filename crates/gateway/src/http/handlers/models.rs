@@ -4,7 +4,7 @@
 //! 对外行为与拆分前完全一致。
 
 use crate::http::server::*;
-use mangosteen_core::openai::ErrorResponse;
+use crate::openai::ErrorResponse;
 
 impl GatewayServer {
     pub(crate) fn list_models(&self) -> Response {

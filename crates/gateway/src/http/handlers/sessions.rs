@@ -3,7 +3,7 @@
 //! 仍以实现于 `GatewayServer` 的 impl 块存在，保持与私有状态同模块的访问约束；
 //! 通过 `pub(crate)` 字段与共享响应类型与其他 handler 组隔离。
 
-use mangosteen_core::openai::ErrorResponse;
+use crate::openai::ErrorResponse;
 
 use crate::http::server::{GatewayServer, ParsedRequest, Response};
 

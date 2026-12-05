@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use crate::http::server::*;
-use mangosteen_core::openai::ErrorResponse;
+use crate::openai::ErrorResponse;
 use mangosteen_core::MnError;
 
 impl GatewayServer {
