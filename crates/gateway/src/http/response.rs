@@ -40,6 +40,16 @@ impl Response {
         }
     }
 
+    /// 原样透传上游 JSON（状态码与错误体保持不变，代理原则）。
+    pub fn raw_json(status: u16, body: String) -> Self {
+        Self {
+            status,
+            content_type: "application/json".to_string(),
+            body: body.into_bytes(),
+            headers: Vec::new(),
+        }
+    }
+
     /// 错误响应。
     pub fn error(e: &MnError) -> Self {
         let (status, payload) = protocol::error_payload(e);

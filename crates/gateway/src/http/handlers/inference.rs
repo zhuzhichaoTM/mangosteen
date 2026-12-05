@@ -7,7 +7,7 @@ use mangosteen_core::openai::{ChatRequest, ErrorResponse};
 use mangosteen_core::{MnError, MnResult};
 
 use crate::http::server::*;
-use crate::http::upstream::{http_post_json_with_key_tls, summarize_body};
+use crate::http::upstream::http_post_json_with_key_tls;
 use crate::protocol::{self, BackendTarget};
 
 impl GatewayServer {
@@ -233,13 +233,10 @@ impl GatewayServer {
                 }
                 Ok((status, resp_body)) => {
                     self.upstream_guard.lock().unwrap().on_success();
-                    // 上游错误 → 归一化
+                    // 上游错误 → 原样透传（代理原则）：保留上游状态码与错误体，
+                    // 客户端可区分 400/404/5xx，不再全压成 500 server_error。
                     if !(200..300).contains(&status) {
-                        let e = MnError::Network {
-                            stage: format!("上游推理服务（HTTP {status}）"),
-                            reason: summarize_body(&resp_body),
-                        };
-                        return Response::error(&e);
+                        return Response::raw_json(status, resp_body);
                     }
                     // 上游会把 model 填成模型文件绝对路径（llama.cpp 行为），
                     // 这里统一改写为 Mangosteen 的模型 ID，保证与 /v1/models
