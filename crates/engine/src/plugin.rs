@@ -273,6 +273,7 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
     /// - LlamaCpp：TLS 时 `https` + `--insecure`（自签证书 CN=llama-server，回环 URL 域名不匹配）；
     ///   非 TLS 时 `http`。
     /// - Strata：不支持 TLS，始终返回 `http`，`insecure=false`。
+    ///
     /// 就绪预算（秒）：按模型规模分档（2026-12-05 用户裁决）。
     ///
     /// 判据用**参数量**（params_b）而非文件字节：同一参数规模不同量级的
@@ -280,10 +281,10 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
     /// 反推参数时的兜底按文件大小估算（GB 数 ≈ 参数量 B 数的 1/4 量级，
     /// 即 Q4 量化 1B ≈ 0.25GB；IQ2 更极端但方向一致）。
     ///
-    /// - \>100B：300s（5min）——125B IQ2_XS 权重 68GB，加载最慢；
+    /// - 100B 以上：300s（5min）——125B IQ2_XS 权重 68GB，加载最慢；
     /// - 20B–100B：180s（3min）——22GB Q4 实测 195s 的场景已被覆盖
     ///   （27B/35B 档，300s→180s 收紧后仍留有余量）；
-    /// - <20B：60s（1min）——小模型秒级加载。
+    /// - 20B 以下：60s（1min）——小模型秒级加载。
     fn ready_budget_secs(&self, model_size_bytes: u64) -> u64 {
         // 字节数 → 估算参数量（B）：Q4 量化 ≈ 0.25GB/B，取整后分档。
         let est_params_b = (model_size_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) * 4.0;
@@ -371,10 +372,9 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
     ///
     /// llama.cpp 默认不动（--model 路径即下载路径，天然复用）。
     /// Strata 覆写：移除 --family/--model，追加 --model-path 指向已下载文件
-    /// （避免 Strata 重新下载 23.8GB，2026-11-22 实测踩坑），并按 alias
-    /// 追加 --custom-label（2026-12-05 用户裁决，上游模型 ID 与网关一致）。
-    fn adapt_launch_args(&self, args: &mut Vec<String>, model_path: &str, alias: Option<&str>) {
-        let _ = (args, model_path, alias);
+    /// （避免 Strata 重新下载 23.8GB，2026-11-22 实测踩坑）。
+    fn adapt_launch_args(&self, args: &mut Vec<String>, model_path: &str, _alias: Option<&str>) {
+        let _ = (args, model_path);
     }
 
     /// 启动前文件检查（多态）：预下载模式引擎校验模型文件存在性。
@@ -647,8 +647,8 @@ mod tests {
     }
 
     /// ready-poll 预算按模型规模分档（2026-12-05 用户裁决）：
-    /// >100B → 300s；20B–100B → 180s；<20B → 60s。
-    /// 字节数按 Q4 量化 ≈0.25GB/B 反推参数量。
+    /// 100B 以上 → 300s；20B–100B → 180s；20B 以下 → 60s。
+    /// 字节数按 Q4 量化 0.25GB/B 反推参数量。
     #[test]
     fn ready_budget_tiers_by_model_scale() {
         let e = LlamaCppEngine::default();

@@ -181,6 +181,20 @@ impl GatewayServer {
     }
     /// 转发 JSON 请求到上游，并把上游响应归一化。
     pub(crate) fn forward_json(&self, path: &str, body: &[u8], target: &BackendTarget) -> Response {
+        // 上游实名重写（2026-12-05 用户裁决）：Strata 等引擎的 served name
+        // 与网关 alias 不一致（Strata 强制 `{family}-custom-{slug}` 前缀），
+        // 动态探测 /v1/models 后把请求 model 改写为上游实名；llama.cpp
+        // alias 与 model_id 一致时探测结果命中不改写，零影响。
+        let body = crate::http::upstream_models::rewrite_body_model(
+            body.to_vec(),
+            &crate::http::upstream_models::UpstreamInfo {
+                host: target.host.clone(),
+                port: target.port,
+                api_key: target.api_key.clone(),
+                tls: target.tls,
+                tls_cert_path: target.tls_cert_path.clone(),
+            },
+        );
         let url = target.url_for(path);
         // P1 熔断/限流（2026-11-19）：熔断打开时直接拒绝（503 + Retry-After），
         // 避免异常流量打爆远端 llama-server；5xx/429 重试最多 2 次（退避）。
@@ -202,7 +216,7 @@ impl GatewayServer {
         loop {
             let r = http_post_json_with_key_tls(
                 &url,
-                body,
+                &body,
                 self.upstream_timeout,
                 target.api_key.as_deref(),
                 target.tls,

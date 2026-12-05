@@ -142,6 +142,20 @@ impl GatewayServer {
         // 推理强度归一化（原始体透传前）：与 protocol::normalize_chat 同款，
         // 防客户端传 high/minimal 触发上游 Jinja 500。
         let out_body = sanitize_reasoning_effort_body(out_body);
+        // 上游实名重写（2026-12-05 用户裁决）：Strata 等引擎的 served name
+        // 与网关 alias 不一致（Strata 强制 `{family}-custom-{slug}` 前缀），
+        // 动态探测 /v1/models 后把请求 model 改写为上游实名；llama.cpp
+        // alias 与 model_id 一致时探测结果命中不改写，零影响。
+        let out_body = crate::http::upstream_models::rewrite_body_model(
+            out_body,
+            &crate::http::upstream_models::UpstreamInfo {
+                host: target.host.clone(),
+                port: target.port,
+                api_key: target.api_key.clone(),
+                tls: target.tls,
+                tls_cert_path: target.tls_cert_path.clone(),
+            },
+        );
         let url = target.url_for(out_path);
 
         // P1-3 熔断覆盖（2026-11-19）：流式路径也接入 UpstreamGuard——

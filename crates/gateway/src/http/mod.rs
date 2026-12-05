@@ -8,6 +8,7 @@ pub mod response;
 pub mod router;
 pub mod server;
 pub mod upstream;
+pub mod upstream_models;
 
 // Public HTTP primitives live in their responsibility modules; re-export the
 // stable API here for callers that should not depend on the server internals.
