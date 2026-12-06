@@ -10,10 +10,17 @@ pub const TEMPLATE: &str = r#"template: default
 model_id: qwen2.5-0.5b
 source: https://hf-mirror.com/Qwen/Qwen2.5-0.5B-Instruct-GGUF
 model: qwen2.5-0.5b-instruct-q4_k_m.gguf
-context: 8192
+context: 262144
 gpu_layers: 99
 batch: 512
 ubatch: 128
+# RoPE 外推（YaRN）：原生 32K → 256K，倍率 8。
+#   --rope-scaling yarn --rope-scale 8 --yarn-orig-ctx 32768
+# 0.5B 小模型在 P40 上 256K @ f16 KV 仅约 4 GiB 显存，24 GiB 卡绰绰有余。
+# 短文本会有轻微 perplexity 上升，按场景选用 32K / 256K 两套部署。
+rope_scaling: yarn
+rope_factor: 8
+rope_orig_ctx: 32768
 # KV cache 不量化（f16）：
 #   - q4_0 的 V cache 在无 Flash Attention 时精度崩塌，长上下文多轮对话
 #     输出乱码/直接 EOS（2026-11-30 实测，远端 b11996 静默带病运行，
@@ -36,8 +43,8 @@ cache_reuse: 512
 # 0.5B 权重仅 4.7 GB，任何卡全量卸载，native 32768 直接满配；
 # 档位表仅示范 default 兜底与 P40 关 FA（旧 CUDA 包）。
 gpu_profiles:
-  default: context=32768 parallel=1 batch=512 ubatch=128 cache_k=f16 cache_v=f16 flash_attn=on
-  P40: context=32768 parallel=1 batch=512 ubatch=128 cache_k=f16 cache_v=f16 flash_attn=off
+  default: context=262144 parallel=1 batch=512 ubatch=128 cache_k=f16 cache_v=f16 flash_attn=on
+  P40: context=262144 parallel=1 batch=512 ubatch=128 cache_k=f16 cache_v=f16 flash_attn=off
 alias: qwen2.5-0.5b
 # ---- 模型规格参数（用于节点选择与评估，去 GGUF 依赖）----
 model_params:
@@ -47,7 +54,7 @@ model_params:
   n_kv_heads: 2
   embedding_dim: 896
   vocab_size: 151936
-  native_context: 32768
+  native_context: 262144
   file_size_bytes: 4683073024
 # ---- 节点选择所需资源信息 ----
 resource_vram_bytes: 6442450944

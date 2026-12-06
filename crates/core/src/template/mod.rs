@@ -840,6 +840,22 @@ fn extra_args_llama(raw: &RawTemplate) -> Vec<String> {
         extra_args.push("--cache-reuse".to_string());
         extra_args.push(v.to_string());
     }
+    // RoPE 外推（YaRN / Linear）：原生上下文 → 目标上下文。
+    //   rope_scaling: yarn|linear   → --rope-scaling
+    //   rope_factor:  N             → --rope-scale（缩放倍率）
+    //   rope_orig_ctx: M            → --yarn-orig-ctx（原始训练上下文）
+    if let Some(v) = raw.get("rope_scaling") {
+        extra_args.push("--rope-scaling".to_string());
+        extra_args.push(v.trim().to_string());
+    }
+    if let Some(v) = raw.get_u32("rope_factor") {
+        extra_args.push("--rope-scale".to_string());
+        extra_args.push(v.to_string());
+    }
+    if let Some(v) = raw.get_u32("rope_orig_ctx") {
+        extra_args.push("--yarn-orig-ctx".to_string());
+        extra_args.push(v.to_string());
+    }
     for key in ["jinja", "metrics"] {
         if raw.get_bool(key).unwrap_or(false) {
             extra_args.push(format!("--{key}"));
@@ -2132,11 +2148,15 @@ gpu_layers: 99"#;
         let gib = 1024 * 1024 * 1024;
         // 4090 24 GiB：无 24g 档 → default（FA on）
         let spec = resolve_for_gpu("qwen2.5-0.5b", text, "RTX 4090", Some(24 * gib)).unwrap();
-        assert_eq!(spec.context, 32768);
+        assert_eq!(spec.context, 262144);
         assert!(spec.flash_attn);
+        // RoPE 外推参数（YaRN 8x）必须透传
+        assert!(spec.extra_args.iter().any(|a| a == "--rope-scaling"));
+        assert!(spec.extra_args.iter().any(|a| a == "--rope-scale"));
+        assert!(spec.extra_args.iter().any(|a| a == "--yarn-orig-ctx"));
         // P40 精确档：关 FA
         let spec = resolve_for_gpu("qwen2.5-0.5b", text, "P40", Some(24 * gib)).unwrap();
-        assert_eq!(spec.context, 32768);
+        assert_eq!(spec.context, 262144);
         assert!(!spec.flash_attn);
     }
 

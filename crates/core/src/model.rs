@@ -332,7 +332,7 @@ impl ModelSpec {
                 n_kv_heads: 2,
                 embedding_dim: 896,
                 vocab_size: 151936,
-                native_context: 32768,
+                native_context: 262144,
                 file_size_bytes: 386_000_000, // qwen2.5-0.5b-instruct-q4_k_m.gguf ≈ 386MB
             });
         }
