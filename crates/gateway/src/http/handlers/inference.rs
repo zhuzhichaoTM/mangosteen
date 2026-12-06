@@ -361,9 +361,18 @@ impl GatewayServer {
             }
         } else {
             // 错误响应也需要转换为 Anthropic 格式
+            let body_str = String::from_utf8_lossy(&response.body);
+            // 上下文窗口溢出：返回 400 + invalid_request_error，
+            // 让 Claude Code 触发 auto-compaction 而非盲目重试。
+            if crate::anthropic::is_context_overflow_error(&body_str) {
+                let error = crate::anthropic::AnthropicErrorResponse::bad_request(
+                    "prompt is too long: 请压缩对话或缩短输入后重试",
+                );
+                return Response::json(400, &error);
+            }
             let error = crate::anthropic::AnthropicErrorResponse::from_mn(&MnError::Network {
                 stage: format!("上游推理服务（HTTP {}）", response.status),
-                reason: String::from_utf8_lossy(&response.body).to_string(),
+                reason: body_str.to_string(),
             });
             Response::json(response.status, &error)
         }

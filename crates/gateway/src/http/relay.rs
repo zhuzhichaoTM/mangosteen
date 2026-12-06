@@ -299,6 +299,16 @@ impl GatewayServer {
             let _ = reader.read_to_string(&mut rest);
             let _ = child.kill();
             let body = format!("{}{}", head_lines.join("\n"), rest);
+            // 上下文窗口溢出：返回 400 + invalid_request_error，
+            // 让 Claude Code 触发 auto-compaction 而非盲目重试。
+            if is_anthropic && crate::anthropic::is_context_overflow_error(&body) {
+                let err = crate::anthropic::AnthropicErrorResponse::bad_request(
+                    "prompt is too long: 请压缩对话或缩短输入后重试",
+                );
+                let _ = client.write_all(&Response::json(400, &err).to_bytes());
+                let _ = client.flush();
+                return Ok(());
+            }
             let e = MnError::Network {
                 stage: "上游推理服务".to_string(),
                 reason: summarize_body(&body),

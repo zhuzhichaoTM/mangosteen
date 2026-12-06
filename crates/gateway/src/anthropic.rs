@@ -245,6 +245,36 @@ impl AnthropicErrorResponse {
     }
 }
 
+/// 检测上游推理服务的错误响应体是否表示「上下文窗口溢出」。
+///
+/// 当 prompt 超出模型上下文窗口时，llama.cpp / vLLM 等推理服务会返回
+/// 包含特定关键字的错误消息。Claude Code 等客户端需要收到 HTTP 400 +
+/// `invalid_request_error` 才能触发自动压缩（auto-compaction），
+/// 而非当作服务端临时故障去重试。
+///
+/// 覆盖的关键字模式（大小写不敏感）：
+/// - `"context window"` — llama.cpp 标准错误
+/// - `"prompt is too long"` — Anthropic 原生错误
+/// - `"leaves no room"` — llama.cpp 变体
+/// - `"never truncated"` — llama.cpp 变体
+/// - `"exceeds the context"` — 通用表述
+/// - `"maximum context length"` — vLLM / OpenAI 兼容表述
+/// - `"context_length_exceeded"` — OpenAI API 错误码
+pub fn is_context_overflow_error(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    const PATTERNS: &[&str] = &[
+        "context window",
+        "prompt is too long",
+        "leaves no room",
+        "never truncated",
+        "exceeds the context",
+        "maximum context length",
+        "context_length_exceeded",
+        "too many tokens",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
 impl MessagesRequest {
     /// 校验请求。
     pub fn validate(&self) -> Result<(), (&'static str, String)> {
@@ -258,5 +288,52 @@ impl MessagesRequest {
             return Err(("max_tokens", "不能为 0".to_string()));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod overflow_tests {
+    use super::*;
+
+    /// 用户实际遇到的上游错误必须被识别为上下文溢出。
+    #[test]
+    fn detects_real_upstream_overflow_message() {
+        let body = "request exceeds the context window: prompt (65842 tokens) \
+leaves no room to answer in the context (65536); requests are never truncated.";
+        assert!(is_context_overflow_error(body));
+    }
+
+    /// llama.cpp / vLLM / Anthropic 原生表述都要覆盖。
+    #[test]
+    fn detects_known_overflow_variants() {
+        assert!(is_context_overflow_error(
+            "prompt is too long: 65842 tokens > 65536"
+        ));
+        assert!(is_context_overflow_error(
+            "This model's maximum context length is 65536 tokens"
+        ));
+        assert!(is_context_overflow_error(
+            r#"{"error":{"code":"context_length_exceeded"}}"#
+        ));
+        assert!(is_context_overflow_error("too many tokens in request"));
+        // 大小写不敏感
+        assert!(is_context_overflow_error("CONTEXT WINDOW exceeded"));
+    }
+
+    /// 普通错误不能误判为溢出——否则真故障会被伪装成 400。
+    #[test]
+    fn ignores_unrelated_errors() {
+        assert!(!is_context_overflow_error("connection refused"));
+        assert!(!is_context_overflow_error("model not found"));
+        assert!(!is_context_overflow_error(""));
+        assert!(!is_context_overflow_error("rate limit exceeded"));
+    }
+
+    /// 溢出错误必须映射为 Anthropic 的 invalid_request_error。
+    #[test]
+    fn overflow_maps_to_invalid_request_error() {
+        let err = AnthropicErrorResponse::bad_request("prompt is too long");
+        assert_eq!(err.kind, "error");
+        assert_eq!(err.error.kind, "invalid_request_error");
     }
 }
