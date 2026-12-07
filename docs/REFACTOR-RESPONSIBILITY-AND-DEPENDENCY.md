@@ -117,22 +117,58 @@ provider 内对 `engine::remote` 的 SSH 调用（`ssh_exec` / `SshTarget` / `de
 
 ```
 platform（OS 适配）
- └─ base（纯基础能力：fs/json_store/time/privacy/transport/error/gguf 解析/config 读写/download/guard）
-     └─ core（业务逻辑：model/estimate/policy/plan/cloud/net/template/state 台账/models 台账/quantize）
+ └─ base（纯基础能力，与业务无关）
+     └─ core（模型部署 / 推理 / 集成业务基础逻辑）
          └─ session / engine / provider
              └─ orchestration → gateway → cli
 ```
+
+**base 保留（纯基础能力，与业务无关）**：
+
+| 模块 | 说明 |
+|------|------|
+| `json_store` | 通用 JSON 单文件存储（原子写 + 备份） |
+| `guard` | 文件访问控制（白名单 + 符号链接防护） |
+| `download` | 通用文件下载（`.part` + 续传 + SHA-256 + 原子改名） |
+| `extract` | 文档文本提取 |
+| `webfetch` | 网页抓取 |
+| `config`(ConfigStore) | 配置发现 / 加载 / 写入（不含业务字段） |
+| `error` | `MnError` / `MnResult`（从 core 迁入） |
+| `time` | 时间工具（从 core 迁入） |
+| `privacy` | 脱敏纯函数（从 core 迁入） |
+| `transport` | HTTP 请求/响应 DTO + trait（从 core 迁入） |
+| `gguf` | GGUF 头部解析（从 core 迁入，纯解析能力） |
+| `fs` | 路径归约 `lexical_normalize` 等（从 core/config 抽出） |
+
+**core 保留/迁入（业务基础逻辑：模型部署 / 推理 / 集成）**：
+
+| 模块 | 说明 |
+|------|------|
+| `model` | 模型规格 `ModelSpec` / `ModelEntry` / `Quantization` |
+| `hardware` | 硬件画像数据结构 |
+| `estimate` | 资源评估 |
+| `policy` | 节点打分排序 |
+| `plan` | 部署方案 `CloudPlan` / `EngineLaunchConfig` |
+| `cloud` | 云实例抽象 + `ProviderDriver` SPI |
+| `net` | 隧道 / 端口 / 存储映射领域模型 |
+| `source` | 模型源解析（业务标识 `源:仓库/文件`） |
+| `template` | 模型部署模板 |
+| `config`(业务部分) | `Config` / `ProviderConfig` / `CloudConfig` / `SchedulerConfig` / `InferenceEngine` / `ConfigPaths` / `identity` |
+| `state`（从 base 迁入） | 部署台账 `DeploymentPlan` / `DeploymentStatus` |
+| `models`（从 base 迁入） | 模型台账 `ModelStore` |
+| `quantize`（从 base 迁入） | 模型量化（业务工具） |
 
 **迁移清单**：
 
 | 现位置 | 内容 | 目标 |
 |--------|------|------|
-| `core/time.rs` `privacy.rs` `transport.rs` `error.rs` `source.rs` `gguf.rs` `config.rs`(持久化部分) | 基础能力 | `base` |
+| `core/error.rs` `time.rs` `privacy.rs` `transport.rs` `gguf.rs` | 基础能力 | `base` |
+| `core/config.rs` 的 `lexical_normalize` / `ConfigPaths` / `identity` | 基础能力 | `base`（`Config` 等业务字段留 `core`） |
 | `base/state.rs` `models.rs` `quantize.rs` | 业务台账/工具 | `core` |
-| `core/estimate.rs` `policy.rs` `plan.rs` `cloud.rs` `net.rs` `template/` `model.rs` `hardware.rs` | 业务逻辑 | 留 `core` |
+| `core/estimate.rs` `policy.rs` `plan.rs` `cloud.rs` `net.rs` `template/` `model.rs` `hardware.rs` `source.rs` `config.rs`(业务) | 业务逻辑 | 留 `core` |
 | `base/download.rs` `json_store.rs` `guard.rs` `extract.rs` `webfetch.rs` `config.rs`(ConfigStore) | 基础能力 | 留 `base` |
 
-**影响**：`core` 与 `base` 依赖方向反转（`base` 不再依赖 `core`，`core` 依赖 `base`）；所有 crate 的 `use mangosteen_core::` / `use mangosteen_base::` 需批量改；`layering.rs` C5 白名单重写。属高影响重构，建议独立里程碑推进。
+**影响**：`core` 与 `base` 依赖方向反转（`base` 不再依赖 `core`，`core` 依赖 `base`）；`platform` 当前依赖 `core` 的 `error/time/hardware/config`，需改为依赖 `base`；所有 crate 的 `use mangosteen_core::` / `use mangosteen_base::` 需批量改；`layering.rs` C5 白名单重写。属高影响重构，建议独立里程碑推进。
 
 ---
 
@@ -141,7 +177,7 @@ platform（OS 适配）
 1. **SSH 底座下沉**：`engine::remote` 的 `SshTarget` / `ssh_exec` / `ssh_exec_with_sudo` / `default_identity_key` / `ssh_key_auth_ok` 迁到 `platform::ssh`；engine、provider 改依赖 platform。
 2. **引擎执行逻辑上移**：把 §2.1 表中的函数从 provider 迁到 `engine`（`configure_node` / `download_model_node` / `start_node_engine` / `stop_service*` / `is_service_running*` / `engine_ports_busy` / `start_service` 等）。
 3. **编排接线 + 守护**：orchestration 的 25 处调用改指向 engine；更新 `layering.rs` C5/C7；provider 的 `Cargo.toml` 删除 `mangosteen-engine` 依赖。
-4. **core / base 语义归位**（§2.6，独立里程碑）：基础能力（time/privacy/transport/error/source/gguf/config 持久化）下沉 `base`；业务（state/models/quantize 台账）上移 `core`；反转依赖方向并重写 C5 白名单。
+4. **core / base 语义归位**（§2.6，独立里程碑）：base 保留纯基础能力（json_store/guard/download/extract/webfetch/ConfigStore + 从 core 迁入 error/time/privacy/transport/gguf/fs）；core 承载业务基础逻辑（model/estimate/policy/plan/cloud/net/source/template/config 业务 + 从 base 迁入 state/models/quantize）；反转依赖方向（core→base）、platform 改依赖 base、重写 C5 白名单。
 
 ---
 
