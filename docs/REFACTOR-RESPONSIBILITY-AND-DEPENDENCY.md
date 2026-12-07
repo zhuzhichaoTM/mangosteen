@@ -3,6 +3,8 @@
 > 记录时间：2026-12-07
 > 关联军规：`docs/RULES.md` 军规三（多云驱动抽象）、军规五（依赖方向自上而下）、军规六（五层架构完整与职责边界）
 > 结论：**当前实现存在架构违规，需重构。** 本文档作为后续重构的统一依据。
+>
+> 2026-12-07 复核：基于最新 10 条军规全量排查，确认违规集中在 provider/engine 职责越界（§2.1–2.3）与若干生产代码平台分支（§2.4）。军规体系整体能看护架构与功能，评估结论见 §五。
 
 ---
 
@@ -76,6 +78,25 @@ provider 内对 `engine::remote` 的 SSH 调用（`ssh_exec` / `SshTarget` / `de
 - `c7_provider_does_not_run_models`：目前只拦函数名，需加强为“provider 源码不得出现 `mangosteen_engine::`”。
 - 新增/保留 `c7_engine_plugin_is_the_only_runtime_contract`。
 
+### 2.4 生产代码平台分支越界（军规四）
+
+以下 `#[cfg(unix)]` 位于**生产代码**（非 `#[cfg(test)]` 模块），违反“平台差异只允许在 platform 与 cli”：
+
+| 文件 | 行号 | 说明 |
+|------|------|------|
+| `crates/engine/src/remote.rs` | 473 | `use std::os::unix::fs::PermissionsExt`（生产代码） |
+| `crates/provider/src/orchestrator.rs` | 1810 | 写证书文件后 `set_permissions(0o644)` |
+| `crates/provider/src/orchestrator.rs` | 2053 | 写 known_hosts 后 `set_permissions(0o600)` |
+
+> 其余 `#[cfg(unix)]`（`base/config.rs:308`、`base/guard.rs:212`、`engine/llama_cpp.rs:1599+`、`provider/net.rs:972+`、`provider/drivers/curl.rs:400` 等）均位于 `#[cfg(test)]` 测试模块内，不算违规。
+> 修复方向：把 `set_permissions` / `PermissionsExt` 收敛到 `platform::fs`（或 `platform::ssh`），engine/provider 调用平台函数，不直接写 `cfg(unix)`。
+
+### 2.5 军规八相关：生产代码 unwrap 密度偏高（观察项，非硬性违规）
+
+- 全仓 `unwrap()` 约 870 处（含测试）；生产文件 top：`base/state.rs`(64)、`core/template/mod.rs`(49)、`provider/compshare/driver.rs`(47)、`provider/net.rs`(42)、`provider/compshare/client.rs`(39)、`gateway/protocol.rs`(36) 等。
+- `layering.rs::no_unwrap_in_production_paths` 仅做密度阈值守护（< 3/kloc），当前通过；但部分热点文件密度接近阈值，重构时建议顺手替换为 `MnError` 传播，避免 `panic` 兜底破坏“错误契约”。
+- 结论：不列为阻断性违规，登记为重构优化项。
+
 ---
 
 ## 三、重构步骤（建议分三次提交，每步跑 `cargo test --workspace`）
@@ -91,3 +112,22 @@ provider 内对 `engine::remote` 的 SSH 调用（`ssh_exec` / `SshTarget` / `de
 - 跨 crate 大重构，涉及 provider 4993 行、engine、platform、orchestration 接线与守护测试，会短时影响部署主链路。
 - 必须按“SSH 下沉 → 引擎上移 → 编排接线”顺序推进，避免中间态编译断裂。
 - 每步提交后跑全量门禁（fmt / clippy / test / layering / e2e）。
+
+---
+
+## 五、军规符合性评估结论（2026-12-07 全量排查）
+
+| 军规 | 结论 | 依据 |
+|------|------|------|
+| 一 网关唯一收口 | ✅ 符合 | CLI 仅依赖 core/platform/base/gateway；`TcpStream` 仅用于回环 `/health` 自检（serve/ui/deploy，已被 C1 豁免）；无厂商 URL |
+| 二 引擎插件化 | ✅ 符合 | orchestration/gateway 无 `InferenceEngine::` 字面量（仅注释）；注册表内置 llama.cpp + strata + vLLM 三个 |
+| 三 多云驱动 + provider⟂engine | ❌ 违规 | provider→engine 依赖（91 处），见 §2.1–2.3 |
+| 四 平台差异收敛 | ⚠ 部分违规 | 3 处生产代码 `cfg(unix)`，见 §2.4；其余在 test 模块 |
+| 五 依赖方向自上而下 | ❌ 违规 | provider→engine 与军规五冲突，见 §2.1–2.3；其余 crate 方向正确 |
+| 六 五层完整与职责边界 | ✅ 基本符合 | 五层文件齐备；session 不感知算力；gateway 不实现推理（仅 curl 转发 + 后台线程） |
+| 七 验证门禁 | ✅ 符合 | CI verify 任务 + layering 23 用例全绿 |
+| 八 错误契约与回滚 | ✅ 基本符合 | MnError 20 变体 + code/exit_code/is_retryable；provision 失败 park_failed_instance 回滚；三段式 suggest；unwrap 密度为观察项 §2.5 |
+| 九 状态机与生命周期 | ✅ 符合 | `base/state.rs::transition` 白名单迁移 + InvalidTransition；Failed→Ready 放行；台账原子写 |
+| 十 安全红线 | ✅ 符合 | config show 脱敏；gateway.key 0600；curl `--max-redirs 0`；测试用注入 ConfigStore + tmpdir |
+
+**总体结论**：10 条军规能覆盖架构边界（分层/依赖/插件化/平台收敛）与功能底线（错误契约/状态机/安全），可有效防止架构与功能被误导破坏。当前唯一阻断性违规是 **provider 与 engine 未解耦（军规三/五）**，另有 3 处生产代码平台分支（军规四）需一并清理；其余符合。建议按 §三 三步重构，重构完成后再把 C5 白名单收紧为 `provider → core + platform`、C7 加强为禁止 `mangosteen_engine::`。
