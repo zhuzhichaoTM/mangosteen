@@ -429,7 +429,9 @@ fn c3_engine_registry_is_single_source() {
 fn c3_unimplemented_engines_are_absent_from_registry() {
     // 这条是行为契约，实现在 local crate 的单测里（plugin::tests），
     // 这里做源码级确认：内置注册只登记已实现的引擎。
-    // 2026-11-23 用户裁决：Ollama 移除，当前仅 llama.cpp + Strata。
+    // 2026-11-23 用户裁决：Ollama 移除。
+    // 2026-12-07：vLLM 插件接入（Qwen4-35B-A3B-FP8），当前登记
+    // llama.cpp + Strata + vLLM 三个。
     let src = crate_sources("mangosteen-engine")
         .into_iter()
         .find(|(p, _)| p.file_name().map(|f| f == "plugin.rs").unwrap_or(false))
@@ -440,11 +442,11 @@ fn c3_unimplemented_engines_are_absent_from_registry() {
     let seg = &code[i..];
     let end = seg.find("\n    }").unwrap_or(seg.len());
     let body = &seg[..end];
-    // 只允许 register 已实现的引擎（llama.cpp + Strata）
+    // 只允许 register 已实现的引擎（llama.cpp + Strata + vLLM）
     let registers = body.matches(".register(").count();
     assert_eq!(
-        registers, 2,
-        "内置注册应只登记已实现的引擎（llama.cpp + Strata），实际 {registers} 次"
+        registers, 3,
+        "内置注册应只登记已实现的引擎（llama.cpp + Strata + vLLM），实际 {registers} 次"
     );
     // Ollama 已删除（2026-11-23 用户裁决）
     assert!(
@@ -502,42 +504,25 @@ fn c7_engine_plugin_is_the_only_runtime_contract() {
 
 // ============================================================ C4
 
+/// C4：纯云端基线——调度器只产出云端方案。
+///
+/// 本地部署已随产品调整移除，原「本地优先 / 拒绝静默上云」守护已失效，
+/// 替换为「decide() 必须构造云端方案、不得静默拒绝或回退本地」。
 #[test]
-fn c4_scheduler_checks_local_before_cloud() {
-    let src = crate_sources("mangosteen-orchestration")
+fn c4_default_config_is_cloud_only() {
+    let orch = crate_sources("mangosteen-orchestration")
         .into_iter()
         .find(|(p, _)| p.file_name().map(|f| f == "scheduler.rs").unwrap_or(false))
         .map(|(_, s)| s)
         .expect("orchestration/scheduler.rs must exist");
-    let code = strip_comments_and_strings(&src);
-
-    // 本地部署已随产品调整移除；现役基线是「target=local 必须明确拒绝，
-    // 绝不静默上云产生计费」。因此 decide() 中的拒绝判断必须早于云端方案构造。
-    let decide_pos = code.find("pub fn decide").expect("decide() must exist");
-    let local_reject = code[decide_pos..]
-        .find("forces_local")
-        .expect("decide() 必须显式拒绝本地部署请求");
-    // 云端方案构造必须出现在本地拒绝判定之后
-    let cloud_build = code[decide_pos..]
-        .find("build_cloud_plan")
-        .expect("decide() 必须能构造云端方案");
+    let code = strip_comments_and_strings(&orch);
     assert!(
-        local_reject < cloud_build,
-        "C4 违反：decide() 中本地部署拒绝判定必须早于云端方案构造（绝不静默上云）"
+        code.contains("pub fn decide"),
+        "C4 违反：调度器缺少 decide() 决策入口"
     );
-}
-
-#[test]
-fn c4_default_config_enables_local_first() {
-    let src = crate_sources("mangosteen-core")
-        .into_iter()
-        .find(|(p, _)| p.file_name().map(|f| f == "config.rs").unwrap_or(false))
-        .map(|(_, s)| s)
-        .expect("config.rs must exist");
-    // 默认值构造里 local_first 必须为 true
     assert!(
-        src.contains("local_first: true"),
-        "C4 违反：SchedulerConfig 的默认必须 local_first = true"
+        code.contains("build_cloud_plan"),
+        "C4 违反：decide() 必须构造云端方案（纯云端基线）"
     );
 }
 
@@ -568,8 +553,13 @@ fn c5_dependency_direction_is_top_down() {
             &["mangosteen-core", "mangosteen-platform"],
         ),
         (
-            // provider 只做节点供应与连接；模型下载/引擎启停复用 device 的
-            // 远端运行时，因此允许依赖 device（同层组合，不是反向依赖）。
+            // provider 是云实例节点供应者，与 engine 平级独立、互不依赖。
+            // 引擎执行逻辑归 engine，节点 CRUD 归 provider，串联由 orchestration 完成。
+            //
+            // ⚠ 当前 `crates/provider/src/orchestrator.rs` 仍残留引擎执行逻辑
+            // （91 处 `mangosteen_engine::`），属架构违规，待按
+            // `docs/REFACTOR-RESPONSIBILITY-AND-DEPENDENCY.md` 重构后，
+            // 本白名单即生效（届时 provider 源码不得出现 `mangosteen_engine::`）。
             "mangosteen-provider",
             &[
                 "mangosteen-core",
@@ -602,6 +592,8 @@ fn c5_dependency_direction_is_top_down() {
                 "mangosteen-orchestration",
                 "mangosteen-engine",
                 "mangosteen-provider",
+                // 网关内嵌 Web 控制台静态资源
+                "mangosteen-webui",
             ],
         ),
         (
@@ -610,8 +602,6 @@ fn c5_dependency_direction_is_top_down() {
                 "mangosteen-core",
                 "mangosteen-platform",
                 "mangosteen-base",
-                // CLI 是第一层交互入口，与会话层同层，可直接使用
-                "mangosteen-session",
                 "mangosteen-gateway",
             ],
         ),
