@@ -97,6 +97,43 @@ provider 内对 `engine::remote` 的 SSH 调用（`ssh_exec` / `SshTarget` / `de
 - `layering.rs::no_unwrap_in_production_paths` 仅做密度阈值守护（< 3/kloc），当前通过；但部分热点文件密度接近阈值，重构时建议顺手替换为 `MnError` 传播，避免 `panic` 兜底破坏“错误契约”。
 - 结论：不列为阻断性违规，登记为重构优化项。
 
+### 2.6 core / base 分层语义倒置（军规六，架构性违规）
+
+**问题**：当前 `core` 被定义为“最底层领域层、零 IO”，`base` 依赖 `core`。但按“base = 单个基础功能能力（与业务无关）、core = 单个业务逻辑功能”的语义，`core` 应依赖 `base`，现状正好反了。
+
+**证据**：
+
+- `core` 名不副实，混入了 IO 与业务：
+  - `core/config.rs`：`std::fs::read_to_string` / `create_dir_all` / `write`（配置持久化，属基础能力）；
+  - `core/gguf.rs`：`File::open` / `BufReader` / `read_exact`（模型文件解析，属基础能力）；
+  - `core/estimate.rs` / `policy.rs` / `plan.rs` / `cloud.rs` / `template/`：资源评估、打分排序、部署方案、云实例抽象、模型模板（属业务逻辑）。
+- `base` 名不副实，混入了业务：
+  - `base/state.rs`：`DeploymentPlan` / `DeploymentStatus` / 部署台账（业务）；
+  - `base/models.rs`：`ModelSpec` / `ModelEntry` / 模型台账（业务）；
+  - `base/quantize.rs`：模型量化（业务工具）。
+- 真正“与业务无关的基础能力”反而散落在 `core`：`time.rs`（时间）、`privacy.rs`（脱敏）、`transport.rs`（HTTP DTO）、`source.rs`（源解析）、`error.rs`（错误类型）。
+
+**目标分层（重构后）**：
+
+```
+platform（OS 适配）
+ └─ base（纯基础能力：fs/json_store/time/privacy/transport/error/gguf 解析/config 读写/download/guard）
+     └─ core（业务逻辑：model/estimate/policy/plan/cloud/net/template/state 台账/models 台账/quantize）
+         └─ session / engine / provider
+             └─ orchestration → gateway → cli
+```
+
+**迁移清单**：
+
+| 现位置 | 内容 | 目标 |
+|--------|------|------|
+| `core/time.rs` `privacy.rs` `transport.rs` `error.rs` `source.rs` `gguf.rs` `config.rs`(持久化部分) | 基础能力 | `base` |
+| `base/state.rs` `models.rs` `quantize.rs` | 业务台账/工具 | `core` |
+| `core/estimate.rs` `policy.rs` `plan.rs` `cloud.rs` `net.rs` `template/` `model.rs` `hardware.rs` | 业务逻辑 | 留 `core` |
+| `base/download.rs` `json_store.rs` `guard.rs` `extract.rs` `webfetch.rs` `config.rs`(ConfigStore) | 基础能力 | 留 `base` |
+
+**影响**：`core` 与 `base` 依赖方向反转（`base` 不再依赖 `core`，`core` 依赖 `base`）；所有 crate 的 `use mangosteen_core::` / `use mangosteen_base::` 需批量改；`layering.rs` C5 白名单重写。属高影响重构，建议独立里程碑推进。
+
 ---
 
 ## 三、重构步骤（建议分三次提交，每步跑 `cargo test --workspace`）
@@ -104,6 +141,7 @@ provider 内对 `engine::remote` 的 SSH 调用（`ssh_exec` / `SshTarget` / `de
 1. **SSH 底座下沉**：`engine::remote` 的 `SshTarget` / `ssh_exec` / `ssh_exec_with_sudo` / `default_identity_key` / `ssh_key_auth_ok` 迁到 `platform::ssh`；engine、provider 改依赖 platform。
 2. **引擎执行逻辑上移**：把 §2.1 表中的函数从 provider 迁到 `engine`（`configure_node` / `download_model_node` / `start_node_engine` / `stop_service*` / `is_service_running*` / `engine_ports_busy` / `start_service` 等）。
 3. **编排接线 + 守护**：orchestration 的 25 处调用改指向 engine；更新 `layering.rs` C5/C7；provider 的 `Cargo.toml` 删除 `mangosteen-engine` 依赖。
+4. **core / base 语义归位**（§2.6，独立里程碑）：基础能力（time/privacy/transport/error/source/gguf/config 持久化）下沉 `base`；业务（state/models/quantize 台账）上移 `core`；反转依赖方向并重写 C5 白名单。
 
 ---
 
@@ -123,11 +161,11 @@ provider 内对 `engine::remote` 的 SSH 调用（`ssh_exec` / `SshTarget` / `de
 | 二 引擎插件化 | ✅ 符合 | orchestration/gateway 无 `InferenceEngine::` 字面量（仅注释）；注册表内置 llama.cpp + strata + vLLM 三个 |
 | 三 多云驱动 + provider⟂engine | ❌ 违规 | provider→engine 依赖（91 处），见 §2.1–2.3 |
 | 四 平台差异收敛 | ⚠ 部分违规 | 3 处生产代码 `cfg(unix)`，见 §2.4；其余在 test 模块 |
-| 五 依赖方向自上而下 | ❌ 违规 | provider→engine 与军规五冲突，见 §2.1–2.3；其余 crate 方向正确 |
-| 六 五层完整与职责边界 | ✅ 基本符合 | 五层文件齐备；session 不感知算力；gateway 不实现推理（仅 curl 转发 + 后台线程） |
+| 五 依赖方向自上而下 | ❌ 违规 | provider→engine 与军规五冲突，见 §2.1–2.3；core/base 语义倒置见 §2.6；其余 crate 方向正确 |
+| 六 五层完整与职责边界 | ⚠ 部分违规 | 五层文件齐备；session 不感知算力；gateway 不实现推理；但 core/base 职责倒置（§2.6） |
 | 七 验证门禁 | ✅ 符合 | CI verify 任务 + layering 23 用例全绿 |
 | 八 错误契约与回滚 | ✅ 基本符合 | MnError 20 变体 + code/exit_code/is_retryable；provision 失败 park_failed_instance 回滚；三段式 suggest；unwrap 密度为观察项 §2.5 |
 | 九 状态机与生命周期 | ✅ 符合 | `base/state.rs::transition` 白名单迁移 + InvalidTransition；Failed→Ready 放行；台账原子写 |
 | 十 安全红线 | ✅ 符合 | config show 脱敏；gateway.key 0600；curl `--max-redirs 0`；测试用注入 ConfigStore + tmpdir |
 
-**总体结论**：10 条军规能覆盖架构边界（分层/依赖/插件化/平台收敛）与功能底线（错误契约/状态机/安全），可有效防止架构与功能被误导破坏。当前唯一阻断性违规是 **provider 与 engine 未解耦（军规三/五）**，另有 3 处生产代码平台分支（军规四）需一并清理；其余符合。建议按 §三 三步重构，重构完成后再把 C5 白名单收紧为 `provider → core + platform`、C7 加强为禁止 `mangosteen_engine::`。
+**总体结论**：10 条军规能覆盖架构边界（分层/依赖/插件化/平台收敛）与功能底线（错误契约/状态机/安全），可有效防止架构与功能被误导破坏。当前阻断性违规有两类：**provider 与 engine 未解耦（军规三/五，§2.1–2.3）** 与 **core/base 分层语义倒置（军规六，§2.6）**；另有 3 处生产代码平台分支（军规四，§2.4）需一并清理。建议按 §三 四步重构（前两步解耦 provider/engine，第三步编排接线，第四步 core/base 归位），重构完成后再把 C5 白名单收紧为 `provider → core + platform`、C7 加强为禁止 `mangosteen_engine::`。
