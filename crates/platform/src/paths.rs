@@ -21,10 +21,7 @@
 
 use std::path::PathBuf;
 
-// 平台差异路径：公共签名不变，实现来自当前 target 的 os 目录。
-pub use crate::os::paths_impl::{
-    cache_dir, config_dir, home_dir, log_dir, models_dir, system_config_dir,
-};
+use crate::identity::CONFIG_DIR;
 
 /// 配置文件的候选路径。
 ///
@@ -69,6 +66,119 @@ pub type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 /// 用真实进程环境读取。
 pub fn real_env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// 用户主目录。
+///
+/// * Unix：`$HOME`，缺失时回退 `/tmp`（不 panic，保证 CLI 可运行）
+/// * Windows：`%USERPROFILE%`
+pub fn home_dir(env: EnvLookup<'_>) -> PathBuf {
+    if let Some(h) = env("MANGOSTEEN_HOME") {
+        return PathBuf::from(h);
+    }
+    if cfg!(target_os = "windows") {
+        if let Some(p) = env("USERPROFILE") {
+            return PathBuf::from(p);
+        }
+    }
+    if let Some(h) = env("HOME") {
+        return PathBuf::from(h);
+    }
+    PathBuf::from("/tmp")
+}
+
+/// 用户配置目录。
+pub fn config_dir(env: EnvLookup<'_>) -> PathBuf {
+    if let Some(p) = env("MANGOSTEEN_CONFIG_DIR") {
+        return PathBuf::from(p);
+    }
+    let home = home_dir(env);
+    if cfg!(target_os = "macos") {
+        home.join("Library")
+            .join("Application Support")
+            .join(CONFIG_DIR)
+    } else if cfg!(target_os = "windows") {
+        env("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+            .join(CONFIG_DIR)
+    } else {
+        env("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+            .join(CONFIG_DIR)
+    }
+}
+
+/// 模型库目录（数据目录）。
+pub fn models_dir(env: EnvLookup<'_>) -> PathBuf {
+    if let Some(p) = env("MANGOSTEEN_MODELS_DIR") {
+        return PathBuf::from(p);
+    }
+    let home = home_dir(env);
+    if cfg!(target_os = "macos") {
+        home.join("Library")
+            .join("Application Support")
+            .join(CONFIG_DIR)
+            .join("models")
+    } else if cfg!(target_os = "windows") {
+        env("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Local"))
+            .join(CONFIG_DIR)
+            .join("models")
+    } else {
+        env("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local").join("share"))
+            .join(CONFIG_DIR)
+            .join("models")
+    }
+}
+
+/// 下载缓存目录。
+pub fn cache_dir(env: EnvLookup<'_>) -> PathBuf {
+    if let Some(p) = env("MANGOSTEEN_CACHE_DIR") {
+        return PathBuf::from(p);
+    }
+    let home = home_dir(env);
+    if cfg!(target_os = "macos") {
+        home.join("Library").join("Caches").join(CONFIG_DIR)
+    } else if cfg!(target_os = "windows") {
+        env("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Local"))
+            .join(CONFIG_DIR)
+            .join("cache")
+    } else {
+        env("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".cache"))
+            .join(CONFIG_DIR)
+    }
+}
+
+/// 日志目录。
+pub fn log_dir(env: EnvLookup<'_>) -> PathBuf {
+    if let Some(p) = env("MANGOSTEEN_LOG_DIR") {
+        return PathBuf::from(p);
+    }
+    let home = home_dir(env);
+    if cfg!(target_os = "macos") {
+        home.join("Library").join("Logs").join(CONFIG_DIR)
+    } else if cfg!(target_os = "windows") {
+        env("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Local"))
+            .join(CONFIG_DIR)
+            .join("logs")
+    } else {
+        env("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local").join("state"))
+            .join(CONFIG_DIR)
+            .join("log")
+    }
 }
 
 /// API 网关 PID 文件路径。
@@ -128,6 +238,15 @@ pub fn claude_settings_file(env: EnvLookup<'_>) -> PathBuf {
 /// 备份/迁移时应该一起搬走。
 pub fn sessions_file(env: EnvLookup<'_>) -> PathBuf {
     config_dir(env).join("sessions.json")
+}
+
+/// 系统级配置目录（只读兜底）。Windows 无此概念，返回 `None`。
+pub fn system_config_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "windows") {
+        None
+    } else {
+        Some(PathBuf::from("/etc").join(CONFIG_DIR))
+    }
 }
 
 /// 组装 [`ConfigPaths`]，供 core 的配置发现逻辑使用。

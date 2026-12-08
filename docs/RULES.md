@@ -87,31 +87,32 @@ qwen4 的四类差异均下沉插件：下载所有权（`model_provisioning` �
 
 ---
 
-## 军规四：平台差异收敛到 platform/os 目录
+## 军规四：平台差异内联在 platform 功能文件内
 
 **条文**
 
-所有平台差异（`cfg(target_os)`、`cfg(unix)`、`cfg(windows)`、`libc::`、`windows_sys::`、`std::os::unix`/`std::os::windows`）必须只出现在 `mangosteen-platform/src/os/` 目录。**platform 主目录（`src/*.rs`）的生产代码零 `cfg` 分支**：`docconv`/`fs`/`hardware`/`paths`/`process`/`resmon`/`ssh` 等公共入口只保留平台无关的签名与流程，内部转发到当前 target 的 os 实现。
+所有平台差异（`cfg(target_os)`、`cfg(unix)`、`cfg(windows)`、`libc::`、`windows_sys::`、`std::os::unix`/`std::os::windows`）必须只出现在 `mangosteen-platform` crate。**按功能文件为单位组织**：`docconv.rs`/`fs.rs`/`hardware.rs`/`paths.rs`/`process.rs`/`resmon.rs`/`ssh.rs` 等每个功能一份文件，在该文件内用 `#[cfg(target_os)]` / `#[cfg(unix)]` 分支表达各操作系统差异——打开一个文件即可看到该功能的全貌。
 
-差异实现按操作系统分目录：
+> ⚠️ 2026-12-08 决策回退：曾短暂按操作系统拆成 `src/os/{macos,linux,windows,other}/` 目录，但导致功能散落、难以看全貌，已取消。恢复为「功能文件内 cfg 分支」的原有形式（platform 原始组织方式）。`crates/platform/src/os/` 目录不得存在。
 
 ```text
-crates/platform/src/os/
-├── mod.rs          # 唯一编译期选择点：#[cfg(target_os = "...")] 选目录
-├── macos/          # macOS 差异实现
-├── linux/          # Linux 差异实现
-├── windows/        # Windows 差异实现
-├── other/          # 其他平台兜底（不编造探测结果）
-└── unix/           # macOS/Linux 无差异的共享实现，由两个目录复用
+crates/platform/src/
+├── docconv.rs     # 文档转换：文件内 #[cfg] 选 textutil / pdftotext / Word COM
+├── fs.rs          # 文件权限/磁盘空间：文件内 #[cfg(unix)] / #[cfg(windows)]
+├── hardware.rs    # 硬件采集：文件内 #[cfg(target_os)] 选各平台采集函数
+├── paths.rs       # 路径解析：文件内 #[cfg] 选各平台目录约定
+├── process.rs     # 进程管理：文件内 #[cfg] 选信号/查找/端口探测实现
+├── resmon.rs      # 资源采样：文件内 #[cfg] 选各平台采样 syscall
+└── ssh.rs         # SSH 适配：文件内 #[cfg] 选可执行名/askpass 脚本
 ```
 
-编译发布件时 `cargo build --target <triple>` 只会编译目标 OS 目录，其他平台代码不进发布件；发布矩阵必须覆盖 macOS（x86_64/aarch64）、Linux（x86_64/aarch64）、Windows（x86_64-msvc）。
+编译发布件时 `cargo build --target <triple>` 只展开当前 target 的 `#[cfg]` 分支，其他平台代码不进发布件；发布矩阵必须覆盖 macOS（x86_64/aarch64）、Linux（x86_64/aarch64）、Windows（x86_64-msvc）。
 
 `core`/`gateway`/`session`/`engine`/`provider`/`orchestration` 生产代码禁止出现平台分支或直接调平台 API（测试模块内的 `cfg` 不算违规）；仅 `mangosteen-cli` 的终端控制允许例外。路径一律用 `PathBuf`，外部命令经 `platform::process`。
 
 **检查方式**
 
-- `c2_platform_os_differences_are_isolated_in_os_dir`（platform 主目录生产代码零 `cfg` + os 目录结构完整）
+- `c2_platform_os_differences_are_in_feature_files`（os 目录不存在 + 关键功能文件内含 cfg 分支 + platform 保留 target-specific 依赖）
 - `c2_release_matrix_covers_all_os_targets`（五大交叉编译 target 全覆盖）
 - `c2_core_has_no_platform_branches` / `c2_gateway_has_no_platform_branches`
 - `c2_core_no_direct_syscall_deps`（core 不得直接依赖 libc/windows-sys）
@@ -125,7 +126,7 @@ crates/platform/src/os/
 
 各 crate 依赖方向必须严格自上而下，禁止反向依赖。2026-12-08 `base` 与 `platform` 融合为单层 `platform` 后：
 
-- **`platform` 不依赖任何自家 crate**：唯一最底层，承载系统相关基础能力与 OS 差异（隔离在 `src/os/`）；
+- **`platform` 不依赖任何自家 crate**：唯一最底层，承载系统相关基础能力与 OS 差异（内联在各功能文件内 cfg 分支）；
 - **`core` → `platform`**：业务基础逻辑层，GGUF 解析、模型规格推导、量化词表、模型台账、下载/量化与远端模型下载执行均在此层；
 - `session` → `core` + `platform`：只记录状态，不感知算力来源；
 - **`engine` → `core` + `platform`**：承载引擎插件与远端节点上的引擎生命周期（`engine::node`）；
@@ -135,7 +136,7 @@ crates/platform/src/os/
 - `cli` → `core` + `platform` + `gateway`；
 - `webui` 无 Rust 依赖。
 
-**`mangosteen-base` 已删除**：workspace、各 crate manifest、源码与测试中均不得残留 `mangosteen-base`/`mangosteen_base` 引用。上层直接依赖 `mangosteen-platform` 的公共 API，平台差异由 os 目录在编译期消化，上层无感。
+**`mangosteen-base` 已删除**：workspace、各 crate manifest、源码与测试中均不得残留 `mangosteen-base`/`mangosteen_base` 引用。上层直接依赖 `mangosteen-platform` 的公共 API，平台差异由各功能文件内的 cfg 分支在编译期消化，上层无感。
 
 > SSH/远端执行底座在 `platform::remote`，engine 与 provider 平级共用；权限与磁盘空间原语在 `platform::fs`（转发 os 实现）。
 
@@ -155,7 +156,7 @@ crates/platform/src/os/
 
 - `session` 只记录状态、**不感知算力来源**；
 - `gateway` 不实现推理、只做路由与协议适配；
-- **`platform` 是系统基础能力层**：只放与操作系统相关的能力（路径约定、文件权限、进程与信号、硬件采集、资源监控、SSH 适配、文档转换命令选择），实现按 os 目录隔离；公钥/时间/脱敏/错误契约等无平台差异的通用基础能力也在 platform；
+- **`platform` 是系统基础能力层**：只放与操作系统相关的能力（路径约定、文件权限、进程与信号、硬件采集、资源监控、SSH 适配、文档转换命令选择），差异以 cfg 分支内联在功能文件内；公钥/时间/脱敏/错误契约等无平台差异的通用基础能力也在 platform；
 - **`core` 承载大模型与推理能力**：GGUF 解析、量化词表、模型规格推导、模型台账、下载/量化与远端模型下载执行；业务领域类型（`Config`/`ModelSpec`/`DeploymentPlan`）同在 core；
 - `provider` 不运行模型（见军规三）；
 - `engine` 不向上层暴露 HTTP。
@@ -234,6 +235,6 @@ cargo test --workspace
 
 ## 附：军规维护
 
-- 新增军规需项目维护者确认，追加到本文档并注明日期与案例；军规二（2026-12-07，qwen4 适配绕过 C3 检查案例，原军规十一）；军规四/五/六（2026-12-08，base 与 platform 融合为单层 platform、OS 差异目录隔离、GGUF 上移 core）；
+- 新增军规需项目维护者确认，追加到本文档并注明日期与案例；军规二（2026-12-07，qwen4 适配绕过 C3 检查案例，原军规十一）；军规四/五/六（2026-12-08，base 与 platform 融合为单层 platform、OS 差异改回功能文件内 cfg 分支、GGUF 上移 core）；
 - 每次违规复盘后，若教训具有普适性，应沉淀为新的军规条目；
 - 本文档与 `docs/COMMANDS.md`（指令）、`docs/DESIGN.md`（设计）、`docs/REFACTOR-RESPONSIBILITY-AND-DEPENDENCY.md`（重构依据）并列，均为强制约束。

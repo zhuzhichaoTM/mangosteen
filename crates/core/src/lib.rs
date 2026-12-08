@@ -16,7 +16,7 @@
 //!        │
 //! 业务基础逻辑层 (mangosteen-core)   ← 本 crate
 //!        │
-//! 平台基础层 (mangosteen-platform)   ← 唯一最底层，OS 差异隔离在 src/os/
+//! 平台基础层 (mangosteen-platform)   ← 唯一最底层，OS 差异内联在各功能文件 cfg 分支
 //! ```
 //!
 //! ## 分层约束

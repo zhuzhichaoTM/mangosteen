@@ -8,7 +8,7 @@
 //! | 编号 | 约束 | 校验方式 |
 //! |------|------|----------|
 //! | C1 | 网关唯一收口：CLI 不直连本地引擎 / 云厂商抽象 | 检查 CLI 的 Cargo.toml 依赖与源码 `use` |
-//! | C2 | 平台无关：核心层不出现 `cfg(target_os)`；OS 差异只在 platform/os | 扫描 core/gateway/session 源码 + platform/os 目录结构 |
+//! | C2 | 平台无关：核心层不出现 `cfg(target_os)`；OS 差异在 platform 功能文件内 | 扫描各层源码 + 禁止 platform/os 目录 |
 //! | C3 | **推理引擎插件化**：编排主链路不出现引擎专属分支 | 扫描 gateway/scheduler/assess，要求经注册表分发 |
 //! | C4 | 本地优先：`Scheduler::decide` 对本地可行输入必然返回本地 | 已在 scheduler 单测中覆盖，这里再做源码级检查 |
 //! | C5 | 分层方向：只允许依赖更底层 | 检查各 crate 的依赖声明 |
@@ -366,57 +366,51 @@ fn c2_gateway_has_no_platform_branches() {
     }
 }
 
-/// C2：OS 差异实现必须隔离在 `platform/src/os/` 目录。
+/// C2：OS 差异必须以「功能文件为单位」内联 `#[cfg]` 分支，不按操作系统拆目录。
 ///
-/// 2026-12-08 base/platform 融合后：platform 是唯一最底层，平台主目录的
-/// 生产代码**零** `cfg` 分支——编译期选择只发生在 `os/mod.rs`，实现按
-/// `os/{macos,linux,windows,other}/` 分目录存放。
+/// 2026-12-08 决策回退：按 OS 拆目录让功能散落、看不到全貌，恢复为
+/// 「一个功能一份文件，文件内用 `#[cfg(target_os)]` / `#[cfg(unix)]` 适配各平台」。
+/// platform 是唯一最底层；OS 分支允许出现在 platform 的功能文件内，
+/// 但上层 crate（core/session/engine/provider/gateway）仍禁止出现（由
+/// `c2_platform_code_is_centralized` 守护）。
 #[test]
-fn c2_platform_os_differences_are_isolated_in_os_dir() {
+fn c2_platform_os_differences_are_in_feature_files() {
+    // 1) 不得再按操作系统拆目录。
     let os_dir = repo_root().join("crates/platform/src/os");
-    for platform in ["macos", "linux", "windows", "other"] {
-        assert!(
-            os_dir.join(platform).is_dir(),
-            "C2 违反：缺少 OS 差异目录 crates/platform/src/os/{platform}"
-        );
-    }
     assert!(
-        os_dir.join("mod.rs").is_file(),
-        "C2 违反：缺少 OS 目录编译期选择入口 os/mod.rs"
+        !os_dir.exists(),
+        "C2 违反：crates/platform/src/os/ 目录应已取消，OS 差异改回功能文件内 cfg 分支"
     );
-    let selector = std::fs::read_to_string(os_dir.join("mod.rs")).unwrap_or_default();
-    for os in ["macos", "linux", "windows"] {
+
+    // 2) 平台差异确实内联在功能文件内（正向断言：关键文件含 cfg 分支）。
+    let required_cfg_files = [
+        "fs.rs",
+        "paths.rs",
+        "docconv.rs",
+        "hardware.rs",
+        "process.rs",
+        "resmon.rs",
+        "ssh.rs",
+    ];
+    for name in required_cfg_files {
+        let path = repo_root().join("crates/platform/src").join(name);
+        let src = std::fs::read_to_string(&path).unwrap_or_default();
+        let src = strip_test_modules(&src);
+        let code = strip_comments_and_strings(&src);
         assert!(
-            selector.contains(&format!(r#"target_os = "{os}""#)),
-            "C2 违反：os/mod.rs 缺少 `target_os = \"{os}\"` 编译期选择"
+            code.contains("cfg(") || code.contains("cfg!("),
+            "C2 违反：功能文件 {name} 缺少平台差异 cfg 分支（应在本文件内适配各 OS）"
         );
     }
 
-    // platform 主目录（不含 os/）的生产代码不得出现 OS 分支。
-    for (path, src) in crate_sources("mangosteen-platform") {
-        if path.starts_with(&os_dir) {
-            continue;
-        }
-        let src = strip_test_modules(&src);
-        let code = strip_comments_and_strings(&src);
-        for pat in [
-            "cfg(target_os",
-            "cfg!(target_os",
-            "cfg(unix)",
-            "cfg!(unix)",
-            "cfg(windows)",
-            "cfg!(windows)",
-            "std::os::unix",
-            "std::os::windows",
-        ] {
-            assert!(
-                !code.contains(pat),
-                "C2 违反：{} 出现平台分支 `{pat}`。\
-                 OS 差异必须收敛到 crates/platform/src/os/。",
-                path.display()
-            );
-        }
-    }
+    // 3) 平台专属 syscall API 只允许出现在 platform（上层由
+    //    c2_platform_code_is_centralized / c2_core_no_direct_syscall_deps 守护）。
+    //    这里确认 platform 的 Cargo.toml 仍持有 target-specific 依赖。
+    let manifest = crate_manifest("mangosteen-platform");
+    assert!(
+        manifest.contains("cfg(unix)") || manifest.contains("target_os"),
+        "C2 违反：platform 应保留 target-specific 依赖声明"
+    );
 }
 
 /// C2：交叉编译发布件必须按平台隔离——发布矩阵覆盖五大 target。
@@ -440,9 +434,8 @@ fn c2_release_matrix_covers_all_os_targets() {
 
 #[test]
 fn c2_core_no_direct_syscall_deps() {
-    // 2026-12-08 方案 B：core 只见 base（平台能力经 base 门面），仍
-    // **不得直接依赖** libc / windows-sys——syscall 差异只允许收敛在
-    // mangosteen-platform。
+    // 2026-12-08：core **不得直接依赖** libc / windows-sys——syscall
+    // 差异只允许收敛在 mangosteen-platform 的功能文件内。
     let manifest = crate_manifest("mangosteen-core");
     assert!(!manifest.contains("libc"), "core 不得直接依赖 libc");
     assert!(
@@ -468,7 +461,7 @@ fn c2_platform_code_is_centralized() {
     ] {
         assert!(!allowed.contains(crate_name));
         for (path, src) in crate_sources(crate_name) {
-            // 2026-12-08 base/platform 融合：平台差异只在 platform 的 os/ 目录。
+            // 2026-12-08 决策回退：平台差异在 platform 功能文件内 cfg 分支。
             // 测试模块允许用 cfg(unix) 造平台专属夹具；只扫生产代码。
             let src = strip_test_modules(&src);
             let code = strip_comments_and_strings(&src);
@@ -911,7 +904,7 @@ fn c4_default_config_is_cloud_only() {
 fn c5_dependency_direction_is_top_down() {
     // 每层只允许依赖更底层。
     // 2026-12-08 base/platform 融合后的方向（军规五/六）：
-    //   platform（唯一最底层，OS 差异隔离在 src/os/）
+    //   platform（唯一最底层，OS 差异在各功能文件内 cfg 分支）
     //     ↑
     //   core / session / engine / provider → orchestration → gateway → cli
     // 上层只见 core + platform；mangosteen-base 已删除。

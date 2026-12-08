@@ -6,8 +6,9 @@
 //! ## 铁律
 //!
 //! 上层（core / gateway / engine / provider / orchestration / cli）通过本 crate
-//! 的公共 API 取用平台能力；OS 差异全部隔离在 `src/os/` 目录，上层不写任何
-//! `cfg` 分支。本 crate 自身**不得依赖任何 mangosteen 自家 crate**
+//! 的公共 API 取用平台能力，上层不写任何 `cfg` 分支。OS 差异以 `#[cfg]` 分支
+//! **内联在各功能文件内**（一个功能一份文件，打开即可看到全貌），不按操作系统
+//! 拆目录。本 crate 自身**不得依赖任何 mangosteen 自家 crate**
 //! （它是依赖图唯一最底层）。
 //! `cargo test -p mangosteen-platform` 与 `crates/cli/tests/layering.rs`
 //! 会检查这条约束。
@@ -44,7 +45,6 @@ pub mod hardware;
 pub mod hardware_profile;
 pub mod identity;
 pub mod json_store;
-pub(crate) mod os;
 pub mod paths;
 pub mod privacy;
 pub mod process;
@@ -55,9 +55,53 @@ pub mod time;
 pub mod transport;
 pub mod webfetch;
 
-// 平台标识常量：由 `src/os/{macos,linux,windows,other}` 按 target 编译期选择。
-// 这些函数只用于日志/诊断与可执行文件定位，不参与业务决策。
-pub use crate::os::platform_impl::{arch_name, engine_binary_name, os_name, quantizer_binary_name};
+// 平台标识常量：仅用于日志/诊断与可执行文件定位，不参与业务决策。
+// 平台差异以 cfg! 分支内联在本文件，编译期只展开当前 target 分支。
+
+/// 当前平台标识。用于日志与诊断输出，不参与业务决策。
+pub const fn os_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        "unknown"
+    }
+}
+
+/// 当前 CPU 架构标识。
+pub const fn arch_name() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        "unknown"
+    }
+}
+
+/// 本平台 llama-server 可执行文件名。Windows 需要 `.exe` 后缀。
+pub const fn engine_binary_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    }
+}
+
+/// 本平台 `llama-quantize` 可执行文件名。
+///
+/// 与 `llama-server` 同目录发布（llama.cpp 的 release 包一起给），
+/// 所以量化工具的定位复用同一套搜索目录。
+pub const fn quantizer_binary_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "llama-quantize.exe"
+    } else {
+        "llama-quantize"
+    }
+}
 
 #[cfg(test)]
 mod tests {

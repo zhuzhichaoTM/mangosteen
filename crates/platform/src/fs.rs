@@ -7,24 +7,12 @@
 //! * **原子写**：先写临时文件再 `rename`，避免断电/崩溃导致配置或台账半截损坏。
 //! * **权限收敛**：存放密钥的配置文件按 `0600` 权限创建（Windows 用 ACL 继承）。
 //! * **路径规范化**：在真实路径上解析符号链接后再做白名单判断，防止绕过。
-//!
-//! ## OS 差异隔离
-//!
-//! 权限位与磁盘空间的平台实现放在 `src/os/{macos,linux,windows,other}/fs.rs`
-//! （Unix 共享实现在 `src/os/unix/fs.rs`），由 `os/mod.rs` 编译期选择。
-//! 本文件只保留平台无关流程与公共 API 签名。
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::error::{MnError, MnResult};
-
-// 平台差异能力：公共签名不变，实现来自当前 target 的 os 目录。
-pub use crate::os::fs_impl::{
-    available_space, ensure_private_dir, set_permissions_mode, set_private_dir,
-    set_private_permissions, write_private_file,
-};
 
 /// 原子写文件。
 ///
@@ -127,6 +115,10 @@ pub fn atomic_write_private(path: &Path, contents: &[u8]) -> MnResult<()> {
     set_private_permissions(path)
 }
 
+/// 把文件权限收紧为 `0600`。
+///
+/// Windows 无 POSIX 权限位，改为依赖 `%APPDATA%` 目录本身的 ACL 继承，
+/// 此处为无操作（但保留接口，便于未来加 ACL 调用）。
 /// P1-3 关键安全事件双写（2026-11-19）：deploy/stop/加密/密钥轮换等
 /// 高危事件除正常日志外，追加一行到 `{config_dir}/audit-critical.log`
 ///（600）——本地主审计日志被 truncate 时，这份独立第二记录可用于事后
@@ -148,6 +140,74 @@ pub fn audit_critical(event: &str) {
         let _ = writeln!(f, "{ts} {event}");
         let _ = set_private_permissions(&path);
     }
+}
+
+/// 收紧目录权限为 0700（Unix；非 Unix 平台忽略）。
+///
+/// P1 日志目录（audit）等含敏感内容的目录用——gateway 层禁止直接
+/// `cfg(unix)`（平台差异必须走本 crate）。
+pub fn set_private_dir(path: &Path) -> MnResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .map_err(|e| MnError::io(format!("设置目录权限 {}", path.display()), &e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// 按给定 mode 设置文件权限位（unix：chmod；windows：当前为空操作）。
+///
+/// 2026-12-07 provider/engine 职责归位：为收敛生产代码里的
+/// `std::os::unix::fs::PermissionsExt` 直接引用（军规四）而设——
+/// 证书（0o644）、known_hosts（0o600）等场景由调用方传 mode。
+pub fn set_permissions_mode(path: &Path, mode: u32) -> MnResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|e| {
+            MnError::Io {
+                context: format!("设置 {} 权限 {mode:#o}", path.display()),
+                reason: e.to_string(),
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
+pub fn set_private_permissions(path: &Path) -> MnResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // 配置/askpass 文件可能含 API Key 或 SSH 密码，
+        // 脚本必须可执行且仅属主可访问，否则 ssh 会报
+        // `ssh_askpass: exec(...) Permission denied`。
+        let mode = if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.contains("askpass"))
+            .unwrap_or(false)
+        {
+            0o700
+        } else {
+            0o600
+        };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|e| MnError::io(format!("设置权限 {}", path.display()), &e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 /// 解析真实路径（跟随符号链接）。
@@ -179,6 +239,122 @@ pub fn is_within_any(path: &Path, allowed_roots: &[&Path]) -> bool {
 /// 确保目录存在。
 pub fn ensure_dir(path: &Path) -> MnResult<()> {
     fs::create_dir_all(path).map_err(|e| MnError::io(format!("创建目录 {}", path.display()), &e))
+}
+
+/// 确保私密目录存在并收紧权限（Unix 0700）。
+///
+/// 用于存放厂商密钥的 `secrets/` 目录：目录本身不能让同机其它用户
+/// 列目录，否则即使文件 0600 也能被探测到文件名。
+pub fn ensure_private_dir(path: &Path) -> MnResult<()> {
+    ensure_dir(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// 写入私密文件（厂商密钥等）：内容落盘并收紧权限（Unix 0600）。
+///
+/// 为什么在 platform：文件权限是平台差异，按基线必须收敛到本层，
+/// 上层（gateway/orchestration）不允许出现 `cfg(unix)`。
+pub fn write_private_file(path: &Path, content: &str) -> MnResult<()> {
+    fs::write(path, content).map_err(|e| MnError::io(format!("写入 {}", path.display()), &e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| MnError::io(format!("收紧 {} 权限", path.display()), &e))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// 查询目录所在分区可用空间（字节）。
+///
+/// 下载前预检要用：模型动辄几 GiB，等写到一半发现磁盘满，比提前拒绝糟得多
+/// （`.part` 会占着空间，用户还得手工清）。
+///
+/// 目录不存在时退回其最近的已存在父目录——首次使用时模型库目录还没建，
+/// 此时父分区的剩余空间才是真实可用的。
+pub fn available_space(path: &Path) -> MnResult<u64> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+
+        let mut probe = if path.exists() {
+            Some(path.to_path_buf())
+        } else {
+            path.ancestors().nth(1).map(|p| p.to_path_buf())
+        };
+        // 往上找到第一个真实存在的目录
+        while let Some(p) = probe.clone() {
+            if p.exists() {
+                break;
+            }
+            probe = p.parent().map(|x| x.to_path_buf());
+        }
+        let Some(p) = probe else {
+            return Err(MnError::io(
+                format!("查询磁盘空间 {}", path.display()),
+                &std::io::Error::from(std::io::ErrorKind::NotFound),
+            ));
+        };
+
+        let c = CString::new(p.to_string_lossy().as_bytes()).map_err(|_| {
+            MnError::io(
+                format!("查询磁盘空间 {}", p.display()),
+                &std::io::Error::from(std::io::ErrorKind::InvalidInput),
+            )
+        })?;
+        // SAFETY: statvfs 只写本函数提供的栈上缓冲区；指针在调用期间有效。
+        unsafe {
+            let mut st: libc::statvfs = std::mem::zeroed();
+            if libc::statvfs(c.as_ptr(), &mut st) == 0 {
+                return Ok(st.f_bavail as u64 * st.f_frsize);
+            }
+        }
+        Err(MnError::Io {
+            context: format!("查询磁盘空间 {}", p.display()),
+            reason: "statvfs 调用失败".to_string(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows 无 statvfs；用 GetDiskFreeSpaceExW
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let mut buf: Vec<u16> = path.as_os_str().encode_wide().collect();
+            buf.push(0);
+            let mut free: u64 = 0;
+            // SAFETY: 传入以 NUL 结尾的宽字符串与三个可写 u64
+            let ok = unsafe {
+                windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                    buf.as_ptr(),
+                    &mut free as *mut u64 as *mut _,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                return Ok(free);
+            }
+            return Err(MnError::Io {
+                context: format!("查询磁盘空间 {}", path.display()),
+                reason: "GetDiskFreeSpaceExW 失败".to_string(),
+            });
+        }
+        #[allow(unreachable_code)]
+        Err(MnError::Io {
+            context: format!("查询磁盘空间 {}", path.display()),
+            reason: "当前平台不支持查询可用空间".to_string(),
+        })
+    }
 }
 
 /// 人类可读字节数。

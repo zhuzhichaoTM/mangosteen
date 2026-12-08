@@ -101,7 +101,7 @@
 │ 第五层  基础支撑层                                           │
 │  mangosteen-core（领域类型 / GGUF / 模型台账 / 下载 / 量化）    │
 │  mangosteen-platform（唯一最底层：路径/进程/硬件/信号/docconv）  │
-│    └─ src/os/{macos,linux,windows,other}/ 编译期隔离 OS 差异    │
+│    └─ 各功能文件内 #[cfg] 分支适配 OS（不按 OS 拆目录）          │
 └───────────────────────────────────────────────────────────┘
 ```
 
@@ -119,7 +119,7 @@
 | 四 | `mangosteen-engine` | ~3,700 行 | 引擎插件、进程运行时、远端执行 |
 | 四 | `mangosteen-provider` | ~17,500 行 | 云驱动（compshare 专用 + REST 通用）、隧道 |
 | 五 | `mangosteen-core` | ~12,000 行 | 领域契约、GGUF/模型规格、台账、下载/量化、纯算法 |
-| 五 | `mangosteen-platform` | ~5,000 行 | 唯一最底层；OS 差异隔离在 src/os/，主目录零 cfg 分支 |
+| 五 | `mangosteen-platform` | ~5,000 行 | 唯一最底层；OS 差异以 cfg 分支内联在各功能文件内 |
 
 `Gateway` 是 `Orchestrator` 的类型别名（gateway.rs），网关不持有执行状态——编排实体在第三层，网关只做转发与收口。
 
@@ -128,7 +128,7 @@
 严格自上而下，`platform` 是唯一最底层（不依赖任何自家 crate），`base` 已融合进 platform。
 
 ```
-platform（唯一最底层，OS 差异在 src/os/）
+platform（唯一最底层，OS 差异在各功能文件内 cfg 分支）
    ↑
 core（领域类型 / GGUF / 模型台账 / 下载 / 量化）
    ↑        ↑        ↑
@@ -814,7 +814,7 @@ TOML 语法损坏 → 重命名为 `config.toml.corrupt-<时间戳>` 并警告�
 | crate | 单元测试 | 备注 |
 |-------|---------|------|
 | `core` | 见 `cargo test` 输出 | 领域类型、GGUF、台账、下载/量化 |
-| `platform` | 163 | 含真实 syscall；OS 差异实现在 src/os/ |
+| `platform` | 163 | 含真实 syscall；OS 差异在功能文件内 cfg 分支 |
 | `engine` | 33 + 1 ignored | 假引擎脚本 |
 | `provider` | 293 | MockTransport / FakeDriver |
 | `orchestration` | 63 | 不变量 I1–I4 |
@@ -842,7 +842,7 @@ DESIGN.md 必须覆盖 7 个核心 crate 名与 7 个主题词（资源评估引
 | 编号 | 约束 | 校验方式 |
 |------|------|---------|
 | C1 | 网关唯一收口 | CLI 的 Cargo.toml 不得依赖 engine/provider；源码不得 `use mangosteen_engine::/mangosteen_provider::`；不得出现厂商 API 地址；不得自建 TCP 连接 |
-| C2 | 平台无关 | core/gateway/session 源码不得出现 `cfg(target_os)`；platform 主目录生产代码零 `cfg`，差异只在 src/os/；release 矩阵覆盖五大 target |
+| C2 | 平台无关 | core/gateway/session 源码不得出现 `cfg(target_os)`；platform 各功能文件内以 cfg 分支适配 OS（禁止 os/ 目录）；release 矩阵覆盖五大 target |
 | C3 | 推理引擎插件化 | orchestration/gateway 源码不得出现 `InferenceEngine::`（settings handler 例外）；必须出现 `engines_registry.get(`；注册表恰好 2 个内置插件（llama.cpp + Ollama），未实现引擎刻意缺席 |
 | C4 | 本地优先配置 | `decide()` 中本地拒绝判定必须早于云端方案构造；默认配置必须含 `local_first: true` |
 | C5 | 依赖方向自上而下 | 逐 crate 比对 Cargo.toml 白名单；零 `mangosteen-base` 残留 |
