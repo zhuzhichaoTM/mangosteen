@@ -491,6 +491,8 @@ impl Scheduler {
                 .collect(),
             local_port: 0, // 部署时由 prepare_vendor_node / prepare_device_node 统一分配，避免重复分配导致端口跳变
             engine,
+            // 用户显式 --context 优先于后续 GPU 档位覆盖（见 CloudPlan::context_explicit）
+            context_explicit: req.context_len.is_some(),
             max_price_per_hour: req.max_price_per_hour.or(self.config.max_price_per_hour),
             // 主链路：**远端自己下载**。设备选云端时，下载就该发生在云端——
             // 不要求本地先下一份再传上去。地址由模板决定（仓库 + 文件名），
@@ -1005,6 +1007,7 @@ mod tests {
             reuse_provider: None,
             search_candidates: None,
             local_port: 11500,
+            context_explicit: false,
             engine: LocalPlan {
                 model_path: "/m".into(),
                 context_size: 4096,

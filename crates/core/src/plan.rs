@@ -310,6 +310,15 @@ pub struct CloudPlan {
     pub local_port: u16,
     /// 云端引擎参数（与本地保持同一套语义，确保推理行为一致）
     pub engine: LocalPlan,
+    /// 用户是否显式指定 `--context`（CLI / API）。
+    ///
+    /// 上下文的最终值有两层来源：用户显式传参 > GPU 自适应档位 > 模板默认。
+    /// `engine.context_size` 由调度层按「用户显式优先，否则模板默认」先填好；
+    /// 节点选定后才知道该卡的档位，编排层此时要用档位上下文覆盖默认值——
+    /// 但**不能覆盖用户显式传参**。此标记让编排层能区分二者（2026-12-08
+    /// qwen3.6 在 3080Ti 上 OOM 的根因）。旧台账无此字段 → `false`。
+    #[serde(default)]
+    pub context_explicit: bool,
     /// 可接受的最高时价（元/小时）。超过则不选该节点。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_price_per_hour: Option<f64>,
@@ -570,6 +579,7 @@ mod tests {
             auxiliary_downloads: Vec::new(),
             local_port: 11435,
             engine,
+            context_explicit: false,
             max_price_per_hour: Some(2.5),
             download_sha256: None,
             tls: false,
@@ -630,6 +640,7 @@ mod tests {
             auxiliary_downloads: Vec::new(),
             local_port: 12000,
             engine: local,
+            context_explicit: false,
             max_price_per_hour: None,
             download_sha256: None,
             tls: false,
@@ -702,6 +713,7 @@ mod tests {
                 auxiliary_downloads: Vec::new(),
                 local_port: 12000,
                 engine: LocalPlan::from_assessment(&s, "/m.gguf", &a, 11435),
+                context_explicit: false,
                 max_price_per_hour: None,
                 download_sha256: None,
                 tls: false,
