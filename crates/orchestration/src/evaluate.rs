@@ -4,7 +4,6 @@
 
 use super::*;
 use mangosteen_core::model::ModelSpec;
-use mangosteen_core::template;
 
 impl Orchestrator {
     /// 用远端预取的 GGUF 元数据评估（模型尚未下载到本地）。
@@ -46,7 +45,7 @@ impl Orchestrator {
     pub fn evaluate(&self, req: &DeploymentRequest) -> MnResult<Evaluated> {
         // 路径 A：模板优先评估
         if let Some(template_text) = self.resolve_template_text(req) {
-            if let Ok(spec) = template::resolve(&req.model, &template_text) {
+            if let Ok(spec) = mangosteen_models::resolve(&req.model, &template_text) {
                 let params = &spec.model_params;
                 if params.params_b.is_some() || params.n_layers.is_some() {
                     let ms = ModelSpec {
@@ -105,7 +104,7 @@ impl Orchestrator {
         if let Some(slot) = req.config_template.as_deref() {
             if !slot.trim().is_empty() {
                 let model = req.model_id.as_deref().unwrap_or(&req.model);
-                for (m, s, _, text) in mangosteen_core::template::BUILTIN_TEMPLATES.iter() {
+                for (m, s, _, text) in mangosteen_models::BUILTIN_TEMPLATES.iter() {
                     if *m == model && *s == slot {
                         return Some((*text).to_string());
                     }
@@ -113,7 +112,7 @@ impl Orchestrator {
             }
         }
         // 3. 默认槽位
-        mangosteen_core::template::builtin_default_template(&req.model).map(|t| t.to_string())
+        mangosteen_models::builtin_default_template(&req.model).map(|t| t.to_string())
     }
     /// 评估器引用（供上层在**不重入网关方法**时直接做一次评估）。
     ///

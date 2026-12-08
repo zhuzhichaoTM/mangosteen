@@ -212,7 +212,7 @@ fn execute(args: Args) -> MnResult<i32> {
         .cloned();
     let (template_source, template_text) = match cfg_text {
         Some(t) => ("设置页配置", t),
-        None => match mangosteen_core::template::builtin_default_template(&model_key) {
+        None => match mangosteen_models::builtin_default_template(&model_key) {
             Some(t) if slot == "default" => ("内置默认", t.to_string()),
             _ => {
                 // 报错时列出该模型可用的模板槽位，用户不必再翻设置页
@@ -222,7 +222,7 @@ fn execute(args: Args) -> MnResult<i32> {
                     .get(&model_key)
                     .map(|wl| wl.templates.keys().cloned().collect())
                     .unwrap_or_default();
-                let builtin: Vec<&str> = mangosteen_core::template::BUILTIN_TEMPLATES
+                let builtin: Vec<&str> = mangosteen_models::BUILTIN_TEMPLATES
                     .iter()
                     .filter(|(m, _, _, _)| *m == model_key)
                     .map(|(_, slot, _, _)| *slot)
@@ -246,7 +246,7 @@ fn execute(args: Args) -> MnResult<i32> {
     req.config_template_text = Some(template_text.clone());
     // 模板 schema 按 UI 下拉框的模型 id（如 qwen2.5-0.5b）注册；
     // CLI 必须显式带上，否则后端会拿 GGUF 解析名（qwen2.5-0.5b-instruct）
-    // 去查 schema 而报「暂不支持」。同时交给 template::resolve 选对正文。
+    // 去查 schema 而报「暂不支持」。同时交给 mangosteen_models::resolve 选对正文。
     req.model_id = Some(model_key.clone());
     output::print_info(&format!(
         "配置模板：{}（来源：{template_source}；可用 --template <槽位> 切换）",

@@ -1216,7 +1216,7 @@ mod tests {
         // deploy_spec.sha256 > req.model_download.expected_sha256 > builtin_sha256
         // 由于 build_cloud_plan 是 pub(crate)，这里通过模板解析验证
         // sha256 字段能正确流入 ModelDeploySpec。
-        use mangosteen_core::template::resolve;
+        use mangosteen_models::resolve;
         const STRATA_WITH_SHA: &str = r#"template: default
 model_id: qwen3.8-flash-next-125b
 engine: strata

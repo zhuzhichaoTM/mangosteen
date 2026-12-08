@@ -1431,7 +1431,7 @@ impl Config {
         );
 
         // 内置模型配置模板：config init 不再生成 model_whitelist（2026-11-26 用户裁决）。
-        // 内置大模型配置已内置在 crates/core/src/template/ 中，
+        // 内置大模型配置已内置在 crates/models/src/ 中，
         // 由 GatewayBuilder::build 的 seed_builtin_templates 运行时补齐
         // （只补缺失槽位、不覆盖用户已改内容）。
         // 生成的 config.toml 只含用户配置，内置模板不落地到配置文件。

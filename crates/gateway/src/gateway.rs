@@ -279,7 +279,7 @@ pub fn scheduler_config_with_overrides(
 fn seed_builtin_templates(cfg: &mut mangosteen_core::config::Config) -> bool {
     let mut changed = false;
     let legacy_fingerprint = "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF";
-    for (model, slot, _display, text) in mangosteen_core::template::BUILTIN_TEMPLATES {
+    for (model, slot, _display, text) in mangosteen_models::BUILTIN_TEMPLATES {
         let entry = cfg
             .model_whitelist
             .entry((*model).to_string())
@@ -327,7 +327,7 @@ fn seed_builtin_templates(cfg: &mut mangosteen_core::config::Config) -> bool {
             continue;
         };
         let is_current_builtin = |m: &str, s: &str| {
-            mangosteen_core::template::BUILTIN_TEMPLATES
+            mangosteen_models::BUILTIN_TEMPLATES
                 .iter()
                 .any(|(bm, bs, _, _)| *bm == m && *bs == s)
         };

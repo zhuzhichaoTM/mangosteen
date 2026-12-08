@@ -43,7 +43,9 @@
 //! | [`quantize`] | 业务基础·模型量化 | 可选量化工具能力 |
 //! | [`remote_model_download`] | 业务基础·远端模型下载 | 执行：格式识别 + 候选 URL 测速择优 + 续传/校验 |
 //! | [`source`] | 业务基础·模型源解析 | 模型源（ModelScope/HF/私有）领域模型 |
-//! | [`template`] | 业务基础·模型部署模板 | 预置模型模板 |
+//!
+//! > 内置大模型模板已剥离为独立 crate `mangosteen-models`（与 core 平级），
+//! > core 不再感知具体模型——新增模型无需改动本 crate。
 //!
 //! ## 跨层共享的基础词表（re-export 自 platform）
 //!
@@ -67,7 +69,6 @@ pub mod quantize;
 pub mod remote_model_download;
 pub mod source;
 pub mod state;
-pub mod template;
 
 // ---- 基础词表 re-export（定义在 mangosteen-platform）----
 pub use mangosteen_platform::error;

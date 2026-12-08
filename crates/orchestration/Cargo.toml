@@ -13,6 +13,7 @@ path = "src/lib.rs"
 
 [dependencies]
 mangosteen-core = { workspace = true }
+mangosteen-models = { workspace = true }
 mangosteen-platform = { workspace = true }
 mangosteen-session = { workspace = true }
 mangosteen-engine = { workspace = true }

@@ -1,3 +1,48 @@
+//! # Mangosteen Models
+//!
+//! 内置大模型模板库——**与 `mangosteen-core` 平级的独立 crate**，专门承载
+//! 「支持哪些模型、每个模型怎么部署」这份声明式知识。
+//!
+//! ## 为什么从 core 剥离
+//!
+//! 模板是**部署的唯一真源**：内置模板正文、下载文件名与 SHA256、GPU 自适应
+//! 档位、模型规格参数都在这里。把模板留在 core 里，会让「新增一个模型」
+//! 变成「改动框架基础 crate」——模型扩展与框架机制被强行绑在一起。
+//!
+//! 独立成 crate 后职责边界清晰：
+//!
+//! - `mangosteen-core`：跨层共享的领域类型、错误、配置模型（**不感知具体模型**）
+//! - `mangosteen-models`：内置模型模板 + 模板解析 + 部署规格生成（**只做模型扩展**）
+//! - 上层（orchestration / gateway / engine / cli）：只消费 [`ModelDeploySpec`]，
+//!   不关心模板正文怎么写、schema 怎么选
+//!
+//! ## 新增内置模型（无需改框架代码）
+//!
+//! 在本 crate 的 `src/` 下新建 `<model_id>.rs`，实现以下常量契约：
+//!
+//! ```text
+//! pub const MODEL_ID: &str = "模型标识（与 UI 下拉框 / API model 名一致）";
+//! pub const SLOT: &str = "default 或变体槽位名";
+//! pub const DISPLAY: &str = "展示名";
+//! pub const TEMPLATE: &str = r#"模板正文（YAML 子集）"#;
+//! pub const HASHES: &[(&str, &str)] = &[("文件名小写", "sha256")];
+//! ```
+//!
+//! `build.rs` 会扫描该目录并自动生成 `BUILTIN_TEMPLATES` / `MODEL_HASHES` 聚合，
+//! Cargo 重新编译即可让 `mangosteen deploy` 识别新模型——框架代码零改动。
+//!
+//! 模板正文里的 `engine:` / `framework:` 字段决定选择哪个 schema：
+//!
+//! | 声明 | 选中的 schema |
+//! |------|--------------|
+//! | `engine: vllm` | `Qwen4VllmSchema` |
+//! | `engine: strata` | `QwenFlashNextSchema` |
+//! | `speculative:` / `multimodal:` 嵌套 | `Qwen38Schema` |
+//! | 其余（通用单文件 GGUF） | `SimpleGgufSchema` |
+//!
+//! 若新模型的数据形态确实不同于以上四类，再在本 crate 内新增 schema——
+//! 这是模型层内部扩展，不触碰编排框架。
+
 //! 部署配置模板：多态解析、索引与部署规格生成。
 //!
 //! 归属：**编排层 · 配置驱动**（模板是部署的唯一真源）。
@@ -18,7 +63,8 @@
 //!
 //! ## 模型维度受系统控制，模板内容受用户控制
 //!
-//! 新增**模型**需要本模块注册新 schema（随版本升级发布）；同一模型下的
+//! 新增**模型**只需在本 crate 的 `src/` 下新增一个模板文件；只有
+//! 数据形态确实不同时才需要新增 schema（随版本升级发布）。同一模型下的
 //! **模板内容**（仓库、文件名、上下文、量化方式等）完全由用户在设置页
 //! 自定义，无需改代码。这条边界保证「用户能自由调参」同时「不会因为
 //! 未知模型产生静默错配」——未注册的模型直接明确报错，而不是猜一个默认值。
@@ -31,7 +77,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::MnResult;
+use mangosteen_core::MnResult;
 
 /// 一层嵌套结构：父键 → 子键值对。
 pub type Nested = BTreeMap<String, BTreeMap<String, String>>;
@@ -194,8 +240,8 @@ pub fn parse_raw(text: &str) -> MnResult<RawTemplate> {
     Ok(out)
 }
 
-fn err(line_no: usize, msg: &str) -> crate::MnError {
-    crate::MnError::config(
+fn err(line_no: usize, msg: &str) -> mangosteen_core::MnError {
+    mangosteen_core::MnError::config(
         "config_template",
         format!("配置模板第 {line_no} 行解析失败：{msg}"),
     )
@@ -352,10 +398,10 @@ impl ModelDeploySpec {
     ///
     /// 收敛到 core 层，避免编排层直接引用 `InferenceEngine::parse`
     /// 触发引擎字面量禁令（C3 架构守护）。
-    pub fn parsed_engine(&self) -> Option<crate::config::InferenceEngine> {
+    pub fn parsed_engine(&self) -> Option<mangosteen_core::config::InferenceEngine> {
         self.engine
             .as_deref()
-            .and_then(crate::config::InferenceEngine::parse)
+            .and_then(mangosteen_core::config::InferenceEngine::parse)
     }
 }
 
@@ -454,8 +500,8 @@ fn parse_int(profile: &str, key: &str, v: &str) -> MnResult<u32> {
         .map_err(|_| profile_err(profile, &format!("`{key}={v}` 不是合法正整数")))
 }
 
-fn profile_err(profile: &str, msg: &str) -> crate::MnError {
-    crate::MnError::config(
+fn profile_err(profile: &str, msg: &str) -> mangosteen_core::MnError {
+    mangosteen_core::MnError::config(
         "config_template",
         format!("配置模板 gpu_profiles 段 `{profile}` 解析失败：{msg}"),
     )
@@ -572,7 +618,7 @@ pub fn apply_gpu_profile(spec: &ModelDeploySpec, profile: &GpuProfileParams) -> 
         out.cache_v = v.to_string();
     }
     // extra_args 按 flag 名替换
-    let is_strata = spec.parsed_engine() == Some(crate::config::InferenceEngine::Strata);
+    let is_strata = spec.parsed_engine() == Some(mangosteen_core::config::InferenceEngine::Strata);
     if is_strata {
         replace_flag(
             &mut out.extra_args,
@@ -703,7 +749,7 @@ pub trait ModelTemplateSchema: Send + Sync {
 /// - 无 engine/framework 声明时：按 model_id + 传入的 model 名推断（qwen3.8-27b → Qwen38Schema，
 ///   其余 → SimpleGgufSchema），兼容旧模板/测试
 ///
-/// 新增模型 = 新建 `template/<model>.rs`（模板正文声明 engine/framework）→ 自动选对 schema。
+/// 新增模型 = 新建 `src/<model>.rs`（模板正文声明 engine/framework）→ 自动选对 schema。
 pub fn schema_for_text_with_model(
     model: &str,
     text: &str,
@@ -755,7 +801,7 @@ static SCHEMAS: &[&dyn ModelTemplateSchema] = &[
 
 /// 当前支持的模型清单（从 BUILTIN_TEMPLATES 提取，供 CLI/UI 展示与校验）。
 ///
-/// 不再依赖静态 SCHEMAS 数组——模型清单由 template/ 目录下的文件自动决定。
+/// 不再依赖静态 SCHEMAS 数组——模型清单由 `src/` 下的模板文件自动决定。
 /// 去重（同一模型只保留一个 `default` 槽位；变体作为独立 model_id 注册）。
 pub fn supported_models() -> Vec<&'static str> {
     let mut seen = std::collections::HashSet::new();
@@ -1082,7 +1128,7 @@ impl ModelTemplateSchema for QwenFlashNextSchema {
             .filter(|s| !s.is_empty())
             .collect();
         let Some(main_rel) = model_files.first().cloned() else {
-            return Err(crate::MnError::config(
+            return Err(mangosteen_core::MnError::config(
                 "config_template",
                 "模板 `model` 字段为空：至少需要一个模型文件名",
             ));
@@ -1274,7 +1320,7 @@ impl ModelTemplateSchema for Qwen4VllmSchema {
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                crate::MnError::config(
+                mangosteen_core::MnError::config(
                     "config_template",
                     "vLLM 模板缺少 `source`（下载站点，如 https://hf-mirror.com）",
                 )
@@ -1288,7 +1334,7 @@ impl ModelTemplateSchema for Qwen4VllmSchema {
             .next()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                crate::MnError::config(
+                mangosteen_core::MnError::config(
                     "config_template",
                     format!("vLLM 模板 `repository` 字段无效：{repository}"),
                 )
@@ -1430,7 +1476,7 @@ fn require(raw: &RawTemplate, key: &str) -> MnResult<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            crate::MnError::config(
+            mangosteen_core::MnError::config(
                 "config_template",
                 format!("配置模板缺少必填字段 `{key}`（决定下载哪个模型文件）"),
             )
@@ -1454,7 +1500,7 @@ fn main_url(raw: &RawTemplate, file: &str) -> MnResult<String> {
         (Some(src), Some(repo)) => Ok(format!("{src}/{repo}/resolve/main/{file}")),
         (Some(src), None) => Ok(format!("{src}/resolve/main/{file}")),
         (None, Some(repo)) => Ok(format!("https://hf-mirror.com/{repo}/resolve/main/{file}")),
-        (None, None) => Err(crate::MnError::config(
+        (None, None) => Err(mangosteen_core::MnError::config(
             "config_template",
             "配置模板缺少 `source`（下载站点）；决定从哪下载模型",
         )),
@@ -1489,7 +1535,7 @@ fn first_token(item: &str) -> Option<String> {
 /// 不再依赖静态 SCHEMAS 数组——新增模型文件即自动支持。
 pub fn resolve(model: &str, text: &str) -> MnResult<ModelDeploySpec> {
     let schema = schema_for_text_with_model(model, text).ok_or_else(|| {
-        crate::MnError::config(
+        mangosteen_core::MnError::config(
             "config_template",
             format!(
                 "模型 `{model}` 暂不支持自定义配置模板（需要升级版本获得该模型的解析器）。\
@@ -2391,15 +2437,39 @@ gpu_layers: 99"#;
         let out2 = apply_gpu_profile(&base, &p2);
         assert_eq!(out2.threads, None);
     }
+
+    /// 新增模板文件的契约守护：每个内置模板都必须能被 `resolve` 解析，
+    /// 且 `(MODEL_ID, SLOT, DISPLAY)` 三元组完整。
+    ///
+    /// 这条测试是「按规则加文件即可扩展」的回归门禁——文件加进来但常量
+    /// 拼错/模板正文语法错误时，编译能过但 `mangosteen deploy` 会失败。
+    #[test]
+    fn every_builtin_template_satisfies_extension_contract() {
+        assert!(!BUILTIN_TEMPLATES.is_empty(), "至少要有一个内置模板");
+        for (model, slot, display, text) in BUILTIN_TEMPLATES {
+            assert!(!model.trim().is_empty(), "MODEL_ID 不能为空");
+            assert!(!slot.trim().is_empty(), "{model} 的 SLOT 不能为空");
+            assert!(
+                !display.trim().is_empty(),
+                "{model}/{slot} 的 DISPLAY 不能为空"
+            );
+            let spec = resolve(model, text)
+                .unwrap_or_else(|e| panic!("内置模板 {model}/{slot} 无法解析：{e}"));
+            assert!(
+                !spec.download_url.is_empty(),
+                "{model}/{slot} 缺少可下载地址"
+            );
+        }
+    }
 }
 
 /* ============================================================== 内置模板聚合（build.rs 自动扫描） */
 
-// build.rs 扫描 template/*.rs（排除 mod.rs），在编译期生成：
+// build.rs 扫描 src/*.rs（排除 lib.rs），在编译期生成：
 //   pub mod <model>; 声明
 //   BUILTIN_TEMPLATES 聚合索引
 //   MODEL_HASHES 哈希表聚合
-// 新增模型 = 新建 template/<model>.rs → cargo 自动发现，mod.rs 零改动。
+// 新增模型 = 新建 src/<model>.rs → cargo 自动发现，lib.rs 零改动。
 include!(concat!(env!("OUT_DIR"), "/models.rs"));
 
 /// 内置模型文件 SHA256 哈希表（每个模型的**全部**下载文件统一登记）。
@@ -2408,7 +2478,7 @@ include!(concat!(env!("OUT_DIR"), "/models.rs"));
 /// 不同模型的辅助文件可能同名（如 `mmproj-bf16.gguf` 在多个仓库存在
 /// 但内容不同），只按文件名查会误配哈希导致误删/误拒。
 ///
-/// 哈希数据归属各模型独立文件（`template/<model>.rs` 的 `HASHES` 常量），
+/// 哈希数据归属各模型独立文件（`src/<model>.rs` 的 `HASHES` 常量），
 /// 本函数只做聚合查询，不持有任何哈希数据。
 pub fn builtin_file_sha256(model_id: &str, url_filename_lower: &str) -> Option<String> {
     let id = model_id.trim().to_lowercase();

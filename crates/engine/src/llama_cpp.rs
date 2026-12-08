@@ -1671,13 +1671,13 @@ mod tests {
     /// 用户在模板里声明的参数，且 **uncensored 不得引用外置草稿模型**。
     #[test]
     fn builtin_templates_translate_to_expected_cli() {
-        use mangosteen_core::template::BUILTIN_TEMPLATES;
+        use mangosteen_models::BUILTIN_TEMPLATES;
 
         for (model, slot, _name, text) in BUILTIN_TEMPLATES {
             if *model != "qwen3.8-27b-uncensored" || *slot != "default" {
                 continue;
             }
-            let spec = mangosteen_core::template::resolve(model, text).expect("模板可解析");
+            let spec = mangosteen_models::resolve(model, text).expect("模板可解析");
             let mut p = args_plan();
             p.context_size = spec.context;
             p.batch_size = spec.batch;

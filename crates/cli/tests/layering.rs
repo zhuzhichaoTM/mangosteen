@@ -903,16 +903,20 @@ fn c4_default_config_is_cloud_only() {
 #[test]
 fn c5_dependency_direction_is_top_down() {
     // 每层只允许依赖更底层。
-    // 2026-12-08 base/platform 融合后的方向（军规五/六）：
+    // 2026-12-08 依赖方向（军规五/六）：
     //   platform（唯一最底层，OS 差异在各功能文件内 cfg 分支）
     //     ↑
-    //   core / session / engine / provider → orchestration → gateway → cli
-    // 上层只见 core + platform；mangosteen-base 已删除。
+    //   core ──→ models（内置大模型模板，与 core 平级）
+    //     ↑        ↑
+    //   session / engine / provider → orchestration → gateway → cli
+    // 上层只见 core + models + platform；mangosteen-base 已删除。
     let rules: &[(&str, &[&str])] = &[
         // platform 是依赖图叶子节点，不依赖任何自家 crate
         ("mangosteen-platform", &[]),
         // core 是业务基础逻辑层：GGUF/模型/推理能力在此，平台能力取用 platform
         ("mangosteen-core", &["mangosteen-platform"]),
+        // models 是模型模板扩展层：只取 core 的领域类型，不感知上层框架
+        ("mangosteen-models", &["mangosteen-core"]),
         // session 只记录状态，不感知算力来源
         (
             "mangosteen-session",
@@ -920,7 +924,11 @@ fn c5_dependency_direction_is_top_down() {
         ),
         (
             "mangosteen-engine",
-            &["mangosteen-core", "mangosteen-platform"],
+            &[
+                "mangosteen-core",
+                "mangosteen-models",
+                "mangosteen-platform",
+            ],
         ),
         (
             // provider 与 engine 平级独立、互不依赖
@@ -932,6 +940,7 @@ fn c5_dependency_direction_is_top_down() {
             "mangosteen-orchestration",
             &[
                 "mangosteen-core",
+                "mangosteen-models",
                 "mangosteen-platform",
                 "mangosteen-session",
                 "mangosteen-engine",
@@ -942,6 +951,7 @@ fn c5_dependency_direction_is_top_down() {
             "mangosteen-gateway",
             &[
                 "mangosteen-core",
+                "mangosteen-models",
                 "mangosteen-platform",
                 // 网关要为上层暴露会话接口 → 依赖会话层
                 "mangosteen-session",
@@ -957,6 +967,7 @@ fn c5_dependency_direction_is_top_down() {
             "mangosteen-cli",
             &[
                 "mangosteen-core",
+                "mangosteen-models",
                 "mangosteen-platform",
                 "mangosteen-gateway",
             ],
@@ -965,6 +976,7 @@ fn c5_dependency_direction_is_top_down() {
 
     let all = [
         "mangosteen-core",
+        "mangosteen-models",
         "mangosteen-platform",
         "mangosteen-session",
         "mangosteen-engine",
@@ -1046,6 +1058,7 @@ fn c8_platform_is_the_only_foundation() {
     let platform_manifest = crate_manifest("mangosteen-platform");
     for self_crate in [
         "mangosteen-core",
+        "mangosteen-models",
         "mangosteen-gateway",
         "mangosteen-engine",
         "mangosteen-provider",
@@ -1072,6 +1085,48 @@ fn c8_platform_is_the_only_foundation() {
     assert!(
         !file_exists("crates/platform/src/gguf.rs"),
         "C8 违反：platform 不应保留 GGUF 解析实现"
+    );
+}
+
+/// C5：内置大模型模板必须是独立 crate，core 不得再持有模板实现。
+///
+/// 新增模型 = 在 `crates/models/src/` 下新增一个模板文件，
+/// `build.rs` 自动发现并聚合；框架 crate 零改动。
+#[test]
+fn c5_models_is_independent_from_core() {
+    assert!(
+        file_exists("crates/models/Cargo.toml"),
+        "C5 违反：内置模型模板应独立为 crates/models"
+    );
+    assert!(
+        !repo_root().join("crates/core/src/template").exists(),
+        "C5 违反：crates/core/src/template 已迁出，不得残留"
+    );
+    assert!(
+        !crate_has("mangosteen-core", "pub mod template;"),
+        "C5 违反：core 不得再声明 template 模块"
+    );
+    let manifest = crate_manifest("mangosteen-models");
+    assert!(
+        manifest.contains("mangosteen-core = "),
+        "C5 违反：models 必须依赖 core 的领域类型"
+    );
+    for upper in [
+        "mangosteen-engine",
+        "mangosteen-orchestration",
+        "mangosteen-gateway",
+        "mangosteen-cli",
+    ] {
+        assert!(
+            !manifest.contains(&format!("{upper} = ")),
+            "C5 违反：models 不得反向依赖上层框架 `{upper}`"
+        );
+    }
+    let build =
+        std::fs::read_to_string(repo_root().join("crates/models/build.rs")).unwrap_or_default();
+    assert!(
+        build.contains("Path::new(\"src\")") && build.contains("n != \"lib.rs\""),
+        "models/build.rs 必须自动扫描 src/ 并排除 lib.rs"
     );
 }
 
@@ -1320,6 +1375,7 @@ fn workspace_contains_all_layers() {
     let manifest = std::fs::read_to_string(repo_root().join("Cargo.toml")).unwrap();
     for c in [
         "mangosteen-core",
+        "mangosteen-models",
         "mangosteen-platform",
         "mangosteen-session",
         "mangosteen-engine",

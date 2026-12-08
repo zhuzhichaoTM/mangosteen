@@ -221,7 +221,7 @@ impl DeploymentRequest {
         // 模板正文的 alias 字段（模板驱动部署的默认 API 模型名，
         // 如 qwen2.5-0.5b；让 curl 调用无需拼接量化后缀）
         if let Some(text) = self.config_template_text.as_deref() {
-            if let Ok(raw) = mangosteen_core::template::parse_raw(text) {
+            if let Ok(raw) = mangosteen_models::parse_raw(text) {
                 if let Some(a) = raw.get("alias").map(str::trim).filter(|s| !s.is_empty()) {
                     return Some(a.to_string());
                 }

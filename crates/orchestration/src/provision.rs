@@ -1274,11 +1274,10 @@ impl Orchestrator {
                         .cloned()
                 })
                 .or_else(|| {
-                    mangosteen_core::template::builtin_default_template(&model_name)
-                        .map(str::to_string)
+                    mangosteen_models::builtin_default_template(&model_name).map(str::to_string)
                 });
             if let Some(text) = template_text {
-                match mangosteen_core::template::resolve(&model_name, &text) {
+                match mangosteen_models::resolve(&model_name, &text) {
                     Ok(default_spec) => {
                         // 默认配置显存需求（显存口径：权重 + KV）。
                         // context 用 plan.assessment.context_len（已含用户 --context 优先）。
@@ -1288,10 +1287,8 @@ impl Orchestrator {
                             crate::template_plan::parse_kv_cache(&default_spec.cache_k),
                             default_spec.batch,
                         );
-                        let fits = mangosteen_core::template::default_config_fits_vram(
-                            default_vram,
-                            vram_bytes,
-                        );
+                        let fits =
+                            mangosteen_models::default_config_fits_vram(default_vram, vram_bytes);
                         if fits {
                             // 档位能支撑默认配置 → 保留默认（不应用档位覆盖）。
                             eprintln!(
@@ -1302,15 +1299,13 @@ impl Orchestrator {
                             );
                         } else {
                             // 默认配置放不下 → 应用 GPU 自适应档位。
-                            let profile = mangosteen_core::template::select_gpu_profile(
+                            let profile = mangosteen_models::select_gpu_profile(
                                 &gpu_model,
                                 Some(vram_bytes),
                                 &default_spec.gpu_profiles,
                             );
-                            let spec = mangosteen_core::template::apply_gpu_profile(
-                                &default_spec,
-                                &profile,
-                            );
+                            let spec =
+                                mangosteen_models::apply_gpu_profile(&default_spec, &profile);
                             eprintln!(
                                 "[gpu-profile] 模型 {model_name} 应用 GPU 档位：{}（{}，{}，默认需求 {} > 可用）",
                                 gpu_model,

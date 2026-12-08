@@ -62,7 +62,7 @@ impl GatewayServer {
             200,
             &serde_json::json!({
                 "models": models,
-                "supported": mangosteen_core::template::supported_models(),
+                "supported": mangosteen_models::supported_models(),
             }),
         )
     }
@@ -142,7 +142,7 @@ impl GatewayServer {
         }
 
         // 试解析：语法错误 / 缺必需字段 / 模型不支持，都在写入前拦下。
-        if let Err(e) = mangosteen_core::template::resolve(model, text) {
+        if let Err(e) = mangosteen_models::resolve(model, text) {
             return Response::json(
                 400,
                 &ErrorResponse::bad_request(format!("模板校验失败：{e}"), Some("text")),
@@ -243,7 +243,7 @@ fn template_display_name(text: &str) -> String {
 /// 判定依据是 `BUILTIN_TEMPLATES`——那是内置模板的唯一来源。
 /// 用户自己新增的槽位一律返回 false，因此可以安全地被编辑/删除。
 fn is_builtin_template(model: &str, slot: &str) -> bool {
-    mangosteen_core::template::BUILTIN_TEMPLATES
+    mangosteen_models::BUILTIN_TEMPLATES
         .iter()
         .any(|(m, s, _, _)| m.eq_ignore_ascii_case(model) && *s == slot)
 }
@@ -252,10 +252,10 @@ fn is_builtin_template(model: &str, slot: &str) -> bool {
 ///
 /// 解析失败不报错——列表接口要能展示有问题的存量模板，让用户看到并修正。
 fn template_summary(model: &str, text: &str) -> serde_json::Value {
-    match mangosteen_core::template::resolve(model, text) {
+    match mangosteen_models::resolve(model, text) {
         Ok(s) => serde_json::json!({
             "ok": true,
-            "repo": mangosteen_core::template::parse_raw(text)
+            "repo": mangosteen_models::parse_raw(text)
                 .ok()
                 .and_then(|r| r.get("repository").map(str::to_string)),
             "model_file": s.model_file,

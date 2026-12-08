@@ -1,13 +1,12 @@
 [package]
 name = "mangosteen-core"
-description = "Mangosteen 业务基础逻辑层：模型部署/推理/集成的领域模型、业务配置与台账（依赖 base + platform）"
+description = "Mangosteen 业务基础逻辑层：跨层共享的领域模型、业务配置与台账（不感知具体大模型，模板扩展见 mangosteen-models）"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-build = "build.rs"
 
 [dependencies]
 mangosteen-platform = { workspace = true }

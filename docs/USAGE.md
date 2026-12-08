@@ -814,7 +814,7 @@ gpu_layers: 99
 
 #### 内置模板说明
 
-当前系统内置以下 5 个配置模板（均为 `default` 槽位，编译期内嵌于 `crates/core/src/template/`）：
+当前系统内置以下 5 个配置模板（均为 `default` 槽位，编译期内嵌于 `crates/models/src/`）：
 
 | 模型 | 槽位 | 说明 |
 |------|------|------|
@@ -1397,7 +1397,7 @@ image_id = "compshareImage-1k99rzcvdg6j"
   加密存储（`secrets/cloud-compshare`），配置里只出现 `file:` 引用
 - **调度/存储等默认段不落盘**：默认值即 cheapest 策略，需要修改时手写对应段
 - **模板不落盘到配置文件**：`config init` 不再生成 `[model_whitelist.*]` 段；
-  内置模型配置模板编译期内嵌（`crates/core/src/template/`），由网关启动时
+  内置模型配置模板编译期内嵌（`crates/models/src/`），由网关启动时
   `seed_builtin_templates()` 运行时补齐到**内存**配置（只补缺失、不覆盖用户定制），
   **不写回 `config.toml`**——网关重启后配置文件仍保持精简，不含 `model_whitelist`。
   只有用户通过 `models add --file` 或设置页 `PUT /api/model-templates`

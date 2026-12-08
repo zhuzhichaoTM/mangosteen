@@ -97,6 +97,7 @@ dependencies = [
  "libc",
  "mangosteen-core",
  "mangosteen-gateway",
+ "mangosteen-models",
  "mangosteen-platform",
  "serde",
  "serde_json",
@@ -120,6 +121,7 @@ name = "mangosteen-engine"
 version = "0.2.0"
 dependencies = [
  "mangosteen-core",
+ "mangosteen-models",
  "mangosteen-platform",
  "serde",
  "serde_json",
@@ -131,6 +133,7 @@ version = "0.2.0"
 dependencies = [
  "mangosteen-core",
  "mangosteen-engine",
+ "mangosteen-models",
  "mangosteen-orchestration",
  "mangosteen-platform",
  "mangosteen-provider",
@@ -141,11 +144,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mangosteen-models"
+version = "0.2.0"
+dependencies = [
+ "mangosteen-core",
+]
+
+[[package]]
 name = "mangosteen-orchestration"
 version = "0.2.0"
 dependencies = [
  "mangosteen-core",
  "mangosteen-engine",
+ "mangosteen-models",
  "mangosteen-platform",
  "mangosteen-provider",
  "mangosteen-session",

@@ -107,7 +107,7 @@
 
 ### 2.2 crate 与层的对应关系
 
-层是**逻辑划分**，crate 是**编译单元**。共 9 个 crate，约 6.3 万行（src）。
+层是**逻辑划分**，crate 是**编译单元**。共 10 个 crate，约 6.3 万行（src）。
 
 | 层 | crate | 规模 | 说明 |
 |----|-------|------|------|
@@ -118,7 +118,8 @@
 | 三 | `mangosteen-orchestration` | ~8,500 行 | 评估、决策、部署编排、生命周期 |
 | 四 | `mangosteen-engine` | ~3,700 行 | 引擎插件、进程运行时、远端执行 |
 | 四 | `mangosteen-provider` | ~17,500 行 | 云驱动（compshare 专用 + REST 通用）、隧道 |
-| 五 | `mangosteen-core` | ~12,000 行 | 领域契约、GGUF/模型规格、台账、下载/量化、纯算法 |
+| 五 | `mangosteen-core` | ~12,000 行 | 领域契约、GGUF/模型规格、台账、下载/量化、纯算法（不感知具体模型模板） |
+| 五 | `mangosteen-models` | ~2,500 行 | 内置大模型模板库（与 core 平级）：声明式模板文件 + 自动发现 + 部署规格解析 |
 | 五 | `mangosteen-platform` | ~5,000 行 | 唯一最底层；OS 差异以 cfg 分支内联在各功能文件内 |
 
 `Gateway` 是 `Orchestrator` 的类型别名（gateway.rs），网关不持有执行状态——编排实体在第三层，网关只做转发与收口。
@@ -131,14 +132,14 @@
 platform（唯一最底层，OS 差异在各功能文件内 cfg 分支）
    ↑
 core（领域类型 / GGUF / 模型台账 / 下载 / 量化）
-   ↑        ↑        ↑
-session  engine  provider（三者平级独立，engine/provider 互不依赖）
+   ↑        ↑
+models   session / engine / provider（后三者平级独立，engine/provider 互不依赖）
    ↑        ↑        ↑
    └──── orchestration（评估/调度/部署编排/生命周期）
                 ↑
            gateway（唯一 HTTP 收口）
                 ↑
-              cli（core/platform/gateway）
+              cli（core/models/platform/gateway）
 ```
 
 **为什么 engine / provider 平级独立**：engine 只负责「把方案变成运行中的服务」，provider 只负责「把节点准备好」；二者串联由 orchestration 完成，provider 不得调用 `mangosteen_engine::`（C7 守护）。引擎预下载经 `OrchestratorConfig::engine_pre_download` 钩子由编排层注入。
@@ -161,7 +162,8 @@ session  engine  provider（三者平级独立，engine/provider 互不依赖）
 | 三·引擎 | `engine::plugin` | 引擎插件注册与分发 | 决定是否该用本地 |
 | 四·节点 | `provider` | 实例 CRUD、隧道、端口映射、厂商签名 | 下载模型、启停推理服务、决定选哪家 |
 | 四·执行 | `engine::remote` | 远端拉起进程、探活、终止、模型下载 | 暴露 HTTP 给上层 |
-| 五·业务 | `core` | 领域类型、GGUF/模型规格、台账、下载/量化、纯算法 | 含业务调度逻辑、写平台分支 |
+| 五·业务 | `core` | 领域类型、GGUF/模型规格、台账、下载/量化、纯算法 | 含业务调度逻辑、写平台分支、感知具体模型模板 |
+| 五·模型 | `models` | 内置大模型模板、YAML 子集解析、部署规格生成、GPU 档位 | 反向依赖 engine/orchestration/gateway、在 core 里改模板 |
 | 五·平台 | `platform` | 系统能力（路径/权限/进程/硬件/监控/SSH/docconv） | 主目录写 `cfg` 分支、依赖自家 crate |
 
 ---
@@ -757,7 +759,7 @@ TOML 语法损坏 → 重命名为 `config.toml.corrupt-<时间戳>` 并警告�
 
 ### 14.4 配置模板与模型来源
 
-- **配置模板**（`core::template`）：手写 YAML 子集解析（带行号错误）；`BUILTIN_TEMPLATES` 是首次启动灌入用户配置的唯一数据源（只补缺失不覆盖用户已改）；`resolve(model, text)` 未注册模型明确报错不猜默认值
+- **配置模板**（`mangosteen-models`）：手写 YAML 子集解析（带行号错误）；`BUILTIN_TEMPLATES` 是首次启动灌入用户配置的唯一数据源（只补缺失不覆盖用户已改）；`resolve(model, text)` 未注册模型明确报错不猜默认值。新增内置模型 = 在 `crates/models/src/` 下新增一个模板文件（`MODEL_ID`/`SLOT`/`DISPLAY`/`TEMPLATE`/`HASHES`），`build.rs` 自动发现，框架代码零改动
 - **模型来源**（`ModelSource`）：全字段可配（配置驱动）；内置三源 modelscope（默认）/ hf-mirror（国内直连可搜索）/ huggingface；`download_url` 按 kind 拼装，Custom 缺模板报 config 错误
 
 ---

@@ -1,0 +1,16 @@
+[package]
+name = "mangosteen-models"
+description = "Mangosteen 内置大模型模板库：声明式模板文件 + 自动发现 + 部署规格解析（与 core 平级的独立扩展单元）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[dependencies]
+mangosteen-core = { workspace = true }
+
+[lints]
+workspace = true

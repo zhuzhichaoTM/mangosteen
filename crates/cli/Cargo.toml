@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 mangosteen-core = { workspace = true }
+mangosteen-models = { workspace = true }
 mangosteen-platform = { workspace = true }
 mangosteen-gateway = { workspace = true }
 serde = { workspace = true }

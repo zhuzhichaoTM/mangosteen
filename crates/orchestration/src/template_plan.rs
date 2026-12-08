@@ -2,12 +2,12 @@
 //!
 //! 归属：**编排层 · 配置驱动**。
 //!
-//! 把「请求里的模板正文」翻译成 [`mangosteen_core::template::ModelDeploySpec`]，
+//! 把「请求里的模板正文」翻译成 [`mangosteen_models::ModelDeploySpec`]，
 //! 供 `build_cloud_plan` 使用。独立成模块是为了让 `scheduler.rs` 的改动
 //! 收敛成一行调用，而不是把解析逻辑塞进已很长的方案构造函数。
 
-use mangosteen_core::template::{self, ModelDeploySpec, ModelSpecParams};
 use mangosteen_core::MnResult;
+use mangosteen_models::{ModelDeploySpec, ModelSpecParams};
 
 use crate::assess::DeploymentRequest;
 use crate::Evaluated;
@@ -41,7 +41,7 @@ pub(crate) fn spec_from_template(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| base_model_name(&evaluated.spec.name));
-    Ok(Some(template::resolve(&model, text)?))
+    Ok(Some(mangosteen_models::resolve(&model, text)?))
 }
 
 /// 无模板正文时的兼容路径：按模型名与下载信息推导部署规格。
@@ -114,11 +114,11 @@ pub(crate) fn legacy_spec(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| base_model_name(&evaluated.spec.name));
-    if let Some(text) = mangosteen_core::template::builtin_default_template(&model) {
+    if let Some(text) = mangosteen_models::builtin_default_template(&model) {
         eprintln!(
             "[deploy] 未提供模板正文，按模型 `{model}` 回落到内置默认模板（获取完整下载地址）"
         );
-        return mangosteen_core::template::resolve(&model, text);
+        return mangosteen_models::resolve(&model, text);
     }
 
     // 优先级 3：自定义 GGUF（不在内置模板里）——编排层不再拼接裸域名 URL
@@ -182,7 +182,7 @@ mod tests {
                     cache_v: q8_0\n\
                     flash_attn: off\n\
                     parallel: 2\n";
-        let s = mangosteen_core::template::resolve("qwen3.8-27b", text).unwrap();
+        let s = mangosteen_models::resolve("qwen3.8-27b", text).unwrap();
         // 用户写的仓库与文件名必须生效（绝不回落到内置默认）
         assert_eq!(
             s.download_url,

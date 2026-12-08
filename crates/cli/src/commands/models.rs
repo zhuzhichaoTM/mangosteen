@@ -80,7 +80,7 @@ fn list(args: Args) -> MnResult<i32> {
                     .templates
                     .iter()
                     .map(|(slot, text)| {
-                        let builtin = mangosteen_core::template::BUILTIN_TEMPLATES
+                        let builtin = mangosteen_models::BUILTIN_TEMPLATES
                             .iter()
                             .any(|(m, s, _, _)| m.eq_ignore_ascii_case(model) && *s == slot);
                         serde_json::json!({
@@ -118,7 +118,7 @@ fn list(args: Args) -> MnResult<i32> {
             display
         );
         for (slot, text) in &wl.templates {
-            let builtin = mangosteen_core::template::BUILTIN_TEMPLATES
+            let builtin = mangosteen_models::BUILTIN_TEMPLATES
                 .iter()
                 .any(|(m, s, _, _)| m.eq_ignore_ascii_case(model) && *s == slot);
             let tag = if builtin { "内置" } else { "自定义" };
@@ -175,11 +175,11 @@ fn add(args: Args) -> MnResult<i32> {
     }
 
     // 校验模板语法
-    mangosteen_core::template::resolve(&model, &text)
+    mangosteen_models::resolve(&model, &text)
         .map_err(|e| mangosteen_core::MnError::bad_request(format!("模板校验失败：{e}")))?;
 
     // 检查是否与内置模板重名
-    let is_builtin = mangosteen_core::template::BUILTIN_TEMPLATES
+    let is_builtin = mangosteen_models::BUILTIN_TEMPLATES
         .iter()
         .any(|(m, s, _, _)| m.eq_ignore_ascii_case(&model) && *s == slot);
     if is_builtin && !args.has("force") {
@@ -210,7 +210,7 @@ fn add(args: Args) -> MnResult<i32> {
     output::print_success(&format!("模板已保存：{} / {}", model, slot));
     println!();
     println!("{}", output::bold("解析摘要"));
-    if let Ok(spec) = mangosteen_core::template::resolve(&model, &text) {
+    if let Ok(spec) = mangosteen_models::resolve(&model, &text) {
         println!("  模型文件      {}", spec.model_file);
         println!("  下载地址      {}", spec.download_url);
         println!("  上下文         {}", spec.context);
@@ -244,7 +244,7 @@ fn remove(args: Args) -> MnResult<i32> {
         .ok_or_else(|| mangosteen_core::MnError::bad_request("缺少 --slot 参数（配置模板名）"))?;
 
     // 检查是否是内置模板
-    let is_builtin = mangosteen_core::template::BUILTIN_TEMPLATES
+    let is_builtin = mangosteen_models::BUILTIN_TEMPLATES
         .iter()
         .any(|(m, s, _, _)| m.eq_ignore_ascii_case(&model) && *s == slot);
     if is_builtin && !args.has("force") {
@@ -306,12 +306,12 @@ fn show(args: Args) -> MnResult<i32> {
         )));
     };
 
-    let is_builtin = mangosteen_core::template::BUILTIN_TEMPLATES
+    let is_builtin = mangosteen_models::BUILTIN_TEMPLATES
         .iter()
         .any(|(m, s, _, _)| m.eq_ignore_ascii_case(&model) && *s == slot);
 
     if args.has("json") {
-        let summary = match mangosteen_core::template::resolve(&model, text) {
+        let summary = match mangosteen_models::resolve(&model, text) {
             Ok(s) => serde_json::json!({
                 "ok": true,
                 "model_file": s.model_file,
@@ -358,7 +358,7 @@ fn show(args: Args) -> MnResult<i32> {
     println!("{}", text);
     println!();
     println!("{}", output::bold("解析摘要"));
-    match mangosteen_core::template::resolve(&model, text) {
+    match mangosteen_models::resolve(&model, text) {
         Ok(spec) => {
             println!("  模型文件      {}", spec.model_file);
             println!("  下载地址      {}", spec.download_url);
