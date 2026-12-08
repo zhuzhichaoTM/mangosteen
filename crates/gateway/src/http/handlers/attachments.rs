@@ -23,7 +23,7 @@ impl GatewayServer {
             let gw = self.gateway.as_ref();
             // 字符上限按模型上下文折算：一半留给对话历史与输出
             ((gw.config().local.default_context as usize) * 2)
-                .min(mangosteen_base::extract::MAX_TEXT_CHARS)
+                .min(mangosteen_platform::extract::MAX_TEXT_CHARS)
         };
 
         // ---- 方式一：内容上传（UI）----
@@ -46,7 +46,7 @@ impl GatewayServer {
                 }
             };
 
-            return match mangosteen_base::extract::extract_bytes(filename, &bytes, max_chars) {
+            return match mangosteen_platform::extract::extract_bytes(filename, &bytes, max_chars) {
                 Ok(r) => Response::json(
                     200,
                     &serde_json::json!({
@@ -76,7 +76,7 @@ impl GatewayServer {
 
         let guard = {
             let gw = self.gateway.as_ref();
-            mangosteen_base::AccessGuard::new(
+            mangosteen_platform::AccessGuard::new(
                 gw.config().storage.allowed_read_roots.clone(),
                 gw.config().storage.max_model_bytes,
             )
@@ -88,7 +88,7 @@ impl GatewayServer {
             Err(e) => return Response::error(&e),
         };
 
-        match mangosteen_base::extract::extract(&allowed, max_chars) {
+        match mangosteen_platform::extract::extract(&allowed, max_chars) {
             Ok(r) => Response::json(
                 200,
                 &serde_json::json!({
@@ -122,13 +122,13 @@ impl GatewayServer {
             );
         };
 
-        let mut opts = mangosteen_base::webfetch::FetchOptions::default();
+        let mut opts = mangosteen_platform::webfetch::FetchOptions::default();
         if let Some(n) = parsed.get("max_chars").and_then(|v| v.as_u64()) {
             opts.max_chars =
-                (n as usize).min(mangosteen_base::webfetch::FetchOptions::default().max_chars);
+                (n as usize).min(mangosteen_platform::webfetch::FetchOptions::default().max_chars);
         }
 
-        match mangosteen_base::webfetch::fetch(url, &opts) {
+        match mangosteen_platform::webfetch::fetch(url, &opts) {
             Ok(p) => Response::json(
                 200,
                 &serde_json::json!({

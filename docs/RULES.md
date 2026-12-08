@@ -1,8 +1,8 @@
-# Mangosteen 项目军规（架构看护 11 条）
+# Mangosteen 项目军规（架构看护 10 条）
 
 > 军规是红线，不是建议。违反军规的实现，无论功能是否“跑通”，一律回滚重写。
 > 军规由项目维护者制定，任何成员（含 AI 助手）不得绕过。
-> 本文 11 条为最核心的架构看护原则，聚焦“架构不被腐化、功能不被破坏”，在精不在多。
+> 本文 10 条为最核心的架构看护原则，聚焦“架构不被腐化、功能不被破坏”，在精不在多。
 
 ---
 
@@ -20,20 +20,49 @@
 
 ---
 
-## 军规二：推理引擎插件化
+## 军规二：推理引擎插件化与框架扩展优先
 
 **条文**
 
-推理引擎（llama.cpp / strata / vLLM / 未来新增）的全部差异化行为（权重下载、启动参数拼装、就绪探测、停止逻辑、诊断输出）必须收敛在该引擎自己的 `EnginePlugin` 实现内。编排主链路（`orchestration`/`gateway`）**严禁**出现 `InferenceEngine::` 字面量分支。新增引擎 = 新增 `crates/engine/src/<engine>.rs` + `lib.rs` 注册 + 注册表一行，主链路一行不动。
+推理引擎（llama.cpp / strata / vLLM / 未来新增）的全部差异化行为（权重下载、启动参数拼装、就绪探测、停止逻辑、诊断输出）必须收敛在该引擎自己的 `EnginePlugin` 实现内。编排主链路（`orchestration`/`gateway`）**严禁**出现 `InferenceEngine::` 字面量分支。
 
-> 注意：仅禁止枚举字面量不够。通过调用引擎专属函数（如 `is_qwen4_family(...)`）或硬编码家族名实现的特化，同样违反本条；具体判据见军规十一。
+> 注意：仅禁止枚举字面量不够。通过调用引擎专属函数（如 `is_qwen4_family(...)`）或硬编码家族名/量化名实现的特化，同样违反本条——特化不只有 `if engine == X` 一种形态，**家族判定函数 + 专属字符串同样腐化框架**。
+
+新增引擎 = 新增 `crates/engine/src/<engine>.rs` + `lib.rs` 注册 + 注册表一行，主链路一行不动。
+
+**扩展优先级（严禁反向）**：新增模型/引擎适配时，差异化行为一律按以下顺序落位，修改核心调度框架（`orchestration` 的部署/下载/健康检查链路）必须是最后手段：
+
+1. **现有插件钩子**：先用 `EnginePlugin` 已有能力（`download_model` / `probe_ready` / `ready_budget_secs` / `stop_on_port` / `adapt_launch_args` 等）表达差异；
+2. **扩展框架能力**：若现有钩子不足，在 `EnginePlugin` trait 增加**通用能力**（如 `model_provisioning`、`prepare_engine_managed_model`、`health_poll_slice_secs`、`health_poll_hint`），给默认实现保证其它引擎行为零变化，再由目标引擎覆写；
+3. **公共业务流程上升框架**：仅当该行为对所有引擎同构（如统一的心跳、进度通道、状态机）时才写进框架；
+4. **禁止上浮**：编排层/网关不得出现引擎名、模型家族名、量化名硬编码，不得直接调用引擎专属模块函数（`mangosteen_engine::strata::*` 等），不得在编排层拼装引擎专属 shell 脚本或进度文案。编排层只做「问插件 → 按通用语义调度」。
+
+**配套机制：静态注册 + 按名称选择**
+
+上层不得持有具体引擎类型（如 `LlamaCppEngine`）。框架在 `mangosteen-engine` 提供统一的静态注册接口：
+
+1. 每个推理引擎在自身模块导出 `pub static REGISTRATION: EngineRegistration`，声明 `engine`（推理名称）与工厂函数；
+2. `BUILTIN_REGISTRATIONS` 是内置清单的**唯一来源**，新增引擎只加一行引用；
+3. 框架用 `EngineRegistry::builtin(&EngineBuildContext)` 从清单实例化；上层只装配通用上下文；
+4. 部署时按推理名称选插件：`EngineRegistry::by_name(name)` / `plugin_for_name(name)`，未知名称明确拒绝；
+5. 上层（orchestration / gateway / provider / cli）禁止出现具体引擎 struct 名，`c3_no_concrete_engine_types_outside_engine` 守护该约束。
+
+> 同一模式已推广到云厂商：`ProviderRegistration` / `BUILTIN_PROVIDER_REGISTRATIONS` / `ProviderBuildContext` 与引擎一一对应；`registry.rs` 只按 `driver` 名从清单选工厂，compshare 与通用 REST 均为清单项。新增云厂商 = 实现 + 导出 `REGISTRATION` + 清单加一行，`registry.rs` 构建逻辑与上层零感知。
+
+**案例（2026-12-07）**
+
+qwen4 的四类差异均下沉插件：下载所有权（`model_provisioning` → `EngineManaged`）、旧布局清理（`prepare_engine_managed_model`）、就绪轮询切片/文案（`health_poll_slice_secs` / `health_poll_hint`），编排层删除全部 `is_qwen4_family` 调用。
 
 **检查方式**
 
 - `c3_engine_differences_are_pluginized`
 - `c3_engine_registry_is_single_source`
 - `c3_unimplemented_engines_are_absent_from_registry`
-- `c3_orchestration_has_no_engine_family_specialization`
+- `c3_orchestration_has_no_engine_family_specialization`（禁直接引用引擎模块、禁家族/量化名字面量、确认通用钩子存在）
+- `c3_no_concrete_engine_types_outside_engine`（上层零具体引擎类型引用）
+- `c7_provider_registry_is_vendor_agnostic` / `c7_provider_drivers_export_static_registration`（云厂商静态注册守护）
+- 新增适配的 code review：钩子不足时先扩展 trait 并给默认实现，禁止直接改编排主链路
+- 回归门禁：其它引擎的默认能力测试必须通过（证明扩展没有改变已有模型行为）
 
 ---
 
@@ -41,7 +70,7 @@
 
 **条文**
 
-新增云服务商仅通过实现 `ProviderDriver` 接口、导出 `pub static REGISTRATION`、在 `BUILTIN_PROVIDER_REGISTRATIONS` 静态清单加一行接入；**注册表构建逻辑与编排 / 网关 / CLI 一行不动**（与引擎静态注册同构，见军规十一）。按配置的 `driver` 名选择实现，禁止 `if driver == "xxx"` 式厂商分支。
+新增云服务商仅通过实现 `ProviderDriver` 接口、导出 `pub static REGISTRATION`、在 `BUILTIN_PROVIDER_REGISTRATIONS` 静态清单加一行接入；**注册表构建逻辑与编排 / 网关 / CLI 一行不动**（与引擎静态注册同构，见军规二）。按配置的 `driver` 名选择实现，禁止 `if driver == "xxx"` 式厂商分支。
 
 `provider` 是**云实例节点供应者**，只负责节点的创建 / 删除 / 开关机 / 查询 / 复用与 SSH 隧道；**不运行模型、不启停推理引擎、不下载模型**。
 `engine` 持有推理引擎的全部生命周期；`provider` 与 `engine` **平级独立、互不依赖**，二者的串联编排由第三层 `orchestration` 完成。
@@ -58,48 +87,63 @@
 
 ---
 
-## 军规四：平台差异收敛
+## 军规四：平台差异收敛到 platform/os 目录
 
 **条文**
 
-所有平台差异（`cfg(target_os)`、`cfg!(target_os)`、`cfg(unix)`、`cfg(windows)`、`libc::`、`windows_sys::`）必须只出现在 `mangosteen-platform`、`mangosteen-cli` 终端控制，以及 `mangosteen-base` 的 `fs.rs` / `paths.rs` / `docconv.rs` 三个 OS 触点文件中（2026-12-07 core/base 语义归位：原子写/路径发现/文档转换命令选择下沉 base，方案 R）；`core`/`gateway`/`session`/`engine`/`provider`/`orchestration` 生产代码禁止出现平台分支或直接调平台 API（测试模块内的 `cfg` 不算违规）。路径一律用 `PathBuf`，外部命令经 `platform::process`。
+所有平台差异（`cfg(target_os)`、`cfg(unix)`、`cfg(windows)`、`libc::`、`windows_sys::`、`std::os::unix`/`std::os::windows`）必须只出现在 `mangosteen-platform/src/os/` 目录。**platform 主目录（`src/*.rs`）的生产代码零 `cfg` 分支**：`docconv`/`fs`/`hardware`/`paths`/`process`/`resmon`/`ssh` 等公共入口只保留平台无关的签名与流程，内部转发到当前 target 的 os 实现。
+
+差异实现按操作系统分目录：
+
+```text
+crates/platform/src/os/
+├── mod.rs          # 唯一编译期选择点：#[cfg(target_os = "...")] 选目录
+├── macos/          # macOS 差异实现
+├── linux/          # Linux 差异实现
+├── windows/        # Windows 差异实现
+├── other/          # 其他平台兜底（不编造探测结果）
+└── unix/           # macOS/Linux 无差异的共享实现，由两个目录复用
+```
+
+编译发布件时 `cargo build --target <triple>` 只会编译目标 OS 目录，其他平台代码不进发布件；发布矩阵必须覆盖 macOS（x86_64/aarch64）、Linux（x86_64/aarch64）、Windows（x86_64-msvc）。
+
+`core`/`gateway`/`session`/`engine`/`provider`/`orchestration` 生产代码禁止出现平台分支或直接调平台 API（测试模块内的 `cfg` 不算违规）；仅 `mangosteen-cli` 的终端控制允许例外。路径一律用 `PathBuf`，外部命令经 `platform::process`。
 
 **检查方式**
 
-- `c2_core_has_no_platform_branches`（剥测试模块后扫描）
-- `c2_gateway_has_no_platform_branches`
-- `c2_base_has_no_platform_branches`（fs/paths/docconv 白名单）
+- `c2_platform_os_differences_are_isolated_in_os_dir`（platform 主目录生产代码零 `cfg` + os 目录结构完整）
+- `c2_release_matrix_covers_all_os_targets`（五大交叉编译 target 全覆盖）
+- `c2_core_has_no_platform_branches` / `c2_gateway_has_no_platform_branches`
 - `c2_core_no_direct_syscall_deps`（core 不得直接依赖 libc/windows-sys）
-- `c2_platform_code_is_centralized`（base::fs.rs 豁免）
+- `c2_platform_code_is_centralized`（除 CLI 终端控制外，OS 差异只在 platform）
 
 ---
 
-## 军规五：依赖方向自上而下
+## 军规五：依赖方向自上而下，platform 是唯一底层
 
 **条文**
 
-各 crate 依赖方向必须严格自上而下，禁止反向依赖。2026-12-07 core/base 语义归位后（`base` = 与业务无关的纯基础能力、`core` = 业务基础逻辑）：
+各 crate 依赖方向必须严格自上而下，禁止反向依赖。2026-12-08 `base` 与 `platform` 融合为单层 `platform` 后：
 
-- **`base` 不依赖任何自家 crate（依赖图最底层）**；
-- `platform` → `base`；
-- `core` → `base` + `platform`；
-- `session` → `core` + `platform`（+ base）；
-- **`engine` → `core` + `platform`（+ base）**：承载引擎插件与远端节点上的引擎生命周期（`engine::node`）；
-- **`provider` → `core` + `platform`（+ base），与 `engine` 平级独立、互不依赖**：只做云实例节点供给（CRUD / 开关机 / SSH 引导 / 隧道）；引擎预下载经 `OrchestratorConfig::engine_pre_download` 钩子由编排层注入；
-- `orchestration` → `core` + `platform` + `base` + `session` + `engine` + `provider`：持有编排接缝 `engine_ops`（provider 解析节点 → engine 执行引擎操作）；
-- `gateway` → `core` + `platform` + `base` + `session` + `orchestration` + `engine` + `provider` + `webui`；
-- `cli` → `core` + `platform` + `base` + `gateway`；
+- **`platform` 不依赖任何自家 crate**：唯一最底层，承载系统相关基础能力与 OS 差异（隔离在 `src/os/`）；
+- **`core` → `platform`**：业务基础逻辑层，GGUF 解析、模型规格推导、量化词表、模型台账、下载/量化与远端模型下载执行均在此层；
+- `session` → `core` + `platform`：只记录状态，不感知算力来源；
+- **`engine` → `core` + `platform`**：承载引擎插件与远端节点上的引擎生命周期（`engine::node`）；
+- **`provider` → `core` + `platform`，与 `engine` 平级独立、互不依赖**：只做云实例节点供给（CRUD / 开关机 / SSH 引导 / 隧道）；引擎预下载经 `OrchestratorConfig::engine_pre_download` 钩子由编排层注入；
+- `orchestration` → `core` + `platform` + `session` + `engine` + `provider`：持有编排接缝 `engine_ops`；
+- `gateway` → `core` + `platform` + `session` + `orchestration` + `engine` + `provider` + `webui`；
+- `cli` → `core` + `platform` + `gateway`；
 - `webui` 无 Rust 依赖。
 
-> 2026-12-07 provider/engine 职责归位落地：provider 源码不得出现
-> `mangosteen_engine::`（C7 加固守护）；SSH/远端执行底座在
-> `platform::remote`（engine 与 provider 平级共用）。
+**`mangosteen-base` 已删除**：workspace、各 crate manifest、源码与测试中均不得残留 `mangosteen-base`/`mangosteen_base` 引用。上层直接依赖 `mangosteen-platform` 的公共 API，平台差异由 os 目录在编译期消化，上层无感。
+
+> SSH/远端执行底座在 `platform::remote`，engine 与 provider 平级共用；权限与磁盘空间原语在 `platform::fs`（转发 os 实现）。
 
 **检查方式**
 
-- `c5_dependency_direction_is_top_down`（白名单：core→[base,platform]、platform→[base]、base→[]、provider→[core,platform,base] 无 engine）
-- `c5_base_does_not_depend_on_execution_or_gateway`（含禁止 core/platform）
-- `c8_base_is_below_core`（钉死 base 不依赖 core、core 必须依赖 base）
+- `c5_dependency_direction_is_top_down`（platform→[]、core→[platform]、上层白名单）
+- `c5_base_crate_is_removed`（workspace/manifest/源码零 base 残留）
+- `c8_platform_is_the_only_foundation`（platform 叶子 + core 直接依赖 platform + GGUF 归 core）
 
 ---
 
@@ -111,7 +155,8 @@
 
 - `session` 只记录状态、**不感知算力来源**；
 - `gateway` 不实现推理、只做路由与协议适配；
-- **`base` 只放与业务无关的纯基础能力（错误契约/时间/脱敏/GGUF 解析/路径/文件原语/JSON 存储/访问控制），业务领域类型（`Config`/`ModelSpec`/`DeploymentPlan`/模型下载/量化/台账）一律在 `core`**（2026-12-07 语义归位）；
+- **`platform` 是系统基础能力层**：只放与操作系统相关的能力（路径约定、文件权限、进程与信号、硬件采集、资源监控、SSH 适配、文档转换命令选择），实现按 os 目录隔离；公钥/时间/脱敏/错误契约等无平台差异的通用基础能力也在 platform；
+- **`core` 承载大模型与推理能力**：GGUF 解析、量化词表、模型规格推导、模型台账、下载/量化与远端模型下载执行；业务领域类型（`Config`/`ModelSpec`/`DeploymentPlan`）同在 core；
 - `provider` 不运行模型（见军规三）；
 - `engine` 不向上层暴露 HTTP。
 
@@ -187,50 +232,8 @@ cargo test --workspace
 
 ---
 
-## 军规十一：框架扩展优先于上层特化
-
-**条文**
-
-新增模型/引擎适配时，差异化行为一律按以下顺序落位，**严禁反向**，修改核心调度框架（`orchestration` 的部署/下载/健康检查链路）必须是最后手段：
-
-1. **现有插件钩子**：先用 `EnginePlugin` 已有能力（`download_model` / `probe_ready` / `ready_budget_secs` / `stop_on_port` / `adapt_launch_args` 等）表达差异；
-2. **扩展框架能力**：若现有钩子不足，在 `EnginePlugin` trait 增加**通用能力**（如 `model_provisioning`、`prepare_engine_managed_model`、`health_poll_slice_secs`、`health_poll_hint`），给默认实现保证其它引擎行为零变化，再由目标引擎覆写；
-3. **公共业务流程上升框架**：仅当该行为对所有引擎同构（如统一的心跳、进度通道、状态机）时才写进框架；
-4. **禁止上浮**：编排层/网关不得出现引擎名、模型家族名、量化名硬编码，不得直接调用引擎专属模块函数（`mangosteen_engine::strata::*` 等），不得在编排层拼装引擎专属 shell 脚本或进度文案。编排层只做「问插件 → 按通用语义调度」。
-
-**为什么单列一条**
-
-军规二只检查 `InferenceEngine::` 字面量。2026-12-07 qwen4 适配通过 `is_qwen4_family(&extra_args)` 调用、清理脚本与轮询分支把引擎差异写进 `provision.rs`，绕过了旧检查。教训：特化不只有 `if engine == X` 一种形态，**家族判定函数 + 专属字符串同样腐化框架**。
-
-**配套机制：静态注册 + 按名称选择（2026-12-07 加固）**
-
-上层不得持有具体引擎类型（如 `LlamaCppEngine`）。框架在 `mangosteen-engine` 提供统一的静态注册接口：
-
-1. 每个推理引擎在自身模块导出 `pub static REGISTRATION: EngineRegistration`，声明 `engine`（推理名称）与工厂函数；
-2. `BUILTIN_REGISTRATIONS` 是内置清单的**唯一来源**，新增引擎只加一行引用；
-3. 框架用 `EngineRegistry::builtin(&EngineBuildContext)` 从清单实例化；上层只装配通用上下文；
-4. 部署时按推理名称选插件：`EngineRegistry::by_name(name)` / `plugin_for_name(name)`，未知名称明确拒绝；
-5. 上层（orchestration / gateway / provider / cli）禁止出现具体引擎 struct 名，`c3_no_concrete_engine_types_outside_engine` 守护该约束。
-
-> 同一模式已推广到云厂商（2026-12-08）：`ProviderRegistration` / `BUILTIN_PROVIDER_REGISTRATIONS` / `ProviderBuildContext` 与引擎一一对应；`registry.rs` 只按 `driver` 名从清单选工厂，compshare 与通用 REST 均为清单项。新增云厂商 = 实现 + 导出 `REGISTRATION` + 清单加一行，`registry.rs` 构建逻辑与上层零感知。
-
-**检查方式**
-
-- `c3_orchestration_has_no_engine_family_specialization`（禁直接引用引擎模块、禁家族/量化名字面量、确认通用钩子存在）
-- `c3_no_concrete_engine_types_outside_engine`（上层零具体引擎类型引用）
-- `c2_platform_code_is_centralized`（同时扫 `cfg(unix)` / `std::os::unix` 等平台分支，不再只扫 `libc::`）
-- `c7_provider_registry_is_vendor_agnostic` / `c7_provider_drivers_export_static_registration`（云厂商静态注册守护）
-- 新增适配的 code review：钩子不足时先扩展 trait 并给默认实现，禁止直接改编排主链路
-- 回归门禁：其它引擎的默认能力测试必须通过（证明扩展没有改变已有模型行为）
-
-**案例（2026-12-07）**
-
-qwen4 的四类差异均下沉插件：下载所有权（`model_provisioning` → `EngineManaged`）、旧布局清理（`prepare_engine_managed_model`）、就绪轮询切片/文案（`health_poll_slice_secs` / `health_poll_hint`），编排层删除全部 `is_qwen4_family` 调用。
-
----
-
 ## 附：军规维护
 
-- 新增军规需项目维护者确认，追加到本文档并注明日期与案例；军规十一（2026-12-07，qwen4 适配绕过 C3 检查案例）；
+- 新增军规需项目维护者确认，追加到本文档并注明日期与案例；军规二（2026-12-07，qwen4 适配绕过 C3 检查案例，原军规十一）；军规四/五/六（2026-12-08，base 与 platform 融合为单层 platform、OS 差异目录隔离、GGUF 上移 core）；
 - 每次违规复盘后，若教训具有普适性，应沉淀为新的军规条目；
 - 本文档与 `docs/COMMANDS.md`（指令）、`docs/DESIGN.md`（设计）、`docs/REFACTOR-RESPONSIBILITY-AND-DEPENDENCY.md`（重构依据）并列，均为强制约束。

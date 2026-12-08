@@ -10,7 +10,6 @@ repository.workspace = true
 build = "build.rs"
 
 [dependencies]
-mangosteen-base = { workspace = true }
 mangosteen-platform = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

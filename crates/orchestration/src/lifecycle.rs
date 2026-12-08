@@ -2748,7 +2748,6 @@ mod tests {
 
     // ===== 卸载节点状态预判（2026-12-05）：node_is_running 看护测试 =====
 
-    use mangosteen_base::guard::AccessGuard;
     use mangosteen_core::cloud::{
         AvailableSpec, DriverCapabilities, DriverRegistry, GpuSpec, Instance, InstanceSpec,
         InstanceState, NetworkEndpoint, ProviderDriver,
@@ -2763,6 +2762,7 @@ mod tests {
     use mangosteen_core::state::StateStore;
     use mangosteen_core::MnResult;
     use mangosteen_engine::EngineBuildContext;
+    use mangosteen_platform::guard::AccessGuard;
     use mangosteen_provider::net::TunnelManager;
     use mangosteen_provider::orchestrator::{CloudOrchestrator, OrchestratorConfig};
     use std::sync::atomic::{AtomicU64, Ordering};

@@ -22,11 +22,11 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use mangosteen_base::AccessGuard;
 use mangosteen_core::config::{Config, StorageConfig};
 use mangosteen_core::models::ModelStore;
 use mangosteen_core::state::StateStore;
 use mangosteen_gateway::{DeploymentRequest, Gateway, GatewayBuilder};
+use mangosteen_platform::AccessGuard;
 
 // ---------------------------------------------------------------- 测试脚手架
 

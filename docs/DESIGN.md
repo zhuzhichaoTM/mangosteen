@@ -95,19 +95,19 @@
 │    探活、停止、远端模型下载（aria2c/curl）                     │
 │  mangosteen-provider（仅节点供应）：GPU 实例 CRUD、厂商驱动、   │
 │    SSH 隧道、远端执行（不运行模型）                             │
-│  mangosteen-base：模型/部署台账、配置存储、下载、文件访问控制    │
 └──────────────────────┬────────────────────────────────────┘
                        │
 ┌──────────────────────▼────────────────────────────────────┐
 │ 第五层  基础支撑层                                           │
-│  mangosteen-core（领域类型 / 配置 / 错误 / SPI / 纯算法）      │
-│  mangosteen-platform（路径 / 进程 / 硬件 / 信号 / docconv）    │
+│  mangosteen-core（领域类型 / GGUF / 模型台账 / 下载 / 量化）    │
+│  mangosteen-platform（唯一最底层：路径/进程/硬件/信号/docconv）  │
+│    └─ src/os/{macos,linux,windows,other}/ 编译期隔离 OS 差异    │
 └───────────────────────────────────────────────────────────┘
 ```
 
 ### 2.2 crate 与层的对应关系
 
-层是**逻辑划分**，crate 是**编译单元**。共 10 个 crate，约 6.3 万行（src）。
+层是**逻辑划分**，crate 是**编译单元**。共 9 个 crate，约 6.3 万行（src）。
 
 | 层 | crate | 规模 | 说明 |
 |----|-------|------|------|
@@ -118,30 +118,34 @@
 | 三 | `mangosteen-orchestration` | ~8,500 行 | 评估、决策、部署编排、生命周期 |
 | 四 | `mangosteen-engine` | ~3,700 行 | 引擎插件、进程运行时、远端执行 |
 | 四 | `mangosteen-provider` | ~17,500 行 | 云驱动（compshare 专用 + REST 通用）、隧道 |
-| 四 | `mangosteen-base` | ~5,400 行 | 配置、台账、下载、量化、提取、联网抓取 |
-| 五 | `mangosteen-core` | ~10,800 行 | 领域契约与纯算法 |
-| 五 | `mangosteen-platform` | ~3,500 行 | 跨平台唯一落地点 |
+| 五 | `mangosteen-core` | ~12,000 行 | 领域契约、GGUF/模型规格、台账、下载/量化、纯算法 |
+| 五 | `mangosteen-platform` | ~5,000 行 | 唯一最底层；OS 差异隔离在 src/os/，主目录零 cfg 分支 |
 
 `Gateway` 是 `Orchestrator` 的类型别名（gateway.rs），网关不持有执行状态——编排实体在第三层，网关只做转发与收口。
 
 ### 2.3 依赖方向
 
-严格自上而下，`core` 不依赖任何自家 crate。
+严格自上而下，`platform` 是唯一最底层（不依赖任何自家 crate），`base` 已融合进 platform。
 
 ```
-core ←── platform ←── base ←── session
-  ↑         ↑         ↑    ←── engine
-  ↑         ↑         └────── provider（同层组合，复用 engine 远端运行时）
-  ↑         └──────────────── orchestration（评估/调度/部署编排/生命周期）
-  └─────────────────────────── gateway（唯一 HTTP 收口）
-                              cli（core/platform/base/gateway）
+platform（唯一最底层，OS 差异在 src/os/）
+   ↑
+core（领域类型 / GGUF / 模型台账 / 下载 / 量化）
+   ↑        ↑        ↑
+session  engine  provider（三者平级独立，engine/provider 互不依赖）
+   ↑        ↑        ↑
+   └──── orchestration（评估/调度/部署编排/生命周期）
+                ↑
+           gateway（唯一 HTTP 收口）
+                ↑
+              cli（core/platform/gateway）
 ```
 
-**为什么 engine / provider 不依赖 base**：它们只负责「把方案变成运行中的服务」与「把节点准备好」，不需要台账/配置能力。台账由编排/网关调用 `base` 完成，执行层可脱离存储独立测试。
-
-**为什么 provider 可以依赖 engine**：云端部署同样需要下载模型、安装并启动推理引擎；执行语义由 engine 统一持有，provider 只负责创建 GPU 节点与建立连接。
+**为什么 engine / provider 平级独立**：engine 只负责「把方案变成运行中的服务」，provider 只负责「把节点准备好」；二者串联由 orchestration 完成，provider 不得调用 `mangosteen_engine::`（C7 守护）。引擎预下载经 `OrchestratorConfig::engine_pre_download` 钩子由编排层注入。
 
 **为什么 session 只依赖 core + platform**：会话层不感知算力来源——不判断能不能部署、不启动引擎、不访问云厂商。由 `c6_session_layer_does_not_know_about_compute` 守护。
+
+**为什么 GGUF 在 core 不在 platform**：GGUF 解析、量化词表与模型规格推导属于大模型/推理业务能力；platform 只放操作系统相关能力。由 `c8_platform_is_the_only_foundation` 守护。
 
 ### 2.4 各层职责与禁止事项
 
@@ -157,7 +161,8 @@ core ←── platform ←── base ←── session
 | 三·引擎 | `engine::plugin` | 引擎插件注册与分发 | 决定是否该用本地 |
 | 四·节点 | `provider` | 实例 CRUD、隧道、端口映射、厂商签名 | 下载模型、启停推理服务、决定选哪家 |
 | 四·执行 | `engine::remote` | 远端拉起进程、探活、终止、模型下载 | 暴露 HTTP 给上层 |
-| 五 | `core` / `platform` | 类型、纯算法、平台能力 | 含业务调度逻辑 |
+| 五·业务 | `core` | 领域类型、GGUF/模型规格、台账、下载/量化、纯算法 | 含业务调度逻辑、写平台分支 |
+| 五·平台 | `platform` | 系统能力（路径/权限/进程/硬件/监控/SSH/docconv） | 主目录写 `cfg` 分支、依赖自家 crate |
 
 ---
 
@@ -808,9 +813,8 @@ TOML 语法损坏 → 重命名为 `config.toml.corrupt-<时间戳>` 并警告�
 
 | crate | 单元测试 | 备注 |
 |-------|---------|------|
-| `core` | 185 | 纯算法（无 IO） |
-| `platform` | 36 | 含真实 syscall |
-| `base` | 47 | 临时目录 |
+| `core` | 见 `cargo test` 输出 | 领域类型、GGUF、台账、下载/量化 |
+| `platform` | 163 | 含真实 syscall；OS 差异实现在 src/os/ |
 | `engine` | 33 + 1 ignored | 假引擎脚本 |
 | `provider` | 293 | MockTransport / FakeDriver |
 | `orchestration` | 63 | 不变量 I1–I4 |
@@ -827,22 +831,22 @@ TOML 语法损坏 → 重命名为 `config.toml.corrupt-<时间戳>` 并警告�
 
 ### 17.3 交付件守护（release_assets.rs，20 项）
 
-DESIGN.md 必须覆盖 8 个 crate 名与 7 个主题词（资源评估引擎/调度决策器/多云统一抽象/后端节点选择器/统一协议适配层/文件访问控制/架构约束的自动化守护）；CI 必须跑架构约束测试；WebUI 保持自包含（禁止 CDN）。
+DESIGN.md 必须覆盖 7 个核心 crate 名与 7 个主题词（资源评估引擎/调度决策器/多云统一抽象/后端节点选择器/统一协议适配层/文件访问控制/架构约束的自动化守护）；CI 必须跑架构约束测试；WebUI 保持自包含（禁止 CDN）。
 
 ---
 
 ## 18. 架构约束的自动化守护
 
-`cli/tests/layering.rs`（1,031 行、24 个用例）把架构铁律变成可执行断言，扫描前用 `strip_comments_and_strings()` 剥离注释与字符串（本仓库大量注释在解释「为什么不用某技术栈」，直接扫原文会误伤），并有元测试验证剥离器可靠。
+`cli/tests/layering.rs`（约 1,450 行、29 个用例）把架构铁律变成可执行断言，扫描前用 `strip_comments_and_strings()` 剥离注释与字符串（本仓库大量注释在解释「为什么不用某技术栈」，直接扫原文会误伤），并有元测试验证剥离器可靠。
 
 | 编号 | 约束 | 校验方式 |
 |------|------|---------|
 | C1 | 网关唯一收口 | CLI 的 Cargo.toml 不得依赖 engine/provider；源码不得 `use mangosteen_engine::/mangosteen_provider::`；不得出现厂商 API 地址；不得自建 TCP 连接 |
-| C2 | 平台无关 | core/gateway/base 源码不得出现 `cfg(target_os)`；core 不得依赖 platform/libc/windows-sys；平台分支只允许在 platform 与 cli |
+| C2 | 平台无关 | core/gateway/session 源码不得出现 `cfg(target_os)`；platform 主目录生产代码零 `cfg`，差异只在 src/os/；release 矩阵覆盖五大 target |
 | C3 | 推理引擎插件化 | orchestration/gateway 源码不得出现 `InferenceEngine::`（settings handler 例外）；必须出现 `engines_registry.get(`；注册表恰好 2 个内置插件（llama.cpp + Ollama），未实现引擎刻意缺席 |
 | C4 | 本地优先配置 | `decide()` 中本地拒绝判定必须早于云端方案构造；默认配置必须含 `local_first: true` |
-| C5 | 依赖方向自上而下 | 逐 crate 比对 Cargo.toml 依赖白名单 |
-| C6 | 五层架构完整性 | session/cli/webui、gateway http/*、engine/plugin + orchestration 7 个执行文件 + provider/registry、base 下载/量化、core/platform 全部在位；session 不感知算力 |
+| C5 | 依赖方向自上而下 | 逐 crate 比对 Cargo.toml 白名单；零 `mangosteen-base` 残留 |
+| C6 | 五层架构完整性 | session/cli/webui、gateway http/*、engine/plugin + orchestration 7 个执行文件 + provider/registry、core 下载/量化/GGUF、platform 全部在位；session 不感知算力 |
 | — | 其他 | 生产代码 unwrap 密度 < 3/kloc；多格式「识别不过滤」；模型登记仍要求 GGUF 元数据 |
 
 接入点：`.github/workflows/release.yml` 在 `cargo test --workspace` 后单独再跑 layering；`scripts/refactor-check.sh` 五级校验（fmt → clippy → test → layering → e2e）。

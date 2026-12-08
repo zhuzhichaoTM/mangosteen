@@ -18,8 +18,8 @@
 //! `mangosteen-orchestration`：先让 provider 建好节点（`service_target`
 //! 解析出 SSH 通道）并完成节点环境准备，再调用本模块执行引擎生命周期。
 
-use mangosteen_base::{MnError, MnResult};
 use mangosteen_core::plan::EngineLaunchConfig;
+use mangosteen_platform::{MnError, MnResult};
 
 /// 引擎安装阶段：下载/安装推理引擎二进制并确认可执行。
 ///

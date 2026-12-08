@@ -205,17 +205,17 @@ struct SessionFile {
 ///
 /// 单文件 JSON + 原子写，与部署台账、模型台账的风格一致：
 /// 跨进程可见（`mangosteen ui` 与 CLI 看到同一份），不需要额外数据库。
-/// 底层持久化复用 `mangosteen_base::json_store::JsonStore`。
+/// 底层持久化复用 `mangosteen_platform::json_store::JsonStore`。
 #[derive(Debug, Clone)]
 pub struct SessionStore {
-    store: mangosteen_base::json_store::JsonStore<SessionFile>,
+    store: mangosteen_platform::json_store::JsonStore<SessionFile>,
 }
 
 impl SessionStore {
     /// 指定路径。
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
-            store: mangosteen_base::json_store::JsonStore::new(path.into(), "session"),
+            store: mangosteen_platform::json_store::JsonStore::new(path.into(), "session"),
         }
     }
 

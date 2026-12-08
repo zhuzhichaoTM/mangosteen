@@ -185,7 +185,7 @@ impl GatewayBuilder {
             },
         ));
 
-        let guard = mangosteen_base::AccessGuard::new(
+        let guard = mangosteen_platform::AccessGuard::new(
             self.config.storage.allowed_read_roots.clone(),
             self.config.storage.max_model_bytes,
         );

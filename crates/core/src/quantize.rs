@@ -31,7 +31,7 @@
 
 use std::path::{Path, PathBuf};
 
-use mangosteen_base::{MnError, MnResult};
+use mangosteen_platform::{MnError, MnResult};
 
 /// 目标量化类型。
 ///

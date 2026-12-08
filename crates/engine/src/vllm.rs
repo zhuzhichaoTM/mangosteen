@@ -165,15 +165,46 @@ impl VllmEngine {
     /// `--model` 不是 serve 的合法 flag）。
     fn vllm_args(plan: &LocalPlan, bind_host: &str, port: u16) -> Vec<String> {
         let mut args = vec!["serve".to_string(), plan.model_path.clone()];
-        // 模板透传的引擎专属参数；剥离模板的 --max-model-len（统一注入
-        // plan.context_size），其余原样透传。
-        let mut iter = plan.extra_args.iter();
+        // 只透传 vLLM 认识的参数。
+        //
+        // 为什么必须白名单而非原样透传（2026-12-08 2080 实测）：编排层的
+        // GPU 自适应档位（provision.rs::apply_gpu_profile）对所有引擎一视同仁
+        // 地按 flag 名「替换或追加」——llama.cpp/Strata 模板本就声明了
+        // `--parallel`/`--ubatch-size` 等，属原地替换；但 vLLM 模板没有这些
+        // flag，被凭空追加 `--parallel 1`，vLLM 0.31.0 argparse 直接拒绝启动。
+        // 按军规二/十一，引擎差异必须收敛在插件内、编排层不得有引擎分支，
+        // 故在此做白名单过滤：`vllm_args` 是 vLLM 插件的唯一参数出口，
+        // 只允许 vLLM serve 支持的 flag 进入启动命令，其余（无论来自 GPU
+        // 档位还是误配模板）一律丢弃。llama.cpp/Strata 插件不调用此方法，
+        // 其行为零变化。
+        let mut iter = plan.extra_args.iter().peekable();
         while let Some(arg) = iter.next() {
             if arg == "--max-model-len" {
-                let _ = iter.next(); // 跳过模板值
+                let _ = iter.next(); // 剥离模板值；统一用 plan.context_size 注入
                 continue;
             }
-            args.push(arg.clone());
+            match vllm_flag_kind(arg) {
+                VllmFlagKind::Value => {
+                    // 带值 flag：把紧跟的值一并透传（缺值则跳过该 flag）
+                    if let Some(next) = iter.peek() {
+                        if !next.starts_with('-') {
+                            args.push(arg.clone());
+                            args.push(next.to_string());
+                            let _ = iter.next();
+                        }
+                    }
+                }
+                VllmFlagKind::Switch => args.push(arg.clone()),
+                VllmFlagKind::Foreign => {
+                    // 不属于 vLLM 的 flag（GPU 档位注入的 llama.cpp/Strata
+                    // 参数等）：丢弃 flag 及其值，防止污染启动命令。
+                    if let Some(next) = iter.peek() {
+                        if !next.starts_with('-') {
+                            let _ = iter.next();
+                        }
+                    }
+                }
+            }
         }
         args.push("--max-model-len".to_string());
         args.push(plan.context_size.to_string());
@@ -350,16 +381,36 @@ impl EnginePlugin for VllmEngine {
                 ),
             })?;
 
-        // 幂等短路：目录已存在且非空
+        // 幂等短路：目录已存在**且权重完整**（不能只看非空）。
+        //
+        // 2026-12-08 实测：下载中断后目录里会残留几十个小配置文件（65MB），
+        // 若只判「非空」就短路，会跳过 60GB 权重下载直接进入启动，最终
+        // 报出误导性的「模型架构无法识别」。完整性判据：
+        // `model.safetensors.index.json` 声明的分片数 == 落地的非空分片数；
+        // 无 index 的单文件仓库则要求存在任一非空 .safetensors。
         let check = remote::ssh_exec(
             target,
-            &format!("test -d {model_dir} && [ -n \"$(ls -A {model_dir} 2>/dev/null)\" ] && echo yes || echo no"),
-            30,
+            &format!(
+                "d='{model_dir}'; \
+                 if [ ! -d \"$d\" ]; then echo no; exit 0; fi; \
+                 idx=\"$d/model.safetensors.index.json\"; \
+                 if [ -f \"$idx\" ]; then \
+                   exp=$(grep -o '\"[^\"]*\\.safetensors\"' \"$idx\" 2>/dev/null | sort -u | wc -l); \
+                   act=$(find \"$d\" -maxdepth 1 -name '*.safetensors' -size +0c 2>/dev/null | wc -l); \
+                   [ \"$exp\" -gt 0 ] && [ \"$act\" -ge \"$exp\" ] && echo yes || echo no; \
+                 else \
+                   find \"$d\" -maxdepth 1 -name '*.safetensors' -size +0c 2>/dev/null | grep -q . \
+                     && echo yes || echo no; \
+                 fi",
+                model_dir = model_dir
+            ),
+            60,
         )?;
-        if check.trim() == "yes" {
-            eprintln!("[vllm] 模型仓库已就位（幂等短路）：{model_dir}");
+        if check.trim().lines().last().unwrap_or("").trim() == "yes" {
+            eprintln!("[vllm] 模型仓库权重完整（幂等短路）：{model_dir}");
             return Ok(Some(model_dir));
         }
+        eprintln!("[vllm] 模型仓库权重不完整或残留配置碎片，继续下载：{model_dir}");
 
         eprintln!(
             "[vllm] 开始整仓库预取：{repo} → {model_dir}（HF_ENDPOINT=https://hf-mirror.com）"
@@ -398,23 +449,39 @@ impl EnginePlugin for VllmEngine {
             download.trim().lines().last().unwrap_or("")
         );
 
-        // 终检：目录存在且非空（不校验单文件哈希——整仓库下载由
-        // huggingface_hub 自身的完整性机制保证）
+        // 终检：目录存在且**权重完整**（分片数匹配 index）。与幂等短路
+        // 同一判据，避免 hf download 提前退出后残留配置碎片被误判成功。
+        // 单文件哈希由 huggingface_hub 自身保证，这里只校验完整性口径。
         let verify = remote::ssh_exec(
             target,
             &format!(
-                "test -d {model_dir} && [ -n \"$(ls -A {model_dir} 2>/dev/null)\" ] \
-                 && du -sb {model_dir} 2>/dev/null | cut -f1 || echo empty"
+                "d='{model_dir}'; \
+                 idx=\"$d/model.safetensors.index.json\"; \
+                 if [ -f \"$idx\" ]; then \
+                   exp=$(grep -o '\"[^\"]*\\.safetensors\"' \"$idx\" 2>/dev/null | sort -u | wc -l); \
+                   act=$(find \"$d\" -maxdepth 1 -name '*.safetensors' -size +0c 2>/dev/null | wc -l); \
+                   if [ \"$exp\" -gt 0 ] && [ \"$act\" -ge \"$exp\" ]; then \
+                     du -sb \"$d\" 2>/dev/null | cut -f1; \
+                   else echo incomplete; fi; \
+                 else \
+                   find \"$d\" -maxdepth 1 -name '*.safetensors' -size +0c 2>/dev/null | grep -q . \
+                     && du -sb \"$d\" 2>/dev/null | cut -f1 || echo incomplete; \
+                 fi",
+                model_dir = model_dir
             ),
             60,
         )?;
-        if verify.trim() == "empty" || verify.trim().is_empty() {
+        let verify_line = verify.trim().lines().last().unwrap_or("").trim();
+        if verify_line == "incomplete" || verify_line.is_empty() {
             return Err(MnError::Network {
                 stage: "vLLM 模型仓库预取".to_string(),
-                reason: format!("hf download 结束但目标目录为空：{model_dir}"),
+                reason: format!(
+                    "hf download 结束但权重不完整（safetensors 分片未全部落盘）：{model_dir}。\
+                     请确认磁盘空间充足（FP8 需 ≥120GB），然后重试"
+                ),
             });
         }
-        eprintln!("[vllm] 模型仓库就位：{model_dir}（{} 字节）", verify.trim());
+        eprintln!("[vllm] 模型仓库就位：{model_dir}（{} 字节）", verify_line);
         Ok(Some(model_dir))
     }
 
@@ -575,6 +642,52 @@ impl EnginePlugin for VllmEngine {
     }
 }
 
+/// `vllm_args` 对模板 `extra_args` 中每个 flag 的分类。
+///
+/// 白名单来自 `Qwen4VllmSchema` 产出的全部 vLLM serve 参数 + 常用可选项；
+/// 其余一律视为外部引擎 flag（GPU 档位注入的 llama.cpp/Strata 参数等）。
+enum VllmFlagKind {
+    /// vLLM 支持、且紧跟一个值（`--max-num-seqs 16`）。
+    Value,
+    /// vLLM 支持的布尔开关（无值，`--enable-prefix-caching`）。
+    Switch,
+    /// 非 vLLM flag，必须剥离。
+    Foreign,
+}
+
+/// 判定一个 flag 是否为 vLLM serve 支持的参数，以及是否带值。
+fn vllm_flag_kind(flag: &str) -> VllmFlagKind {
+    // 带值参数：Qwen4VllmSchema 产出 + 常用 CLI 选项。
+    const VALUE_FLAGS: &[&str] = &[
+        "--max-num-seqs",
+        "--max-num-batched-tokens",
+        "--gpu-memory-utilization",
+        "--tool-call-parser",
+        "--reasoning-parser",
+        "--quantization",
+        "--dtype",
+        "--served-model-name",
+        "--tensor-parallel-size",
+        "--pipeline-parallel-size",
+        "--swap-space",
+        "--max-model-len", // 正常情况下被特判剥离；保留以防重复
+    ];
+    // 无值开关：Qwen4VllmSchema 产出 + 常用 CLI 选项。
+    const SWITCH_FLAGS: &[&str] = &[
+        "--enable-chunked-prefill",
+        "--enable-prefix-caching",
+        "--trust-remote-code",
+        "--enable-auto-tool-choice",
+    ];
+    if VALUE_FLAGS.contains(&flag) {
+        VllmFlagKind::Value
+    } else if SWITCH_FLAGS.contains(&flag) {
+        VllmFlagKind::Switch
+    } else {
+        VllmFlagKind::Foreign
+    }
+}
+
 /// 从整仓库下载地址提取仓库标识（站点根之后的部分）。
 ///
 /// `https://hf-mirror.com/Qwen/Qwen4-35B-A3B-FP8` → `Qwen/Qwen4-35B-A3B-FP8`；
@@ -676,6 +789,51 @@ mod tests {
             cfg.args.iter().filter(|a| **a == "--max-model-len").count(),
             1
         );
+    }
+
+    /// 军规二/十一：GPU 档位（对所有引擎一视同仁）注入的 llama.cpp/Strata
+    /// 专属 flag 必须在 vLLM 插件内被剥离，不得泄漏进 vLLM 启动命令——
+    /// `--parallel 1` 会让 vLLM 0.31.0 argparse 拒绝启动（2026-12-08 实测）。
+    /// 这是引擎差异收敛在插件内的结果，core/编排层不需要引擎分支。
+    #[test]
+    fn vllm_args_strips_foreign_gpu_profile_flags() {
+        let plan = test_plan(vec![
+            "--max-num-seqs".into(),
+            "16".into(),
+            "--gpu-memory-utilization".into(),
+            "0.92".into(),
+            // 以下 4 项是 GPU 档位误注入的 llama.cpp/Strata 专属 flag
+            "--parallel".into(),
+            "1".into(),
+            "--ubatch-size".into(),
+            "128".into(),
+            "--cache-reuse".into(),
+            "256".into(),
+            "--kv".into(),
+            "int8".into(),
+            "--enable-prefix-caching".into(),
+        ]);
+        let cfg = VllmEngine::new().launch_config(&plan, "0.0.0.0", 8000);
+        let args = cfg.args;
+        // 合法 vLLM 参数保留（含值）
+        assert!(args.windows(2).any(|w| w == ["--max-num-seqs", "16"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--gpu-memory-utilization", "0.92"]));
+        assert!(args.contains(&"--enable-prefix-caching".to_string()));
+        // 外来 flag 及其值都被剥离
+        for foreign in ["--parallel", "--ubatch-size", "--cache-reuse", "--kv"] {
+            assert!(
+                !args.contains(&foreign.to_string()),
+                "{foreign} 不应出现在 vLLM 参数中：{args:?}"
+            );
+        }
+        for foreign_val in ["1", "128", "256", "int8"] {
+            assert!(
+                !args.contains(&foreign_val.to_string()),
+                "外来 flag 的值 {foreign_val} 不应残留：{args:?}"
+            );
+        }
     }
 
     /// 引擎标识与能力表一致（/health · 8000 · File 密钥）。

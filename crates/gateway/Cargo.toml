@@ -12,7 +12,6 @@ repository.workspace = true
 mangosteen-core = { workspace = true }
 mangosteen-orchestration = { workspace = true }
 mangosteen-platform = { workspace = true }
-mangosteen-base = { workspace = true }
 mangosteen-session = { workspace = true }
 mangosteen-webui = { workspace = true }
 mangosteen-engine = { workspace = true }

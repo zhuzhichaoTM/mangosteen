@@ -9,7 +9,7 @@
 //!   （顺序/并发/重试）、进度/取消回调、回写 `cloud_plan`；候选 URL 的**集合**
 //!   由 orchestration 提供，最终从哪个 URL 下由 core 测速择优决定。
 //!
-//! 本模块只依赖 `mangosteen-base` + `mangosteen-platform`（SSH 底座），符合
+//! 本模块只依赖 `mangosteen-platform`（SSH 底座 + 系统能力），符合
 //! core → platform → base 依赖方向；engine/provider/orchestration 通过公开 API 调用。
 //!
 //! ## 格式支持
@@ -26,8 +26,8 @@
 //! `pick_fastest` 等能力。
 
 use crate::plan::CloudPlan;
-use mangosteen_base::{MnError, MnResult};
 use mangosteen_platform::remote;
+use mangosteen_platform::{MnError, MnResult};
 
 /// 远端节点上的模型文件格式（决定校验策略）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

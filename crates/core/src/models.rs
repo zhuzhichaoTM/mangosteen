@@ -20,12 +20,12 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::gguf::{self, GgufInfo};
 use crate::model::{ModelEntry, ModelLocation, ModelSpec};
-use mangosteen_base::gguf::{self, GgufInfo};
-use mangosteen_base::{MnError, MnResult};
+use mangosteen_platform::{MnError, MnResult};
 use serde::{Deserialize, Serialize};
 
-use mangosteen_base::guard::AccessGuard;
+use mangosteen_platform::guard::AccessGuard;
 
 /// 台账文件格式。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,7 +88,7 @@ impl ModelStore {
 
     /// 读取台账。文件不存在时返回空台账。
     pub fn load_index(&self) -> MnResult<ModelIndex> {
-        match mangosteen_base::fs::read_to_string_opt(&self.index_path)? {
+        match mangosteen_platform::fs::read_to_string_opt(&self.index_path)? {
             None => Ok(ModelIndex::default()),
             Some(text) if text.trim().is_empty() => Ok(ModelIndex::default()),
             Some(text) => serde_json::from_str(&text).map_err(|e| MnError::ConfigIo {
@@ -102,7 +102,7 @@ impl ModelStore {
     pub fn save_index(&self, index: &ModelIndex) -> MnResult<()> {
         let text = serde_json::to_string_pretty(index)
             .map_err(|e| MnError::config("models_index", format!("序列化失败：{e}")))?;
-        mangosteen_base::fs::atomic_write_str(&self.index_path, &text)
+        mangosteen_platform::fs::atomic_write_str(&self.index_path, &text)
     }
 
     /// 列出全部模型。
@@ -156,7 +156,7 @@ impl ModelStore {
         };
 
         let id = ModelEntry::derive_id(&spec.name, spec.quant, spec.alias.as_deref());
-        let now = mangosteen_base::time::now_unix();
+        let now = mangosteen_platform::time::now_unix();
         let entry = ModelEntry {
             id: id.clone(),
             spec,
@@ -225,7 +225,7 @@ impl ModelStore {
             remote_url: None,
             sha256: None,
             version: None,
-            verified_at: Some(mangosteen_base::time::now_unix()),
+            verified_at: Some(mangosteen_platform::time::now_unix()),
         };
         let mut index = self.load_index()?;
         if let Some(slot) = index.models.iter_mut().find(|m| m.id == id) {
@@ -262,7 +262,7 @@ impl ModelStore {
         match &entry.sha256 {
             Some(expected) => {
                 if expected == &actual {
-                    entry.verified_at = Some(mangosteen_base::time::now_unix());
+                    entry.verified_at = Some(mangosteen_platform::time::now_unix());
                     self.save_index(&index)?;
                     Ok(true)
                 } else {
@@ -276,7 +276,7 @@ impl ModelStore {
             None => {
                 // 首次校验：记录哈希
                 entry.sha256 = Some(actual);
-                entry.verified_at = Some(mangosteen_base::time::now_unix());
+                entry.verified_at = Some(mangosteen_platform::time::now_unix());
                 self.save_index(&index)?;
                 Ok(false)
             }

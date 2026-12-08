@@ -22,8 +22,8 @@
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use mangosteen_base::privacy::redact_error;
-use mangosteen_base::{MnError, MnResult};
+use crate::privacy::redact_error;
+use crate::{MnError, MnResult};
 
 /// 远端 Ollama 的默认监听端口。
 ///
@@ -468,8 +468,6 @@ mod tests {
 // 走 SSH，而 SSH 的密码认证没有命令行参数，只能靠 `SSH_ASKPASS`
 // （OpenSSH 8.4+ 的 `SSH_ASKPASS_REQUIRE=force` 才允许无 tty 时使用）。
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 /// SSH 目标。
@@ -546,11 +544,7 @@ impl SshTarget {
         let Some(pw) = self.password.as_deref() else {
             return Ok(None);
         };
-        let tag = format!(
-            "{}-{}",
-            std::process::id(),
-            mangosteen_base::time::now_unix_millis()
-        );
+        let tag = format!("{}-{}", std::process::id(), crate::time::now_unix_millis());
         crate::ssh::write_askpass(&tag, Some(pw))
     }
 
@@ -774,7 +768,7 @@ fn ensure_identity_key() -> MnResult<PathBuf> {
     // 失败仅告警（权限收紧失败不应阻断密钥可用）。
     let ssh_dir = ssh_dir_of(&key);
     for (path, mode) in [(ssh_dir, 0o700u32), (key.clone(), 0o600u32)] {
-        if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)) {
+        if let Err(e) = crate::fs::set_permissions_mode(&path, mode) {
             eprintln!("[ssh] ⚠ 密钥权限收紧失败（{}）：{e}", path.display());
         }
     }

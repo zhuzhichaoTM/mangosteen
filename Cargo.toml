@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/core",
     "crates/platform",
-    "crates/base",
     "crates/session",
     "crates/engine",
     "crates/provider",
@@ -91,7 +90,6 @@ repository = "https://github.com/zhuzhichaoTM/mangosteen"
 [workspace.dependencies]
 mangosteen-core = { path = "crates/core" }
 mangosteen-platform = { path = "crates/platform" }
-mangosteen-base = { path = "crates/base" }
 mangosteen-session = { path = "crates/session" }
 mangosteen-engine = { path = "crates/engine" }
 mangosteen-provider = { path = "crates/provider" }

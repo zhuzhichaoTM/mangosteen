@@ -17,7 +17,7 @@
 //! ```
 //!
 //! 但允许依赖 `mangosteen-core`（领域类型，如 `Config`、`ModelSpec`）与
-//! `mangosteen-base`（台账读取）——它们是**共享的领域模型**，不是算力执行能力。
+//! `mangosteen-platform`（台账读取经 core 门面）——它们是**共享的领域模型**，不是算力执行能力。
 //!
 //! 这条约束由 `tests/layering.rs` 检查。
 

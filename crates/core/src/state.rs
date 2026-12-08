@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::plan::DeploymentPlan;
-use mangosteen_base::{MnError, MnResult};
+use mangosteen_platform::{MnError, MnResult};
 use serde::{Deserialize, Serialize};
 
 /// 一次部署的运行时状态。
@@ -127,7 +127,7 @@ impl DeploymentRecord {
             run_status: RunStatus::Unactive,
             pid: None,
             error: None,
-            updated_at: mangosteen_base::time::now_unix(),
+            updated_at: mangosteen_platform::time::now_unix(),
             config_template: None,
             validation_warning: None,
         }
@@ -179,7 +179,7 @@ impl DeploymentRecord {
             }
             _ => {}
         }
-        self.updated_at = mangosteen_base::time::now_unix();
+        self.updated_at = mangosteen_platform::time::now_unix();
         Ok(())
     }
 }
@@ -214,14 +214,14 @@ impl Default for StateFile {
 /// `load` 额外做「旧格式 origin.kind=local 归一为 legacy cloud」的迁移。
 #[derive(Debug, Clone)]
 pub struct StateStore {
-    store: mangosteen_base::json_store::JsonStore<StateFile>,
+    store: mangosteen_platform::json_store::JsonStore<StateFile>,
 }
 
 impl StateStore {
     /// 构造。
     pub fn new(path: PathBuf) -> Self {
         Self {
-            store: mangosteen_base::json_store::JsonStore::with_backup(path, "state"),
+            store: mangosteen_platform::json_store::JsonStore::with_backup(path, "state"),
         }
     }
 
@@ -233,7 +233,7 @@ impl StateStore {
     /// 读取。
     pub fn load(&self) -> MnResult<StateFile> {
         let path = self.path().to_path_buf();
-        match mangosteen_base::fs::read_to_string_opt(&path)? {
+        match mangosteen_platform::fs::read_to_string_opt(&path)? {
             None => Ok(StateFile::default()),
             Some(t) if t.trim().is_empty() => Ok(StateFile::default()),
             Some(t) => {
@@ -342,7 +342,7 @@ impl StateStore {
             )));
         }
         rec.plan = plan;
-        rec.updated_at = mangosteen_base::time::now_unix();
+        rec.updated_at = mangosteen_platform::time::now_unix();
         eprintln!("[state] update_plan: id={} path={:?}", id, self.path());
         match self.save(&state, false) {
             Ok(()) => {
@@ -408,7 +408,9 @@ impl StateStore {
             "[state] set_status: id={id} old={:?} new={:?} error={:?} path={:?}",
             old_status,
             next,
-            error.as_deref().map(mangosteen_base::privacy::redact_error),
+            error
+                .as_deref()
+                .map(mangosteen_platform::privacy::redact_error),
             self.path()
         );
         rec.transition(next)?;
@@ -451,7 +453,7 @@ impl StateStore {
             .find(|r| r.plan.id == id)
             .ok_or_else(|| MnError::bad_request(format!("部署 `{id}` 未登记")))?;
         rec.pid = Some(pid);
-        rec.updated_at = mangosteen_base::time::now_unix();
+        rec.updated_at = mangosteen_platform::time::now_unix();
         self.save(&state, false)
     }
 
@@ -469,7 +471,7 @@ impl StateStore {
             .iter_mut()
             .find(|r| r.plan.id == id)
             .ok_or_else(|| MnError::bad_request(format!("部署 `{id}` 未登记")))?;
-        rec.updated_at = mangosteen_base::time::now_unix();
+        rec.updated_at = mangosteen_platform::time::now_unix();
         self.save(&state, false)
     }
 

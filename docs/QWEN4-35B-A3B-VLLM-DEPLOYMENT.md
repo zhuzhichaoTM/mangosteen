@@ -263,3 +263,44 @@ cargo test --workspace
 - **磁盘 ≥120GB 可用**（FP8 仓库实测 60.2GB，全部为 safetensors，无可裁剪）；本次 2080 仅 40G 可用故未跑 FP8 下载。
 - **显存**：FP8 权重 ~60GB，48GB 卡需依赖 CPU offload（PLE 表 20.5GB 锁页内存），真机验证 `gpu-memory-utilization` 回退参数。
 - **SM 架构**：FP8 量化需 SM80+（Marlin）或 SM89+；P40（SM61）/2080（SM75）均不支持，FP8 部署必须选 Ampere+ 节点。
+
+## 附录 B：2026-12-08 解耦加固与下载方案说明
+
+### 下载方案（当前实现，`VllmEngine::download_model`）
+
+编排层只做插件多态分发（`provision.rs` 调 `plugin.download_model()`，零引擎分支），
+下载差异全部收敛在 vLLM 插件内：
+
+1. **仓库标识**：从 `download_url` 提取 `Qwen/Qwen4-35B-A3B-FP8`（模板 `source` +
+   `repository` 拼出）。
+2. **幂等短路（权重完整性判据）**：目录存在时，比对
+   `model.safetensors.index.json` 声明的分片数与实际落地的非空 `*.safetensors` 数；
+   相等才短路。仅「目录非空」会在中断残留配置碎片时误判（本次实测踩坑，已修）。
+3. **整仓库预取**：`HF_ENDPOINT=https://hf-mirror.com hf download <repo> --local-dir <dir>`。
+   hf CLI 缺失时回落 `huggingface-cli`，再缺失则 get-pip.py 引导 + 装
+   `huggingface_hub[cli]<2`（`<2` 避免与 vLLM 依赖冲突）。命令级断点续传，
+   预算 14400s（4h）；编排层另有 30s 台账心跳守看门狗。
+4. **终检**：同样按分片完整性校验；不完整则报错「请确认磁盘 ≥120GB」并重试。
+
+`hf download --dry-run` 实测确认：完整仓库为 **34 个 safetensors 文件（33 个 GB 级分片）
++ 配置/tokenizer**，合计约 60.2GB——下载方案本身能拉全量权重。
+
+**为什么本次只下到 65MB 配置文件**：2080 节点仅 37GB 可用磁盘 < 60.2GB 仓库，
+若放任下载会打满 overlay 并危及节点上受保护的 58GB Strata 模型，故在配置文件
+阶段主动 `stop` 中断（下载进程、心跳均工作正常）。这是**环境约束下的主动中断**，
+不是下载缺陷；换 ≥120GB 磁盘节点即可完整拉取。
+
+### 本次修复（均在插件内，core/编排层零改动）
+
+| 问题 | 修复 | 军规 |
+|------|------|------|
+| GPU 档位给 vLLM 注入 `--parallel 1` 致 argparse 拒绝启动 | `vllm_args` 白名单过滤：只透传 vLLM 认识的 flag（含值/开关分类），外来 flag 连值剥离 | 二/十一：差异收敛插件内 |
+| `InferenceEngine::Vllm` 能力表 `supports_tls=true` 致健康检查用 https 探纯 http 服务失败 | 改 `false`（vLLM 与 Strata 一样不原生支持 TLS，加密由 SSH 隧道承担） | 三：provider/engine 职责 |
+| 已装 vLLM 但缺 `Python.h`，Triton JIT 编译失败 | `download_engine` 幂等短路前置 `ensure_python_dev_headers`：无 root 用户级解包 libpython-dev + usercustomize 覆盖 sysconfig | 二：插件内引擎准备 |
+| 下载中断残留配置碎片被误判「已就位」 | 幂等短路 + 终检改为按 index 分片数校验完整性 | 八：失败不静默 |
+| 新增回归测试 | `vllm_args_strips_foreign_gpu_profile_flags`（插件层），core/编排层不加引擎分支 | 十一：其它引擎默认能力零变化 |
+
+**验证**：小模型 qwen3-0.6b-vllm-smoke 走完整正向闭环成功（DEPLOY_EXIT=0，节点配置→
+引擎探测→下载→拉起→/health→隧道→/v1 推理全通）；FP8 大模型启动参数已无 `--parallel`
+污染，终点为预期的启动失败（qwen4_moe 架构需新版 Transformers + 显存不足）。
+门禁：fmt ✓ / clippy -D warnings ✓ / test --workspace 24 套件 ✓ / layering 28 项 ✓。

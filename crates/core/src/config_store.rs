@@ -19,8 +19,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
-use mangosteen_base::paths::ConfigPaths;
-use mangosteen_base::{MnError, MnResult};
+use mangosteen_platform::paths::ConfigPaths;
+use mangosteen_platform::{MnError, MnResult};
 
 /// 配置来源。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,8 +84,10 @@ impl ConfigStore {
 
     /// 使用平台默认路径构造。
     pub fn platform_default(explicit: Option<PathBuf>) -> Self {
-        let paths =
-            mangosteen_base::paths::config_paths(&mangosteen_base::paths::real_env, explicit);
+        let paths = mangosteen_platform::paths::config_paths(
+            &mangosteen_platform::paths::real_env,
+            explicit,
+        );
         Self::new(paths)
     }
 
@@ -118,7 +120,7 @@ impl ConfigStore {
             });
         }
         // 2. 环境变量
-        if let Some(p) = mangosteen_base::paths::real_env("MANGOSTEEN_CONFIG") {
+        if let Some(p) = mangosteen_platform::paths::real_env("MANGOSTEEN_CONFIG") {
             let p = PathBuf::from(p);
             if !p.is_file() {
                 return Err(MnError::ConfigIo {
@@ -160,15 +162,15 @@ impl ConfigStore {
     pub fn save(&self, cfg: &Config) -> MnResult<PathBuf> {
         let path = self.default_write_path();
         let text = cfg.to_toml()?;
-        mangosteen_base::fs::ensure_dir(&self.paths.user_config_dir)?;
-        mangosteen_base::fs::atomic_write_private(&path, text.as_bytes())?;
+        mangosteen_platform::fs::ensure_dir(&self.paths.user_config_dir)?;
+        mangosteen_platform::fs::atomic_write_private(&path, text.as_bytes())?;
         Ok(path)
     }
 
     /// 写到指定路径。
     pub fn save_to(&self, cfg: &Config, path: &Path) -> MnResult<()> {
         let text = cfg.to_toml()?;
-        mangosteen_base::fs::atomic_write_private(path, text.as_bytes())
+        mangosteen_platform::fs::atomic_write_private(path, text.as_bytes())
     }
 }
 
@@ -201,7 +203,7 @@ fn load_or_quarantine(path: &Path) -> MnResult<Config> {
                 // 语义错误：原样上报，不隔离、不回退
                 return Err(e);
             }
-            let stamp = mangosteen_base::time::now_unix();
+            let stamp = mangosteen_platform::time::now_unix();
             let broken = path.with_extension(format!("toml.corrupt-{stamp}"));
             let moved = std::fs::rename(path, &broken).is_ok();
             eprintln!(

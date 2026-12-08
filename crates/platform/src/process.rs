@@ -15,26 +15,35 @@
 //! 推理引擎的生命周期管理与业务并发无关：拉起是一次性的、健康探测是轮询、
 //! 终止是同步的。用标准库 `std::process` 就够，避免引入整个 async runtime
 //! （网关的 HTTP 服务另行决定，但那是独立关注点）。
+//!
+//! ## OS 差异隔离
+//!
+//! 进程信号、查找、监听端口探测、可执行文件查询等平台实现放在
+//! `src/os/{macos,linux,windows,other}/process.rs`（Unix 共享实现在
+//! `src/os/unix/process.rs`），由 `os/mod.rs` 编译期选择。本文件只保留
+//! 平台无关的进程句柄、HTTP 探活与公共清理流程。
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use mangosteen_base::{MnError, MnResult};
+use crate::{MnError, MnResult};
+
+use crate::os::process_impl::{
+    configure_command, executable_candidates, process_is_zombie_or_unknown, send_graceful,
+    send_signal_kill, send_signal_term,
+};
+
+// 平台差异能力：公共签名不变，实现来自当前 target 的 os 目录。
+pub use crate::os::process_impl::{
+    find_listener_pid, is_executable, path_separator, pid_command_line, process_alive, process_exe,
+};
 
 /// 在 `PATH` 中查找可执行文件。
 ///
-/// 返回 `Ok(None)` 表示未找到（不是错误——调用方可能要走云端链路）。
+/// 返回 `None` 表示未找到（不是错误——调用方可能要走云端链路）。
 pub fn find_executable(name: &str, extra_dirs: &[PathBuf]) -> Option<PathBuf> {
-    let candidates: Vec<PathBuf> = if cfg!(target_os = "windows") {
-        vec![
-            PathBuf::from(format!("{name}.exe")),
-            PathBuf::from(format!("{name}.cmd")),
-            PathBuf::from(name),
-        ]
-    } else {
-        vec![PathBuf::from(name)]
-    };
+    let candidates = executable_candidates(name);
 
     // 1. 显式目录优先
     for dir in extra_dirs {
@@ -59,29 +68,15 @@ pub fn find_executable(name: &str, extra_dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-/// 平台路径列表分隔符（Unix `:` / Windows `;`）。
-pub const fn path_separator() -> &'static str {
-    if cfg!(target_os = "windows") {
-        ";"
-    } else {
-        ":"
-    }
-}
-
 /// 把路径列表拼成平台对应的分隔字符串。
 ///
 /// 平台差异（`:` vs `;`）集中在这里，上层不必写 `cfg!(target_os)` 分支。
 pub fn join_paths(paths: &[PathBuf]) -> String {
-    let sep = if cfg!(target_os = "windows") {
-        ";"
-    } else {
-        ":"
-    };
     paths
         .iter()
         .map(|p| p.display().to_string())
         .collect::<Vec<_>>()
-        .join(sep)
+        .join(path_separator())
 }
 
 /// 返回 `find_executable` 实际会搜索的目录（按优先级）。
@@ -98,25 +93,6 @@ pub fn search_dirs(extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     out
-}
-
-/// 判断路径是否为可执行文件。
-pub fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 /// 子进程句柄封装。统一三平台的启动/终止语义。
@@ -277,10 +253,7 @@ impl SpawnOptions {
         self.log_file = Some(path.to_path_buf());
         Ok(self)
     }
-}
 
-// 给 SpawnOptions 补一个字段（放在 impl 之后会破坏结构体定义，故用独立块）
-impl SpawnOptions {
     /// 启动子进程。
     pub fn spawn(&self) -> MnResult<ManagedChild> {
         let mut cmd = Command::new(&self.program);
@@ -312,20 +285,8 @@ impl SpawnOptions {
             cmd.stdout(Stdio::null()).stderr(Stdio::null());
         }
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // 新进程组：父进程意外退出时子进程不会收到同一终端的 Ctrl-C，
-            // 但也避免了信号风暴；配合显式 terminate 使用。
-            cmd.process_group(0);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-        }
+        // 进程组 / 创建标志由平台实现设置。
+        configure_command(&mut cmd);
 
         let child = cmd.spawn().map_err(|e| MnError::EngineLaunch {
             binary: self.program.clone(),
@@ -336,76 +297,6 @@ impl SpawnOptions {
             child,
             label: self.label.clone(),
         })
-    }
-}
-
-/// 发送优雅终止信号。
-fn send_graceful(child: &Child, pid: u32) {
-    #[cfg(unix)]
-    {
-        // SAFETY: kill(2) 接收 pid 与信号号，均为纯值参数；失败时返回 -1 不影响内存安全。
-        unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGTERM);
-        }
-        let _ = child;
-    }
-    #[cfg(windows)]
-    {
-        let _ = child;
-        // taskkill 不带 /F 会发送 WM_CLOSE，对控制台程序等价于 CTRL_C_EVENT 的替代
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (child, pid);
-    }
-}
-
-/// 查找监听指定端口的进程 PID。
-///
-/// 用途：PID 文件丢失或陈旧时，仍能确认「是谁占着这个端口」，
-/// 让停止/重启操作真正生效，而不是对着一个不存在的 PID 反复「成功」。
-pub fn find_listener_pid(port: u16) -> Option<u32> {
-    #[cfg(target_os = "windows")]
-    {
-        // Windows：netstat -ano 列出所有连接和监听端口，最后一列是 PID
-        // 示例输出：
-        //   TCP    0.0.0.0:11516          0.0.0.0:0              LISTENING       12345
-        let out = Command::new("netstat")
-            .args(["-ano"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.contains(&format!(":{port} ")) && trimmed.contains("LISTENING") {
-                let pid = trimmed.split_whitespace().last()?.parse::<u32>().ok()?;
-                return Some(pid);
-            }
-        }
-        None
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let out = Command::new("lsof")
-            .args(["-nP", &format!("-tiTCP:{port}"), "-sTCP:LISTEN"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::trim)
-            .find_map(|l| l.parse::<u32>().ok())
     }
 }
 
@@ -611,33 +502,6 @@ pub fn wait_http_ready(host: &str, port: u16, path: &str, timeout: Duration) -> 
     })
 }
 
-/// 判断进程是否仍然存在（不会向它发送任何信号）。
-pub fn process_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        // SAFETY: kill(pid, 0) 只做存在性与权限检查，不发送实际信号。
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-    }
-    #[cfg(windows)]
-    {
-        use std::process::{Command, Stdio};
-        let out = Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output();
-        match out {
-            Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()),
-            Err(_) => false,
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = pid;
-        false
-    }
-}
-
 /// 判断指定端口上的监听进程是否为 Mangosteen 的 UI/API 网关。
 ///
 /// ## 判定口径（逐级兜底，任一命中即认定）
@@ -676,113 +540,9 @@ pub fn is_gateway_running(port: u16) -> bool {
 
 /// 读取 pidfile（`gateway.pid`），不存在或不可读返回 `None`。
 fn read_gateway_pid() -> Option<u32> {
-    let path = mangosteen_base::paths::gateway_pid_file(&mangosteen_base::paths::real_env);
+    let path = crate::paths::gateway_pid_file(&crate::paths::real_env);
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
-
-/// 查询进程的可执行文件路径。
-///
-/// `pub`：doctor 在「端口被他人占用」时需要展示占用进程信息（PID +
-/// 可执行文件），帮助用户定位是哪个程序抢了端口。
-pub fn process_exe(pid: u32) -> Option<std::path::PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        // macOS：ps -o comm= -p <pid> 给出完整路径
-        let out = Command::new("ps")
-            .args(["-o", "comm=", "-p", &pid.to_string()])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if s.is_empty() {
-            None
-        } else {
-            Some(std::path::PathBuf::from(s))
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let link = format!("/proc/{pid}/exe");
-        std::fs::read_link(link).ok()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        // Windows：wmic 查询可执行路径
-        let out = Command::new("wmic")
-            .args([
-                "process",
-                "where",
-                &format!("ProcessId={pid}"),
-                "get",
-                "ExecutablePath",
-                "/value",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let path = text
-            .lines()
-            .find_map(|l| l.strip_prefix("ExecutablePath="))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())?;
-        Some(std::path::PathBuf::from(path))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        let _ = pid;
-        None
-    }
-}
-
-/// 发送温和终止信号（SIGTERM / taskkill 不带 /F）。
-#[cfg(unix)]
-fn send_signal_term(pid: u32) {
-    // SAFETY: kill(2) 参数均为纯值，不涉及内存访问。
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGTERM);
-    }
-}
-
-/// 发送强制终止信号（SIGKILL / taskkill /F）。
-#[cfg(unix)]
-fn send_signal_kill(pid: u32) {
-    // SAFETY: 同上。
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-    }
-}
-
-#[cfg(windows)]
-fn send_signal_term(pid: u32) {
-    use std::process::{Command, Stdio};
-    let _ = Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
-#[cfg(windows)]
-fn send_signal_kill(pid: u32) {
-    use std::process::{Command, Stdio};
-    let _ = Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
-#[cfg(not(any(unix, windows)))]
-fn send_signal_term(_pid: u32) {}
-
-#[cfg(not(any(unix, windows)))]
-fn send_signal_kill(_pid: u32) {}
 
 /// 按 PID 终止进程：先温和信号，`grace` 内未退出则强杀。
 ///
@@ -833,116 +593,9 @@ pub fn terminate_pid(pid: u32, grace: Duration) -> MnResult<()> {
     Ok(())
 }
 
-/// 判断进程是否为僵尸；无法判定时返回 `true`（倾向于「已终止」）。
-///
-/// 设计理由：SIGKILL 发出后，进程在正常权限下一定会死。此时若无法调用
-/// `ps` 确认状态（受限环境），把「疑似僵尸」当成僵尸比误报失败更安全——
-/// 误报会让你以为需要人工介入，而实际上资源已经释放了。
-#[cfg(unix)]
-fn process_is_zombie_or_unknown(pid: u32) -> bool {
-    let out = std::process::Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output();
-    match out {
-        Ok(o) => {
-            let stat = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if stat.is_empty() {
-                // ps 查不到该 pid → 进程确实没了
-                return true;
-            }
-            stat.starts_with('Z')
-        }
-        // 无法执行 ps（权限/沙箱）→ 无法判定，倾向已终止
-        Err(_) => true,
-    }
-}
-
-#[cfg(not(unix))]
-fn process_is_zombie_or_unknown(_pid: u32) -> bool {
-    true
-}
-
 /// 探测端口是否可绑定。
 pub fn is_port_bindable(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
-}
-
-/// 读取进程完整命令行（用于识别「哪个进程占着端口」）。
-///
-/// | 平台 | 手段 |
-/// |---|---|
-/// | Linux | `/proc/<pid>/cmdline`（NUL 分隔，转空格） |
-/// | macOS | `ps -p <pid> -o command=` |
-/// | Windows | `wmic process where processid=<pid> get commandline`（Win10/11 内置） |
-/// | 其它 Unix（BSD 等） | `ps -p <pid> -o command=`（与 macOS 同路径） |
-///
-/// 读取失败一律返回 `None`，由调用方降级处理（宁可放过也不误杀用户进程）。
-///
-/// ## Windows 的实现取舍
-///
-/// 不用 WMI API（需要额外 COM 依赖），也不用 PowerShell（冷启动约 1 秒，
-/// 探测路径上跑不起）：`wmic` 是 Win10/11 自带的命令行工具，单次调用
-/// 约几十毫秒，且输出就是纯文本。wmic 在新版 Windows 被标记弃用但
-/// 尚未移除；读不到时返回 `None` 自然降级，不引入硬依赖。
-#[cfg(target_os = "linux")]
-pub fn pid_command_line(pid: u32) -> Option<String> {
-    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    if bytes.is_empty() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&bytes).replace('\0', " ");
-    Some(text.trim().to_string())
-}
-
-#[cfg(any(target_os = "macos", all(unix, not(target_os = "linux"))))]
-pub fn pid_command_line(pid: u32) -> Option<String> {
-    let out = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!text.is_empty()).then_some(text)
-}
-
-#[cfg(windows)]
-pub fn pid_command_line(pid: u32) -> Option<String> {
-    // wmic 输出含表头与空行：「CommandLine」列可能为空（系统进程），
-    // 也可能带前导空白（wmic 的对齐填充）。逐行找非空、非表头的那一行。
-    let out = Command::new("wmic")
-        .args([
-            "process",
-            "where",
-            &format!("processid={pid}"),
-            "get",
-            "commandline",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.eq_ignore_ascii_case("CommandLine"))
-        .map(str::to_string)
-}
-
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "macos",
-    windows,
-    all(unix, not(target_os = "linux"))
-)))]
-pub fn pid_command_line(_pid: u32) -> Option<String> {
-    None
 }
 
 #[cfg(test)]

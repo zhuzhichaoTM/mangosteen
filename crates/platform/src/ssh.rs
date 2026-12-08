@@ -32,9 +32,12 @@
 
 use std::path::{Path, PathBuf};
 
-use mangosteen_base::{MnError, MnResult};
+use crate::{MnError, MnResult};
 
-use mangosteen_base::fs as pfs;
+use crate::fs as pfs;
+
+// 平台差异能力：公共签名不变，实现来自当前 target 的 os 目录。
+pub use crate::os::ssh_impl::{null_device_path, scp_binary_name, ssh_binary_name};
 
 /// 一次 askpass 会话的两个临时文件：脚本本身 + 密码 sidecar。
 ///
@@ -77,37 +80,6 @@ fn secure_remove(path: &std::path::Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// 本平台的 ssh 可执行文件名（Windows 需要 `.exe`）。
-pub const fn ssh_binary_name() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "ssh.exe"
-    } else {
-        "ssh"
-    }
-}
-
-/// 本平台的 scp 可执行文件名（Windows 需要 `.exe`）。
-pub const fn scp_binary_name() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "scp.exe"
-    } else {
-        "scp"
-    }
-}
-
-/// 「丢弃一切输出」的文件路径。
-///
-/// `ssh -o UserKnownHostsFile=` 需要一个可写文件来丢弃主机指纹。
-/// Unix 是 `/dev/null`，Windows 必须用 `NUL`——传 `/dev/null` 过去，
-/// OpenSSH for Windows 会当成相对路径去创建文件而报错。
-pub const fn null_device_path() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "NUL"
-    } else {
-        "/dev/null"
-    }
-}
-
 /// P0/P1 SSH host key 钉扎（2026-11-19）：mangosteen 专用 known_hosts。
 ///
 /// 引导链（bootstrap）成功后由 ssh-keyscan 写入实例指纹；此后 SSH 连接
@@ -115,7 +87,7 @@ pub const fn null_device_path() -> &'static str {
 /// 指纹不符直接拒绝（防中间人）。文件不存在时降级旧行为（/dev/null +
 /// accept-new，兼容未引导场景）。路径固定在 {config_dir}/ssh_known_hosts。
 pub fn pinned_known_hosts_path() -> std::path::PathBuf {
-    mangosteen_base::paths::config_dir(&mangosteen_base::paths::real_env).join("ssh_known_hosts")
+    crate::paths::config_dir(&crate::paths::real_env).join("ssh_known_hosts")
 }
 
 /// 生成本平台的 askpass 脚本 + 密码文件。
@@ -131,22 +103,10 @@ pub fn write_askpass(tag: &str, password: Option<&str>) -> MnResult<Option<Askpa
         return Ok(None);
     };
 
-    let dir = std::env::temp_dir();
     // 安全加固（2026-11-21）：密码直接嵌入脚本（不再单独写 .secret 文件），
     // 减少明文落盘文件数（2→1）。脚本 0700，cleanup 用 shred -u 安全擦除。
-    let (script_path, body) = if cfg!(target_os = "windows") {
-        let p = dir.join(format!("mn-askpass-{tag}.cmd"));
-        // Windows：密码作为 echo 参数嵌入批处理。
-        (
-            p,
-            format!("@echo off\r\necho {}\r\n", pw.replace('"', "\"\"")),
-        )
-    } else {
-        // Unix：密码作为 printf 参数嵌入 sh 脚本，用单引号转义防注入。
-        let p = dir.join(format!("mn-askpass-{tag}.sh"));
-        let quoted = shell_single_quote(pw);
-        (p, format!("#!/bin/sh\nprintf '%s\\n' {quoted}\n"))
-    };
+    // 脚本形态（.sh / .cmd）由 os 目录按平台选择。
+    let (script_path, body) = crate::os::ssh_impl::askpass_script(tag, pw);
 
     std::fs::write(&script_path, body.as_bytes())
         .map_err(|e| MnError::io(format!("写入 askpass 脚本 {}", script_path.display()), &e))?;
@@ -162,7 +122,7 @@ pub fn write_askpass(tag: &str, password: Option<&str>) -> MnResult<Option<Askpa
 ///
 /// 单引号内除 `'` 之外一切字符都是字面量；`'` 用 `'\''` 收尾再续，
 /// 这样密码里的 `$`、反引号、空格、`!` 都不会被 shell 解释。
-fn shell_single_quote(s: &str) -> String {
+pub(crate) fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r#"'\''"#))
 }
 

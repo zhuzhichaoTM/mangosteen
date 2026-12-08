@@ -1114,8 +1114,8 @@ impl StorageConfig {
 /// 与 `Path::starts_with` 不同，这里先做 `..` 归约，防止
 /// `/models/../../etc/passwd` 这类绕过。
 pub fn lexical_starts_with(path: &Path, root: &Path) -> bool {
-    let p = mangosteen_base::fs::lexical_normalize(path);
-    let r = mangosteen_base::fs::lexical_normalize(root);
+    let p = mangosteen_platform::fs::lexical_normalize(path);
+    let r = mangosteen_platform::fs::lexical_normalize(root);
     p.starts_with(&r)
 }
 
@@ -1499,9 +1499,9 @@ pub use crate::config_store::{ConfigSource, ConfigStore, LoadedConfig};
 /// 配置文件的候选路径。
 ///
 /// 2026-12-07 core/base 语义归位：结构定义迁至
-/// [`mangosteen_base::paths`](mangosteen_base::paths)（配置路径发现是
+/// [`mangosteen_platform::paths`](mangosteen_platform::paths)（配置路径发现是
 /// 与业务无关的基础能力），此处 re-export 保持路径稳定。
-pub use mangosteen_base::paths::ConfigPaths;
+pub use mangosteen_platform::paths::ConfigPaths;
 
 #[cfg(test)]
 mod tests {

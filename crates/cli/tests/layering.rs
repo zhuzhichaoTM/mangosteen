@@ -8,7 +8,7 @@
 //! | 编号 | 约束 | 校验方式 |
 //! |------|------|----------|
 //! | C1 | 网关唯一收口：CLI 不直连本地引擎 / 云厂商抽象 | 检查 CLI 的 Cargo.toml 依赖与源码 `use` |
-//! | C2 | 平台无关：核心层不出现 `cfg(target_os)` | 扫描 core/gateway/base/session 源码 |
+//! | C2 | 平台无关：核心层不出现 `cfg(target_os)`；OS 差异只在 platform/os | 扫描 core/gateway/session 源码 + platform/os 目录结构 |
 //! | C3 | **推理引擎插件化**：编排主链路不出现引擎专属分支 | 扫描 gateway/scheduler/assess，要求经注册表分发 |
 //! | C4 | 本地优先：`Scheduler::decide` 对本地可行输入必然返回本地 | 已在 scheduler 单测中覆盖，这里再做源码级检查 |
 //! | C5 | 分层方向：只允许依赖更底层 | 检查各 crate 的依赖声明 |
@@ -263,7 +263,7 @@ fn c1_cli_does_not_depend_on_execution_crates() {
     let manifest = crate_manifest("mangosteen-cli");
 
     // CLI 只允许依赖：core（领域类型）、platform（路径/终端能力）、
-    // base（台账只读）、gateway（唯一后端入口）
+    // gateway（唯一后端入口）
     for forbidden in ["mangosteen-engine", "mangosteen-provider"] {
         assert!(
             !manifest.contains(forbidden),
@@ -366,34 +366,83 @@ fn c2_gateway_has_no_platform_branches() {
     }
 }
 
+/// C2：OS 差异实现必须隔离在 `platform/src/os/` 目录。
+///
+/// 2026-12-08 base/platform 融合后：platform 是唯一最底层，平台主目录的
+/// 生产代码**零** `cfg` 分支——编译期选择只发生在 `os/mod.rs`，实现按
+/// `os/{macos,linux,windows,other}/` 分目录存放。
 #[test]
-fn c2_base_has_no_platform_branches() {
-    // 2026-12-07 core/base 语义归位（方案 R）：base 下沉了 fs/paths/docconv
-    // 三个 OS 触点，`cfg` 允许出现在这三个文件（军规四白名单同步扩展）。
-    let allowed_files = ["fs.rs", "paths.rs", "docconv.rs"];
-    for (path, src) in crate_sources("mangosteen-base") {
-        let name = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
-        if allowed_files.contains(&name) {
+fn c2_platform_os_differences_are_isolated_in_os_dir() {
+    let os_dir = repo_root().join("crates/platform/src/os");
+    for platform in ["macos", "linux", "windows", "other"] {
+        assert!(
+            os_dir.join(platform).is_dir(),
+            "C2 违反：缺少 OS 差异目录 crates/platform/src/os/{platform}"
+        );
+    }
+    assert!(
+        os_dir.join("mod.rs").is_file(),
+        "C2 违反：缺少 OS 目录编译期选择入口 os/mod.rs"
+    );
+    let selector = std::fs::read_to_string(os_dir.join("mod.rs")).unwrap_or_default();
+    for os in ["macos", "linux", "windows"] {
+        assert!(
+            selector.contains(&format!(r#"target_os = "{os}""#)),
+            "C2 违反：os/mod.rs 缺少 `target_os = \"{os}\"` 编译期选择"
+        );
+    }
+
+    // platform 主目录（不含 os/）的生产代码不得出现 OS 分支。
+    for (path, src) in crate_sources("mangosteen-platform") {
+        if path.starts_with(&os_dir) {
             continue;
         }
         let src = strip_test_modules(&src);
         let code = strip_comments_and_strings(&src);
-        for pat in ["cfg(target_os", "cfg!(target_os"] {
+        for pat in [
+            "cfg(target_os",
+            "cfg!(target_os",
+            "cfg(unix)",
+            "cfg!(unix)",
+            "cfg(windows)",
+            "cfg!(windows)",
+            "std::os::unix",
+            "std::os::windows",
+        ] {
             assert!(
                 !code.contains(pat),
-                "C2 违反：{} 出现平台分支 `{pat}`（base 中仅 fs/paths/docconv 允许）",
+                "C2 违反：{} 出现平台分支 `{pat}`。\
+                 OS 差异必须收敛到 crates/platform/src/os/。",
                 path.display()
             );
         }
     }
 }
 
+/// C2：交叉编译发布件必须按平台隔离——发布矩阵覆盖五大 target。
+#[test]
+fn c2_release_matrix_covers_all_os_targets() {
+    let workflow = std::fs::read_to_string(repo_root().join(".github/workflows/release.yml"))
+        .unwrap_or_default();
+    for target in [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc",
+    ] {
+        assert!(
+            workflow.contains(target),
+            "C2 违反：发布矩阵缺少交叉编译 target `{target}`"
+        );
+    }
+}
+
 #[test]
 fn c2_core_no_direct_syscall_deps() {
-    // 2026-12-07 core/base 语义归位：core 依赖 base + platform 是新架构的
-    // 合法方向（core::hardware re-export platform 采集类型），但 core 仍
+    // 2026-12-08 方案 B：core 只见 base（平台能力经 base 门面），仍
     // **不得直接依赖** libc / windows-sys——syscall 差异只允许收敛在
-    // base::fs 与 platform。
+    // mangosteen-platform。
     let manifest = crate_manifest("mangosteen-core");
     assert!(!manifest.contains("libc"), "core 不得直接依赖 libc");
     assert!(
@@ -412,7 +461,6 @@ fn c2_platform_code_is_centralized() {
 
     for crate_name in [
         "mangosteen-core",
-        "mangosteen-base",
         "mangosteen-session",
         "mangosteen-engine",
         "mangosteen-provider",
@@ -420,13 +468,7 @@ fn c2_platform_code_is_centralized() {
     ] {
         assert!(!allowed.contains(crate_name));
         for (path, src) in crate_sources(crate_name) {
-            // base 下沉的 OS 触点白名单（方案 R）：fs/paths/docconv。
-            let name = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
-            if crate_name == "mangosteen-base"
-                && ["fs.rs", "paths.rs", "docconv.rs"].contains(&name)
-            {
-                continue;
-            }
+            // 2026-12-08 base/platform 融合：平台差异只在 platform 的 os/ 目录。
             // 测试模块允许用 cfg(unix) 造平台专属夹具；只扫生产代码。
             let src = strip_test_modules(&src);
             let code = strip_comments_and_strings(&src);
@@ -448,7 +490,7 @@ fn c2_platform_code_is_centralized() {
                 assert!(
                     !code.contains(pat),
                     "C2 违反：{} 出现平台分支/API `{pat}`。\n\
-                     平台差异必须收敛到 mangosteen-base::fs / mangosteen-platform。",
+                     平台差异必须收敛到 mangosteen-platform。",
                     path.display()
                 );
             }
@@ -615,7 +657,7 @@ fn c3_engine_registry_is_single_source() {
     // （那是「实例化」）；被禁止的是在别处**再定义**一份清单。
     for other in [
         "mangosteen-gateway",
-        "mangosteen-base",
+        "mangosteen-platform",
         "mangosteen-provider",
         "mangosteen-cli",
     ] {
@@ -867,45 +909,37 @@ fn c4_default_config_is_cloud_only() {
 
 #[test]
 fn c5_dependency_direction_is_top_down() {
-    // 每层只允许依赖更底层
+    // 每层只允许依赖更底层。
+    // 2026-12-08 base/platform 融合后的方向（军规五/六）：
+    //   platform（唯一最底层，OS 差异隔离在 src/os/）
+    //     ↑
+    //   core / session / engine / provider → orchestration → gateway → cli
+    // 上层只见 core + platform；mangosteen-base 已删除。
     let rules: &[(&str, &[&str])] = &[
-        // 2026-12-07 core/base 语义归位（军规五/六）：依赖方向
-        // platform → base → core → engine/provider → orchestration → gateway → cli
-        // core 是业务基础逻辑层，依赖 base（基础能力）+ platform（硬件采集类型）
-        (
-            "mangosteen-core",
-            &["mangosteen-base", "mangosteen-platform"],
-        ),
-        // platform 只依赖 base（MnError/时间/路径/文件原语）
-        ("mangosteen-platform", &["mangosteen-base"]),
-        // base 是依赖图最底层，不依赖任何自家 crate
-        ("mangosteen-base", &[]),
-        // session（第一层·用户会话管理）只需要领域类型与平台文件能力。
-        // 它**不得**依赖 gateway/local/cloud——会话层不感知算力来源，
-        // 只记录「谁在什么时候做了什么」。
+        // platform 是依赖图叶子节点，不依赖任何自家 crate
+        ("mangosteen-platform", &[]),
+        // core 是业务基础逻辑层：GGUF/模型/推理能力在此，平台能力取用 platform
+        ("mangosteen-core", &["mangosteen-platform"]),
+        // session 只记录状态，不感知算力来源
         (
             "mangosteen-session",
-            &["mangosteen-core", "mangosteen-platform", "mangosteen-base"],
+            &["mangosteen-core", "mangosteen-platform"],
         ),
         (
             "mangosteen-engine",
-            &["mangosteen-core", "mangosteen-platform", "mangosteen-base"],
+            &["mangosteen-core", "mangosteen-platform"],
         ),
         (
-            // provider 是云实例节点供应者，与 engine 平级独立、互不依赖
-            // （2026-12-07 provider/engine 职责归位落地：引擎执行逻辑已上移
-            // engine::node，节点 CRUD 归 provider，串联由 orchestration 完成）。
+            // provider 与 engine 平级独立、互不依赖
             "mangosteen-provider",
-            &["mangosteen-core", "mangosteen-platform", "mangosteen-base"],
+            &["mangosteen-core", "mangosteen-platform"],
         ),
         (
-            // 第三层编排调度核心：持有评估、决策、部署编排与运行生命周期，
-            // 通过 device 与 provider 完成执行，通过 base 落台账。
+            // 第三层编排调度核心：持有评估、决策、部署编排与运行生命周期。
             "mangosteen-orchestration",
             &[
                 "mangosteen-core",
                 "mangosteen-platform",
-                "mangosteen-base",
                 "mangosteen-session",
                 "mangosteen-engine",
                 "mangosteen-provider",
@@ -916,7 +950,6 @@ fn c5_dependency_direction_is_top_down() {
             &[
                 "mangosteen-core",
                 "mangosteen-platform",
-                "mangosteen-base",
                 // 网关要为上层暴露会话接口 → 依赖会话层
                 "mangosteen-session",
                 // 部署编排与运行生命周期在第三层，网关只做收口
@@ -932,7 +965,6 @@ fn c5_dependency_direction_is_top_down() {
             &[
                 "mangosteen-core",
                 "mangosteen-platform",
-                "mangosteen-base",
                 "mangosteen-gateway",
             ],
         ),
@@ -941,7 +973,6 @@ fn c5_dependency_direction_is_top_down() {
     let all = [
         "mangosteen-core",
         "mangosteen-platform",
-        "mangosteen-base",
         "mangosteen-session",
         "mangosteen-engine",
         "mangosteen-provider",
@@ -968,45 +999,86 @@ fn c5_dependency_direction_is_top_down() {
     }
 }
 
+/// C5：`mangosteen-base` 已融合进 platform，仓库中不得再有残留引用。
 #[test]
-fn c5_base_does_not_depend_on_execution_or_gateway() {
-    let manifest = crate_manifest("mangosteen-base");
-    for forbidden in [
-        // 2026-12-07 core/base 语义归位：base 是最底层，不得反向依赖 core
-        "mangosteen-core",
-        "mangosteen-platform",
-        "mangosteen-gateway",
-        "mangosteen-engine",
-        "mangosteen-provider",
-        "mangosteen-cli",
-    ] {
+fn c5_base_crate_is_removed() {
+    assert!(
+        !repo_root().join("crates/base").exists(),
+        "C5 违反：crates/base 目录应已融合进 crates/platform"
+    );
+    let root_manifest = std::fs::read_to_string(repo_root().join("Cargo.toml")).unwrap_or_default();
+    assert!(
+        !root_manifest.contains("mangosteen-base") && !root_manifest.contains("crates/base"),
+        "C5 违反：workspace 仍声明 mangosteen-base"
+    );
+
+    for manifest in std::fs::read_dir(repo_root().join("crates"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.path().join("Cargo.toml"))
+    {
+        let text = std::fs::read_to_string(&manifest).unwrap_or_default();
         assert!(
-            !manifest.contains(forbidden),
-            "C5 违反：基础能力层不得依赖 `{forbidden}`"
+            !text.contains("mangosteen-base"),
+            "C5 违反：{} 仍引用 mangosteen-base",
+            manifest.display()
         );
+    }
+
+    // 源码与测试代码中也不得残留 base 引用（注释除外）。
+    for crate_dir in std::fs::read_dir(repo_root().join("crates"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+    {
+        let mut files = Vec::new();
+        collect_rs(&crate_dir.path(), &mut files);
+        for (path, src) in files {
+            let code = strip_comments_and_strings(&src);
+            assert!(
+                !code.contains("mangosteen_base") && !code.contains("mangosteen-base"),
+                "C5 违反：{} 仍引用 mangosteen-base",
+                path.display()
+            );
+        }
     }
 }
 
-/// C8：core/base 依赖方向钉死（2026-12-07 语义归位的可执行门禁）。
-///
-/// 曾经的违规：`base → core`（语义倒置）。本测试把它钉死为不可逆：
-/// * base 的 manifest **不得**出现 `mangosteen-core`；
-/// * core 的 manifest **必须**声明 `mangosteen-base`。
+/// C8：platform 是唯一最底层，core 直接依赖 platform。
 #[test]
-fn c8_base_is_below_core() {
-    let base_manifest = crate_manifest("mangosteen-base");
-    assert!(
-        !base_manifest.contains("mangosteen-core"),
-        "C8 违反：base（最底层）不得依赖 core——依赖方向必须 core → base"
-    );
-    assert!(
-        !base_manifest.contains("mangosteen-platform"),
-        "C8 违反：base 不得依赖 platform（OS 原语已下沉 base::fs/paths）"
-    );
+fn c8_platform_is_the_only_foundation() {
+    let platform_manifest = crate_manifest("mangosteen-platform");
+    for self_crate in [
+        "mangosteen-core",
+        "mangosteen-gateway",
+        "mangosteen-engine",
+        "mangosteen-provider",
+        "mangosteen-session",
+        "mangosteen-orchestration",
+    ] {
+        assert!(
+            !platform_manifest.contains(&format!("{self_crate} = ")),
+            "C8 违反：platform 是依赖图最底层，不得依赖 `{self_crate}`"
+        );
+    }
+
     let core_manifest = crate_manifest("mangosteen-core");
     assert!(
-        core_manifest.contains("mangosteen-base"),
-        "C8 违反：core 必须显式依赖 mangosteen-base"
+        core_manifest.contains("mangosteen-platform = "),
+        "C8 违反：core 必须显式依赖 mangosteen-platform"
+    );
+
+    // 大模型/推理能力归 core：GGUF 解析必须在 core 而非 platform。
+    assert!(
+        crate_has("mangosteen-core", "pub mod gguf;"),
+        "C8 违反：GGUF/模型解析能力必须归 core"
+    );
+    assert!(
+        !file_exists("crates/platform/src/gguf.rs"),
+        "C8 违反：platform 不应保留 GGUF 解析实现"
     );
 }
 
@@ -1213,7 +1285,7 @@ fn c6_five_layer_architecture_is_complete() {
         "第五层缺少状态持久化（StateStore）（2026-12-07 迁至 core）"
     );
     assert!(
-        crate_has("mangosteen-base", "pub struct AccessGuard"),
+        crate_has("mangosteen-platform", "pub struct AccessGuard"),
         "第五层缺少文件访问权限控制（AccessGuard）"
     );
     assert!(
@@ -1256,7 +1328,6 @@ fn workspace_contains_all_layers() {
     for c in [
         "mangosteen-core",
         "mangosteen-platform",
-        "mangosteen-base",
         "mangosteen-session",
         "mangosteen-engine",
         "mangosteen-provider",
@@ -1291,7 +1362,6 @@ fn no_unwrap_in_production_paths() {
     for crate_name in [
         "mangosteen-core",
         "mangosteen-platform",
-        "mangosteen-base",
         "mangosteen-engine",
         "mangosteen-provider",
         "mangosteen-gateway",

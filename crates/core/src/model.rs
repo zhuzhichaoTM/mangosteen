@@ -10,16 +10,16 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 /// GGUF 量化格式 [`Quantization`] 的词表定义已下沉至
-/// [`mangosteen_base::gguf`](mangosteen_base::gguf)（2026-12-07 core/base
+/// [`crate::gguf`](crate::gguf)（2026-12-07 core/base
 /// 语义归位：量化格式是 GGUF 解析的伴生词表，属纯基础能力）。
 /// 此处 re-export 保持 `mangosteen_core::model::Quantization` 路径稳定。
-pub use mangosteen_base::gguf::Quantization;
+pub use crate::gguf::Quantization;
 
 /// 从 GGUF 头部信息构建资源评估用 [`ModelSpec`]。
 ///
 /// 2026-12-07 自 `base::gguf::GgufInfo::to_model_spec` 迁入：
 /// `ModelSpec` 是业务领域类型（留在 core），base 不能反向引用。
-pub fn model_spec_from_gguf(info: &mangosteen_base::gguf::GgufInfo) -> ModelSpec {
+pub fn model_spec_from_gguf(info: &crate::gguf::GgufInfo) -> ModelSpec {
     ModelSpec {
         name: info
             .name
@@ -441,13 +441,12 @@ mod tests {
     }
     #[test]
     fn to_model_spec_derives_params_from_size() {
-        let bytes = mangosteen_base::gguf::build_test_gguf("qwen2", 28, 28, 4, 3584, 32768);
+        let bytes = crate::gguf::build_test_gguf("qwen2", 28, 28, 4, 3584, 32768);
         let (_v, _t, meta) =
-            mangosteen_base::gguf::parse_reader(Cursor::new(&bytes), bytes.len() as u64).unwrap();
+            crate::gguf::parse_reader(Cursor::new(&bytes), bytes.len() as u64).unwrap();
         // 假设真实文件 4.68GB
         let info =
-            mangosteen_base::gguf::extract_info(Path::new("/t.gguf"), 3, 0, meta, 4_683_073_024)
-                .unwrap();
+            crate::gguf::extract_info(Path::new("/t.gguf"), 3, 0, meta, 4_683_073_024).unwrap();
         let spec = model_spec_from_gguf(&info);
         assert_eq!(spec.n_layers, 28);
         assert_eq!(spec.n_kv_heads, 4);
