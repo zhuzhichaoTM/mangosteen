@@ -532,6 +532,8 @@ fn c3_orchestration_has_no_engine_family_specialization() {
             {
                 continue;
             }
+            // 军规十一只约束生产代码；测试夹具中的模型名不算特化。
+            let src = strip_test_modules(&src);
             let code = strip_comments_and_strings(&src);
             // 远端引擎插件模块必须经注册表/插件接口访问，不得直接按名调用。
             // （本地 LlamaCppEngine 是历史依赖注入字段，由军规三重构跟踪，
@@ -551,7 +553,7 @@ fn c3_orchestration_has_no_engine_family_specialization() {
             }
             // 家族名/量化名属于引擎插件的私有知识；出现在编排层即是特化。
             let lower = strip_comments_keep_strings(&src).to_lowercase();
-            for literal in ["qwen4", "ud-q4_k_", "coder-iq1", "qwen35moe"] {
+            for literal in ["qwen4", "qwen35moe", "ud-q4_k_", "coder-iq1"] {
                 assert!(
                     !lower.contains(literal),
                     "新军规十一违反：{} 硬编码模型家族/量化名 `{literal}`。\

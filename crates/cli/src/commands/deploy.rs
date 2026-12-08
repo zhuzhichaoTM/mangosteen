@@ -545,7 +545,9 @@ fn notify_gateway_restore_tunnel(port: u16, deploy_id: &str) {
     use std::time::Duration;
 
     let Ok(mut stream) = TcpStream::connect_timeout(
-        &format!("127.0.0.1:{port}").parse().unwrap(),
+        &format!("127.0.0.1:{port}")
+            .parse()
+            .expect("valid socket addr"),
         Duration::from_secs(5),
     ) else {
         output::print_warning(

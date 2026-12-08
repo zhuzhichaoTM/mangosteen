@@ -825,7 +825,10 @@ impl InferenceEngine {
             Self::Vllm => EngineCapabilities {
                 health_path: "/health",
                 default_port: 8000,
-                supports_tls: true,
+                // vLLM 原生不支持 TLS（无 --ssl-* 参数）；传输加密由 SSH
+                // 隧道承担，同 Strata。写 true 会让健康检查用 https 探测
+                // 纯 http 服务 → TLS 协商失败（2080 节点实测 tlsv1 alert）。
+                supports_tls: false,
                 api_key_mode: ApiKeyMode::File,
                 model_path_flags: &["--model"],
                 pid_name: "vllm",

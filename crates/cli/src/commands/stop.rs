@@ -94,7 +94,7 @@ pub fn run(args: Args) -> MnResult<i32> {
         return Ok(1);
     }
 
-    let id = target.unwrap();
+    let id = target.expect("target required");
     match gw.stop(&id) {
         Ok(()) => {
             output::print_success(&format!("部署 {id} 已停止，资源已释放"));

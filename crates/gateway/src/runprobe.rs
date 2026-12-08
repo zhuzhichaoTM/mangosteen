@@ -273,7 +273,7 @@ pub fn spawn_runtime_probe(
                     match gw.engines_registry().by_name(t.engine.id()) {
                         Some(plugin) => plugin.probe_local(
                             "127.0.0.1",
-                            t.port.unwrap(),
+                            t.port.expect("checked is_some above"),
                             t.api_key.as_deref(),
                             t.tls,
                             t.tls_cert_path.as_deref(),
@@ -283,7 +283,7 @@ pub fn spawn_runtime_probe(
                             if t.tls {
                                 mangosteen_engine::plugin::probe_https_local(
                                     "127.0.0.1",
-                                    t.port.unwrap(),
+                                    t.port.expect("checked is_some above"),
                                     "/v1/models",
                                     t.api_key.as_deref(),
                                     t.tls_cert_path.as_deref(),
@@ -292,7 +292,7 @@ pub fn spawn_runtime_probe(
                             } else if let Some(key) = &t.api_key {
                                 mangosteen_platform::process::probe_http_ok_with_auth(
                                     "127.0.0.1",
-                                    t.port.unwrap(),
+                                    t.port.expect("checked is_some above"),
                                     "/v1/models",
                                     key,
                                     PROBE_TIMEOUT,
@@ -300,7 +300,7 @@ pub fn spawn_runtime_probe(
                             } else {
                                 mangosteen_platform::process::probe_http_ok(
                                     "127.0.0.1",
-                                    t.port.unwrap(),
+                                    t.port.expect("checked is_some above"),
                                     "/v1/models",
                                     PROBE_TIMEOUT,
                                 )

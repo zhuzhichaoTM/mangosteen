@@ -14,57 +14,12 @@
 //! 设备优先于云厂商：用户明确登记了机器，就不该再开一台计费实例。
 
 use super::*;
-use mangosteen_core::model::Quantization;
-
-/// 硬编码的模型参数（离线阶段提前读取）
+/// 通过 core::model 已知规格兜底解析模型参数（编排层不硬编码家族名）。
 ///
-/// 当前只支持 qwen2.5-0.5b 和 qwen3.8-27b 两个模型
+/// 军规十一：编排层不得硬编码模型家族名/量化名；规格构造下沉到
+/// `mangosteen_core::model::ModelSpec::find_by_name`（core 业务基础层）。
 fn get_hardcoded_model_spec(model_id: &str) -> Option<mangosteen_core::model::ModelSpec> {
-    // 支持匹配完整 ID（含量化后缀）和基础 ID
-    // 处理多种变体：qwen2.5-0.5b, qwen2.5-0.5b:q4_k_m, qwen2.5-0.5b-instruct:q4_k_m 等
-    let base_id = model_id
-        .split(':')
-        .next()
-        .unwrap_or(model_id)
-        .trim()
-        .to_lowercase()
-        .replace("-instruct", "")
-        .replace("instruct", "")
-        .replace("gguf", "");
-
-    match base_id.as_str() {
-        id if id.contains("qwen2.5") && id.contains("0.5b") => {
-            Some(mangosteen_core::model::ModelSpec {
-                name: "qwen2.5-0.5b".to_string(),
-                alias: None,
-                params_b: 0.5, // 0.5B 参数
-                quant: Quantization::Q4KM,
-                n_layers: 24,
-                n_heads: 14,
-                n_kv_heads: 2,
-                embedding_dim: 896,
-                vocab_size: 151936,
-                native_context: 32768,
-                file_size_bytes: 16_464_440_224, // qwen2.5-0.5b-instruct-q4_k_m.gguf 约 15.3GB
-            })
-        }
-        id if id.contains("qwen3.8") && id.contains("27b") => {
-            Some(mangosteen_core::model::ModelSpec {
-                name: "qwen3.8-27b".to_string(),
-                alias: None,
-                params_b: 27.0, // 27B 参数
-                quant: Quantization::Q4KM,
-                n_layers: 62,
-                n_heads: 40,
-                n_kv_heads: 8,
-                embedding_dim: 5120,
-                vocab_size: 152064,
-                native_context: 32768,
-                file_size_bytes: 16_464_440_224, // Qwen3.8-27B-UD-Q4_K_M.gguf 约 15.3GB
-            })
-        }
-        _ => None,
-    }
+    mangosteen_core::model::ModelSpec::find_by_name(model_id)
 }
 
 impl Orchestrator {
@@ -78,11 +33,10 @@ impl Orchestrator {
     ///    此时不产生任何费用。
     /// 3. **费用给出区间而非单点**：推理时长无法预知，给「按 1 小时」口径。
     pub fn preview(&self, req: &DeploymentRequest) -> MnResult<DeploymentPreview> {
-        // 使用硬编码的模型参数（离线阶段提前读取）
-        // 当前只支持 qwen2.5-0.5b 和 qwen3.8-27b 两个模型
+        // 通过 core::model 已知规格兜底解析（编排层不硬编码家族名）
         let spec = get_hardcoded_model_spec(&req.model).ok_or_else(|| {
             MnError::bad_request(format!(
-                "不支持的模型: {}，当前只支持 qwen2.5-0.5b 和 qwen3.8-27b",
+                "不支持的模型: {}，请使用已注册的模型模板或升级版本",
                 req.model
             ))
         })?;

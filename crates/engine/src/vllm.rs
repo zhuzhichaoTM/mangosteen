@@ -50,6 +50,76 @@ const VLLM_MIN_VERSION: &str = "0.31.0";
 /// 默认 pip 安装源（清华镜像，国内节点直连 PyPI 慢）。
 const PIP_INDEX_URL: &str = "https://pypi.tuna.tsinghua.edu.cn/simple";
 
+/// 确保远端有 CPython 开发头文件（`Python.h`）。
+///
+/// vLLM 首次加载模型时 Triton/torch.compile 会用 gcc JIT 编译 CUDA kernel，
+/// 编译需要 `Python.h`；许多 GPU 镜像只装了运行时 python、没装 `-dev` 包，
+/// 导致引擎核心初始化失败（`fatal error: Python.h: No such file`）。
+/// 节点通常无 root、`python3-dev` 装不到系统目录，故走用户级方案：
+/// `apt-get download libpython3.X-dev`（无需 root）→ `dpkg-deb -x` 解包到
+/// `$HOME/.vllm-pyheaders` → 写 `usercustomize.py` 覆盖 sysconfig 的 include
+/// 路径（用户 site-packages 在 `sitecustomize` 之后加载，能覆盖之）。
+///
+/// 全程幂等：头文件已就绪则直接返回。失败只告警、不阻断引擎安装
+/// （部分镜像自带 dev 头文件，此时无需任何动作）。
+fn ensure_python_dev_headers(target: &crate::remote::SshTarget) {
+    let script = r#"
+set +e
+INC=$(python3 -c 'import sysconfig; print(sysconfig.get_paths().get("include",""))' 2>/dev/null)
+if [ -f "$INC/Python.h" ]; then
+  echo "python-headers-ready"
+  exit 0
+fi
+PYVER=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null)
+HROOT="$HOME/.vllm-pyheaders"
+HDR="$HROOT/usr/include/python$PYVER"
+if [ ! -f "$HDR/Python.h" ]; then
+  mkdir -p "$HROOT"
+  cd "$HROOT" || exit 0
+  apt-get download "libpython$PYVER-dev" >/dev/null 2>&1
+  DEB=$(ls "libpython$PYVER-dev"*.deb 2>/dev/null | head -1)
+  if [ -n "$DEB" ]; then
+    dpkg-deb -x "$DEB" "$HROOT" >/dev/null 2>&1
+  fi
+fi
+if [ ! -f "$HDR/Python.h" ]; then
+  echo "python-headers-unavailable"
+  exit 0
+fi
+# pyconfig.h 内部以相对路径引用 x86_64-linux-gnu/python3.X/pyconfig.h
+mkdir -p "$HDR/x86_64-linux-gnu/python$PYVER"
+ln -sf "$HROOT/usr/include/x86_64-linux-gnu/python$PYVER/pyconfig.h" \
+  "$HDR/x86_64-linux-gnu/python$PYVER/pyconfig.h" 2>/dev/null
+SITE=$(python3 -c 'import site; print(site.getusersitepackages())' 2>/dev/null)
+mkdir -p "$SITE"
+cat > "$SITE/usercustomize.py" <<'PYEOF'
+# vLLM/Triton JIT 编译头文件路径（由 mangosteen vLLM 插件自动生成）
+import sys, sysconfig, os
+_H = os.path.expanduser("~/.vllm-pyheaders/usr/include/python%d.%d" % sys.version_info[:2])
+if os.path.isfile(os.path.join(_H, "Python.h")):
+    _orig = sysconfig.get_paths
+    def _patched(scheme=None, vars=None, expand=True):
+        p = _orig(vars=vars, expand=expand) if scheme is None else _orig(scheme=scheme, vars=vars, expand=expand)
+        p["include"] = _H
+        p["platinclude"] = _H
+        return p
+    sysconfig.get_paths = _patched
+PYEOF
+echo "python-headers-installed:$PYVER"
+"#;
+    match crate::remote::ssh_exec(target, script, 180) {
+        Ok(out) => {
+            let line = out.trim().lines().last().unwrap_or("");
+            if line.contains("unavailable") {
+                eprintln!("[vllm] ⚠ 未能准备 Python 开发头文件（Triton JIT 可能失败）：{line}");
+            } else {
+                eprintln!("[vllm] Python 开发头文件检查：{line}");
+            }
+        }
+        Err(e) => eprintln!("[vllm] ⚠ Python 开发头文件探测失败（不影响安装）：{e}"),
+    }
+}
+
 /// vLLM 引擎插件。
 ///
 /// **无状态**，可反复使用。远端生命周期全部通过 SSH 命令实现，
@@ -152,6 +222,12 @@ impl EnginePlugin for VllmEngine {
         _sha256: &str,
         _gpu_model: Option<&str>,
     ) -> MnResult<Option<String>> {
+        // Triton/torch.compile JIT 需要 Python.h——很多 GPU 镜像无 python-dev
+        // 且无 root，用户级解包 + sysconfig 覆盖（2080 节点实测必需）。
+        // 必须在幂等短路**之前**：已装 vLLM 但缺头文件的节点同样会 JIT 失败。
+        // 函数本身幂等（头文件已就绪则秒过）。
+        ensure_python_dev_headers(target);
+
         // 探测：已安装且版本达标 → 直接返回（幂等）
         // PATH 需补 ~/.local/bin：pip --user 安装的 vllm 在那里，
         // 非交互 SSH 默认 PATH 不含（2026-12-07 2080 节点实测）。

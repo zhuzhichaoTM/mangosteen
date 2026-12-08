@@ -270,7 +270,11 @@ pub fn run_checks(args: &Args) -> Vec<Check> {
                     if explicit {
                         format!(
                             "，路径 {}",
-                            cfg.local.engine_path.as_ref().unwrap().display()
+                            cfg.local
+                                .engine_path
+                                .as_ref()
+                                .expect("checked explicit")
+                                .display()
                         )
                     } else {
                         "（PATH 中）".to_string()

@@ -80,7 +80,12 @@ impl GatewayServer {
         // P2 速率限制（2026-11-21）：流式路径也接入 token bucket，
         // 防高频流式请求绕过限流。
         if let Some(m) = &model {
-            if let Err(retry) = self.rate_limiter.lock().unwrap().try_acquire(m) {
+            if let Err(retry) = self
+                .rate_limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .try_acquire(m)
+            {
                 let payload = crate::openai::ErrorResponse::bad_request(
                     format!("请求过于频繁，请 {retry}s 后重试"),
                     None,
@@ -162,7 +167,12 @@ impl GatewayServer {
         // 熔断打开时直接拒绝（503 + Retry-After），curl 非零退出时
         // 累计失败。此前熔断只覆盖 forward_json（chat/completion），
         // 流式请求可绕过。
-        if let Some(retry_after) = self.upstream_guard.lock().unwrap().retry_after() {
+        if let Some(retry_after) = self
+            .upstream_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retry_after()
+        {
             let payload = crate::openai::ErrorResponse::bad_request(
                 format!("上游推理服务暂时不可用（熔断中），请 {retry_after}s 后重试"),
                 None,
@@ -249,7 +259,10 @@ impl GatewayServer {
 
         let Some(stdout) = child.stdout.take() else {
             let _ = child.kill();
-            self.upstream_guard.lock().unwrap().on_failure();
+            self.upstream_guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_failure();
             return Err(MnError::Network {
                 stage: "上游转发".to_string(),
                 reason: "无法读取 curl 输出".to_string(),
@@ -428,10 +441,16 @@ impl GatewayServer {
         // P1-3：curl 正常退出 → 清零失败计数；非零（上游断流）→ 累计。
         match child.wait() {
             Ok(st) if st.success() => {
-                self.upstream_guard.lock().unwrap().on_success();
+                self.upstream_guard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_success();
             }
             _ => {
-                self.upstream_guard.lock().unwrap().on_failure();
+                self.upstream_guard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_failure();
             }
         }
         Ok(())

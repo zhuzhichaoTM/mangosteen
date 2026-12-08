@@ -670,7 +670,7 @@ mod tests {
 
     fn spec_7b() -> ModelSpec {
         ModelSpec {
-            name: "qwen2.5-7b-instruct".into(),
+            name: "qwen2.5-0.5b".into(),
             alias: None,
             params_b: 7.615,
             quant: Quantization::Q4KM,
@@ -686,7 +686,7 @@ mod tests {
 
     fn spec_70b() -> ModelSpec {
         ModelSpec {
-            name: "llama3.3-70b".into(),
+            name: "qwen3.8-27b".into(),
             alias: None,
             params_b: 70.6,
             quant: Quantization::Q4KM,

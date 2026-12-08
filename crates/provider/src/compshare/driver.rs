@@ -731,7 +731,12 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
         // 厂商 API（available_types + check_capacity + price_detail 多次
         // 往返，10-30s）。UI「云端搜索」每次打开弹窗都触发 preview。
         const CACHE_TTL: Duration = Duration::from_secs(60);
-        if let Some((ts, cached)) = self.spec_cache.lock().unwrap().as_ref() {
+        if let Some((ts, cached)) = self
+            .spec_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             if ts.elapsed() < CACHE_TTL {
                 return Ok(cached.clone());
             }
@@ -763,7 +768,8 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
             }
         }
         // 缓存并返回
-        *self.spec_cache.lock().unwrap() = Some((Instant::now(), all_specs.clone()));
+        *self.spec_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), all_specs.clone()));
         Ok(all_specs)
     }
 

@@ -829,7 +829,11 @@ pub fn start_llama_server_with_key(
                     }
                     _ => {
                         // 组合式 --xxx=path
-                        args[i] = format!("{}={}", flag.split_once('=').unwrap().0, plain);
+                        let key = flag
+                            .split_once('=')
+                            .map(|(k, _)| k)
+                            .unwrap_or(flag.as_str());
+                        args[i] = format!("{}={}", key, plain);
                     }
                 }
             }

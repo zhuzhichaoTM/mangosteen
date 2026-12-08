@@ -213,7 +213,7 @@ impl Transport for MockTransport {
                 reason: "没有更多预设响应（调用次数超出预期）".to_string(),
             });
         }
-        q.pop_front().unwrap()
+        q.pop_front().expect("checked non-empty above")
     }
 }
 

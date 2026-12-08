@@ -97,14 +97,17 @@ pub(crate) fn resolve_upstream_model(info: &UpstreamInfo, requested: &str) -> Op
     }
     let key = format!("{}:{}", info.host, info.port);
     let models = {
-        let guard = cache().lock().unwrap();
+        let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
         guard.get(&key).cloned()
     };
     let models = match models {
         Some(m) => m,
         None => {
             let fetched = fetch_upstream_models(info)?;
-            cache().lock().unwrap().insert(key, fetched.clone());
+            cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, fetched.clone());
             fetched
         }
     };
@@ -152,7 +155,7 @@ mod tests {
     #[test]
     fn rewrite_replaces_alias_with_single_upstream_name() {
         let i = info(18081);
-        cache().lock().unwrap().insert(
+        cache().lock().unwrap_or_else(|e| e.into_inner()).insert(
             "127.0.0.1:18081".to_string(),
             vec!["qwen3.8-flash-next-iq2_xs".to_string()],
         );
@@ -165,7 +168,7 @@ mod tests {
     #[test]
     fn rewrite_keeps_body_when_model_already_real() {
         let i = info(18082);
-        cache().lock().unwrap().insert(
+        cache().lock().unwrap_or_else(|e| e.into_inner()).insert(
             "127.0.0.1:18082".to_string(),
             vec!["qwen3.8-flash-next-iq2_xs".to_string()],
         );
@@ -191,7 +194,7 @@ mod tests {
     #[test]
     fn rewrite_keeps_body_for_multi_model_without_match() {
         let i = info(18084);
-        cache().lock().unwrap().insert(
+        cache().lock().unwrap_or_else(|e| e.into_inner()).insert(
             "127.0.0.1:18084".to_string(),
             vec!["a".to_string(), "b".to_string()],
         );

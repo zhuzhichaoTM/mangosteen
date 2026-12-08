@@ -30,7 +30,12 @@ impl GatewayServer {
             }
         }
         // P2 速率限制（2026-11-21）：按模型分桶 token bucket，防成本型 DoS。
-        if let Err(retry) = self.rate_limiter.lock().unwrap().try_acquire(&parsed.model) {
+        if let Err(retry) = self
+            .rate_limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_acquire(&parsed.model)
+        {
             let mut resp = Response::json(
                 429,
                 &ErrorResponse::bad_request(format!("请求过于频繁，请 {retry}s 后重试"), None),
@@ -67,7 +72,12 @@ impl GatewayServer {
             }
         };
         // P2 速率限制（2026-11-21）：按模型分桶 token bucket，防成本型 DoS。
-        if let Err(retry) = self.rate_limiter.lock().unwrap().try_acquire(&parsed.model) {
+        if let Err(retry) = self
+            .rate_limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_acquire(&parsed.model)
+        {
             let mut resp = Response::json(
                 429,
                 &ErrorResponse::bad_request(format!("请求过于频繁，请 {retry}s 后重试"), None),
@@ -199,7 +209,10 @@ impl GatewayServer {
         // P1 熔断/限流（2026-11-19）：熔断打开时直接拒绝（503 + Retry-After），
         // 避免异常流量打爆远端 llama-server；5xx/429 重试最多 2 次（退避）。
         {
-            let guard = self.upstream_guard.lock().unwrap();
+            let guard = self
+                .upstream_guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(retry_after) = guard.retry_after() {
                 let payload = crate::openai::ErrorResponse::bad_request(
                     format!("上游推理服务暂时不可用（熔断中），请 {retry_after}s 后重试"),
@@ -227,12 +240,18 @@ impl GatewayServer {
                 Ok((status, resp_body)) if status == 503 || status == 429 => {
                     if attempt < 2 {
                         attempt += 1;
-                        self.upstream_guard.lock().unwrap().on_failure();
+                        self.upstream_guard
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .on_failure();
                         std::thread::sleep(std::time::Duration::from_millis(500 * attempt as u64));
                         continue;
                     }
                     // 重试用尽：503 + Retry-After（模型加载估算 30s；429 取 5s）
-                    self.upstream_guard.lock().unwrap().on_failure();
+                    self.upstream_guard
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .on_failure();
                     let ra = if status == 503 { 30u64 } else { 5u64 };
                     let payload = crate::openai::ErrorResponse::bad_request(
                         format!("上游推理服务暂时不可用（HTTP {status}），请稍后重试"),
@@ -244,7 +263,10 @@ impl GatewayServer {
                     return resp;
                 }
                 Ok((status, resp_body)) => {
-                    self.upstream_guard.lock().unwrap().on_success();
+                    self.upstream_guard
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .on_success();
                     // 上游错误 → 原样透传（代理原则）：保留上游状态码与错误体，
                     // 客户端可区分 400/404/5xx，不再全压成 500 server_error。
                     if !(200..300).contains(&status) {
@@ -303,7 +325,12 @@ impl GatewayServer {
         }
 
         // P2 速率限制（2026-11-21）：Anthropic 兼容接口也接入 token bucket。
-        if let Err(retry) = self.rate_limiter.lock().unwrap().try_acquire(&parsed.model) {
+        if let Err(retry) = self
+            .rate_limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_acquire(&parsed.model)
+        {
             let mut resp = Response::json(
                 429,
                 &crate::anthropic::AnthropicErrorResponse::bad_request(format!(

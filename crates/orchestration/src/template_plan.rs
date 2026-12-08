@@ -121,44 +121,14 @@ pub(crate) fn legacy_spec(
         return mangosteen_core::template::resolve(&model, text);
     }
 
-    // 优先级 3：自定义 GGUF（不在内置模板里）→ 旧的裸 URL 拼接
-    let remote_file = crate::scheduler::model_file_name(&evaluated.spec.name);
-    Ok(ModelDeploySpec {
-        template_name: req
-            .config_template
-            .clone()
-            .unwrap_or_else(|| "default".to_string()),
-        alias: None,
-        image_id: None,
-        engine: None,
-        sha256: None,
-        model_file: remote_file.clone(),
-        download_url: format!("https://hf-mirror.com/{remote_file}"),
-        aux_files: Vec::new(),
-        context: evaluated.assessment.context_len,
-        gpu_layers: evaluated.spec.n_layers,
-        batch: evaluated.assessment.batch_size,
-        ubatch: 128,
-        threads: None,
-        cache_k: "f16".to_string(),
-        cache_v: "f16".to_string(),
-        flash_attn: false,
-        // 自定义 GGUF 无模板资源预编码，回落到估算器
-        resource_vram_bytes: None,
-        resource_memory_bytes: None,
-        resource_disk_bytes: None,
-        model_params: ModelSpecParams::default(),
-        // 自定义 GGUF 无档位表：空表 = 不启用（apply 后 no-op）
-        gpu_profiles: Default::default(),
-        mmproj: None,
-        draft_model: None,
-        draft_gpu_layers: None,
-        draft_n_max: None,
-        draft_cache_k: None,
-        draft_cache_v: None,
-        spec_type: None,
-        extra_args: Vec::new(),
-    })
+    // 优先级 3：自定义 GGUF（不在内置模板里）——编排层不再拼接裸域名 URL
+    // （下载源由 core::remote_model_download 的候选/测速择优决定）。
+    // 缺少模板正文与内置默认模板时，要求调用方显式提供下载地址，避免
+    // fabricate 一个 HuggingFace 上不存在的地址。
+    Err(mangosteen_core::MnError::bad_request(format!(
+        "模型 `{}` 无内置默认模板且未提供下载地址：请通过模板正文或          model_download 显式提供下载 URL，编排层不拼接裸域名下载源",
+        model
+    )))
 }
 
 /// 模板里的 KV 缓存类型字符串 → 引擎枚举。

@@ -233,7 +233,7 @@ impl Orchestrator {
         if let Some(a) = active.iter().find(|a| a.ready && a.port.is_some()) {
             return Ok(BackendTarget {
                 host: "127.0.0.1".to_string(),
-                port: a.port.unwrap(),
+                port: a.port.expect("checked is_some above"),
                 model_id: a.model.clone(),
                 origin_label: a.origin.label(),
                 api_key: a.api_key.clone(),
@@ -299,7 +299,7 @@ impl Orchestrator {
         match hit {
             Some(a) => Ok(BackendTarget {
                 host: "127.0.0.1".to_string(),
-                port: a.port.unwrap(),
+                port: a.port.expect("checked is_some above"),
                 model_id: a.model.clone(),
                 origin_label: a.origin.label(),
                 api_key: a.api_key.clone(),

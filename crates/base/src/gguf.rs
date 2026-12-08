@@ -728,9 +728,9 @@ pub fn extract_info(
             ),
         });
     }
-    let n_layers = n_layers.unwrap();
-    let n_heads = n_heads.unwrap();
-    let embedding_dim = embedding_dim.unwrap();
+    let n_layers = n_layers.expect("core field checked above");
+    let n_heads = n_heads.expect("core field checked above");
+    let embedding_dim = embedding_dim.expect("core field checked above");
 
     // KV 头缺失 → 视为 MHA（最保守，KV 估算偏大不会导致 OOM）
     let n_kv_heads = get_u32(&key("attention.head_count_kv")).unwrap_or(n_heads);
