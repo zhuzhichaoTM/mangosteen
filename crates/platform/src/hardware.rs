@@ -18,7 +18,7 @@
 
 use std::process::Command;
 
-use mangosteen_core::hardware::{Accelerator, AcceleratorVendor, HardwareProfile, HostProfile};
+use crate::hardware_profile::{Accelerator, AcceleratorVendor, HardwareProfile, HostProfile};
 use serde::{Deserialize, Serialize};
 
 /// 采集结果。

@@ -1,6 +1,7 @@
 //! 部署台账持久化。
 //!
-//! 归属：**基础能力层**。
+//! 归属：**业务基础逻辑层（core）**。2026-12-07 自 base 迁入：
+//! 部署台账引用 `DeploymentPlan` 等业务领域类型。
 //!
 //! ## 为什么需要持久化
 //!
@@ -14,8 +15,8 @@
 
 use std::path::{Path, PathBuf};
 
-use mangosteen_core::plan::DeploymentPlan;
-use mangosteen_core::{MnError, MnResult};
+use crate::plan::DeploymentPlan;
+use mangosteen_base::{MnError, MnResult};
 use serde::{Deserialize, Serialize};
 
 /// 一次部署的运行时状态。
@@ -126,7 +127,7 @@ impl DeploymentRecord {
             run_status: RunStatus::Unactive,
             pid: None,
             error: None,
-            updated_at: mangosteen_core::time::now_unix(),
+            updated_at: mangosteen_base::time::now_unix(),
             config_template: None,
             validation_warning: None,
         }
@@ -178,7 +179,7 @@ impl DeploymentRecord {
             }
             _ => {}
         }
-        self.updated_at = mangosteen_core::time::now_unix();
+        self.updated_at = mangosteen_base::time::now_unix();
         Ok(())
     }
 }
@@ -213,14 +214,14 @@ impl Default for StateFile {
 /// `load` 额外做「旧格式 origin.kind=local 归一为 legacy cloud」的迁移。
 #[derive(Debug, Clone)]
 pub struct StateStore {
-    store: crate::json_store::JsonStore<StateFile>,
+    store: mangosteen_base::json_store::JsonStore<StateFile>,
 }
 
 impl StateStore {
     /// 构造。
     pub fn new(path: PathBuf) -> Self {
         Self {
-            store: crate::json_store::JsonStore::with_backup(path, "state"),
+            store: mangosteen_base::json_store::JsonStore::with_backup(path, "state"),
         }
     }
 
@@ -232,7 +233,7 @@ impl StateStore {
     /// 读取。
     pub fn load(&self) -> MnResult<StateFile> {
         let path = self.path().to_path_buf();
-        match mangosteen_platform::fs::read_to_string_opt(&path)? {
+        match mangosteen_base::fs::read_to_string_opt(&path)? {
             None => Ok(StateFile::default()),
             Some(t) if t.trim().is_empty() => Ok(StateFile::default()),
             Some(t) => {
@@ -341,7 +342,7 @@ impl StateStore {
             )));
         }
         rec.plan = plan;
-        rec.updated_at = mangosteen_core::time::now_unix();
+        rec.updated_at = mangosteen_base::time::now_unix();
         eprintln!("[state] update_plan: id={} path={:?}", id, self.path());
         match self.save(&state, false) {
             Ok(()) => {
@@ -407,7 +408,7 @@ impl StateStore {
             "[state] set_status: id={id} old={:?} new={:?} error={:?} path={:?}",
             old_status,
             next,
-            error.as_deref().map(mangosteen_core::privacy::redact_error),
+            error.as_deref().map(mangosteen_base::privacy::redact_error),
             self.path()
         );
         rec.transition(next)?;
@@ -450,7 +451,25 @@ impl StateStore {
             .find(|r| r.plan.id == id)
             .ok_or_else(|| MnError::bad_request(format!("部署 `{id}` 未登记")))?;
         rec.pid = Some(pid);
-        rec.updated_at = mangosteen_core::time::now_unix();
+        rec.updated_at = mangosteen_base::time::now_unix();
+        self.save(&state, false)
+    }
+
+    /// 心跳：只刷新 `updated_at`，不改状态/PID/错误。
+    ///
+    /// 部署看门狗以 `updated_at` 判 provisioning 超时
+    /// （PROVISIONING_TIMEOUT_SECS，编排层定义）；大模型下载（如 vLLM
+    /// FP8 整仓库 60GB+）或引擎加载期间可能数十分钟不产生状态迁移，
+    /// 需要长操作按 ≥30s 节流调用本方法，避免台账被误杀。心跳失败
+    /// 只应打日志，不应阻断部署本身。
+    pub fn touch(&self, id: &str) -> MnResult<()> {
+        let mut state = self.load()?;
+        let rec = state
+            .deployments
+            .iter_mut()
+            .find(|r| r.plan.id == id)
+            .ok_or_else(|| MnError::bad_request(format!("部署 `{id}` 未登记")))?;
+        rec.updated_at = mangosteen_base::time::now_unix();
         self.save(&state, false)
     }
 
@@ -557,9 +576,9 @@ impl StateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mangosteen_core::estimate::{AssessRequest, Assessment, KvCacheType, Placement};
-    use mangosteen_core::model::{ModelSpec, Quantization};
-    use mangosteen_core::plan::ComputeOrigin;
+    use crate::estimate::{AssessRequest, Assessment, KvCacheType, Placement};
+    use crate::model::{ModelSpec, Quantization};
+    use crate::plan::ComputeOrigin;
 
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("mn-state-{tag}-{}", std::process::id()));
@@ -584,7 +603,7 @@ mod tests {
         };
         let assessment = Assessment {
             placement: Placement::FullGpu,
-            requirement: mangosteen_core::estimate::ResourceRequirement {
+            requirement: crate::estimate::ResourceRequirement {
                 weights_bytes: 4 << 30,
                 kv_cache_bytes: 1 << 30,
                 compute_buffer_bytes: 192 << 20,

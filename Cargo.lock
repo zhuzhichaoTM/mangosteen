@@ -94,11 +94,11 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 name = "mangosteen-base"
 version = "0.2.0"
 dependencies = [
- "mangosteen-core",
- "mangosteen-platform",
+ "libc",
  "serde",
  "serde_json",
  "sha2",
+ "windows-sys",
 ]
 
 [[package]]
@@ -120,6 +120,8 @@ dependencies = [
 name = "mangosteen-core"
 version = "0.2.0"
 dependencies = [
+ "mangosteen-base",
+ "mangosteen-platform",
  "serde",
  "serde_json",
  "sha2",
@@ -130,6 +132,7 @@ dependencies = [
 name = "mangosteen-engine"
 version = "0.2.0"
 dependencies = [
+ "mangosteen-base",
  "mangosteen-core",
  "mangosteen-platform",
  "serde",
@@ -171,7 +174,7 @@ name = "mangosteen-platform"
 version = "0.2.0"
 dependencies = [
  "libc",
- "mangosteen-core",
+ "mangosteen-base",
  "serde",
  "serde_json",
  "windows-sys",
@@ -182,7 +185,6 @@ name = "mangosteen-provider"
 version = "0.2.0"
 dependencies = [
  "mangosteen-core",
- "mangosteen-engine",
  "mangosteen-platform",
  "serde",
  "serde_json",
@@ -194,6 +196,7 @@ dependencies = [
 name = "mangosteen-session"
 version = "0.2.0"
 dependencies = [
+ "mangosteen-base",
  "mangosteen-core",
  "mangosteen-platform",
  "serde",

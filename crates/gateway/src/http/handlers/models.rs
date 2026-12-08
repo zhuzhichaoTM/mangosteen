@@ -176,7 +176,7 @@ impl GatewayServer {
             .unwrap_or(&raw)
             .to_string();
 
-        let opts = mangosteen_base::DownloadOptions::new(
+        let opts = mangosteen_core::DownloadOptions::new(
             mangosteen_platform::paths::models_dir(&mangosteen_platform::paths::real_env),
             cfg.storage.max_model_bytes,
         );
@@ -185,7 +185,7 @@ impl GatewayServer {
 
         if is_repo_path {
             // ---- 模式一：已知仓库，列出其中可下载的 GGUF ----
-            return match mangosteen_base::download::fetch_remote_files(&source, &text, &opts) {
+            return match mangosteen_core::download::fetch_remote_files(&source, &text, &opts) {
                 Ok(files) => Response::json(
                     200,
                     &serde_json::json!({
@@ -216,7 +216,7 @@ impl GatewayServer {
             .map(|n| n.clamp(1, 100) as usize)
             .unwrap_or(100);
 
-        match mangosteen_base::download::search_repos(&source, &text, limit, &opts) {
+        match mangosteen_core::download::search_repos(&source, &text, limit, &opts) {
             Ok(repos) => Response::json(
                 200,
                 &serde_json::json!({

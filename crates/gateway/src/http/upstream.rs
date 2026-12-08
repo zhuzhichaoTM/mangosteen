@@ -67,10 +67,10 @@ pub fn http_post_json_with_key_tls(
         // curl 快路径：--silent 拿状态码+体（-w 分隔）。
         // P0 证书钉扎：有本地钉扎证书时 --cacert 强校验，无则 --insecure 降级。
         let mut cmd = std::process::Command::new("curl");
-        cmd.arg("--silent")
-            .arg("--show-error")
-            .arg("--noproxy")
-            .arg("*");
+        // 统一安全参数（禁重定向，防 Bearer 头随 30x 泄露）。
+        for arg in mangosteen_platform::curl::args(timeout.as_secs()) {
+            cmd.arg(arg);
+        }
         // 修复（2026-12-04 实测）：--resolve 必须无条件添加（只要 URL host
         // 是 llama-server）。旧实现只在 cacert 有值时加 --resolve，cacert=None
         // 走 --insecure 分支时 URL host=llama-server 无法解析，curl 报
@@ -91,9 +91,7 @@ pub fn http_post_json_with_key_tls(
         } else {
             cmd.arg("--insecure");
         }
-        cmd.arg("--max-time")
-            .arg(timeout.as_secs().to_string())
-            .arg("-X")
+        cmd.arg("-X")
             .arg("POST")
             .arg("-H")
             .arg("Content-Type: application/json")

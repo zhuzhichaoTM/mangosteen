@@ -105,3 +105,57 @@ pub fn build_from_options(
 pub fn handles(driver: &str) -> bool {
     driver.trim().eq_ignore_ascii_case(DRIVER_NAME)
 }
+
+/// 静态注册入口：框架只读取本符号，不认识本模块任何具体类型。
+///
+/// 新增厂商照此导出自己的 `REGISTRATION`，并在
+/// `crate::registry::BUILTIN_PROVIDER_REGISTRATIONS` 加一行即可。
+fn register(
+    ctx: &crate::registry::ProviderBuildContext<'_>,
+) -> mangosteen_core::MnResult<Box<dyn mangosteen_core::cloud::ProviderDriver>> {
+    let private_key = resolve_private_key(ctx.name, ctx.provider_config)?;
+    let transport = (ctx.make_transport)();
+    let driver = build_from_options(
+        ctx.name,
+        &ctx.provider_config.options,
+        &private_key,
+        transport,
+    )?;
+    Ok(Box::new(driver))
+}
+
+/// 优云智算的静态注册项（唯一由框架读取的符号）。
+pub static REGISTRATION: crate::registry::ProviderRegistration =
+    crate::registry::ProviderRegistration {
+        driver: DRIVER_NAME,
+        factory: register,
+    };
+
+/// 解析私钥（`secret` 字段）。
+///
+/// 错误文案以「优云智算需要申请 API 公钥和私钥」开头、附注册链接；
+/// `registry` 的 `user_facing_reason` 会剥掉「配置项 `field` 非法：」前缀，
+/// doctor / cloud providers 展示时即为干净的申请引导。
+fn resolve_private_key(
+    name: &str,
+    pc: &mangosteen_core::config::ProviderConfig,
+) -> mangosteen_core::MnResult<String> {
+    use mangosteen_core::MnError;
+
+    if pc.secret.is_none() {
+        return Err(MnError::config(
+            format!("providers.{name}.secret"),
+            "优云智算需要申请 API 公钥和私钥，申请链接:\
+             https://passport.compshare.cn/register?referral_code=D7ulbLWjdVHCJ0gNwdFxoa",
+        ));
+    }
+    let key = pc.secret.resolve(mangosteen_platform::paths::real_env)?;
+    if key.trim().is_empty() {
+        return Err(MnError::config(
+            format!("providers.{name}.secret"),
+            "优云智算需要申请 API 公钥和私钥，申请链接:\
+             https://passport.compshare.cn/register?referral_code=D7ulbLWjdVHCJ0gNwdFxoa",
+        ));
+    }
+    Ok(key)
+}

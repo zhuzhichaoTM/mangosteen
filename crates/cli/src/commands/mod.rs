@@ -41,11 +41,11 @@ pub fn load_config(args: &Args) -> MnResult<(Config, String)> {
 /// 「未初始化」两种状态。
 pub fn load_config_ex(args: &Args) -> MnResult<(Config, String, bool)> {
     let explicit = args.get("config").map(std::path::PathBuf::from);
-    let store = mangosteen_base::ConfigStore::platform_default(explicit);
+    let store = mangosteen_core::config::ConfigStore::platform_default(explicit);
     let loaded = store.load()?;
     let from_disk = !matches!(
         loaded.source,
-        mangosteen_base::config::ConfigSource::Builtin
+        mangosteen_core::config::ConfigSource::Builtin
     );
     let source = loaded.source.describe();
     Ok((loaded.config, source, from_disk))
@@ -58,10 +58,10 @@ pub fn build_gateway(args: &Args) -> MnResult<Gateway> {
 }
 
 /// 读取部署台账（不启动网关）。
-pub fn state_store(args: &Args) -> MnResult<mangosteen_base::StateStore> {
+pub fn state_store(args: &Args) -> MnResult<mangosteen_core::state::StateStore> {
     let _ = load_config(args)?;
     let env = &mangosteen_platform::paths::real_env as &dyn Fn(&str) -> Option<String>;
-    Ok(mangosteen_base::StateStore::new(
+    Ok(mangosteen_core::state::StateStore::new(
         mangosteen_platform::paths::state_file(env),
     ))
 }

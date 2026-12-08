@@ -1,6 +1,6 @@
 //! 内置模型模板：QWEN4_35B_A3B_DEFAULT（独立文件，模型通过文件隔离）。
 //!
-//! Qwen4-35B-A3B（4bit UD-Q4_K_M）MoE 模型，strata 引擎三级存储分层加载。
+//! Qwen4-35B-A3B（4bit UD-Q4_K_XL）MoE 模型，strata 引擎三级存储分层加载。
 //! 权重 2 分片（GGUF split 规范，llama.cpp/strata 自动识别合并）。
 
 /// 模板正文（唯一真源）。
@@ -8,12 +8,12 @@ pub const TEMPLATE: &str = r#"template: default
 model_id: qwen4-35b-a3b
 engine: strata
 source: https://hf-mirror.com/unsloth/Qwen4-35B-A3B-GGUF
-model: UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+model: UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 auxiliary_models:
-  - UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf (分片2/2，n-gram/MTP 层)
+  - UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf (分片2/2，n-gram/MTP 层)
   - mmproj-F16.gguf (视觉编码器，可选)
-family: qwen4
-model_quant: ud-q4_k_m
+family: qwen4-35b-a3b
+model_quant: ud-q4_k_xl
 context: 65536
 kv: int8
 vision: on
@@ -46,12 +46,12 @@ model_params:
   embedding_dim: 2048
   vocab_size: 151936
   native_context: 1048576
-  file_size_bytes: 35184587040
+  file_size_bytes: 36239364384
 # ---- 节点选择所需资源信息（通用推理预估，不绑定具体推理引擎）----
 # 分层加载：显存只需覆盖 KV Cache + 热层，8 GiB 即可；内存覆盖全量权重（40 GiB 节点）。
 resource_vram_bytes: 8589934592
 resource_memory_bytes: 42949672960
-resource_disk_bytes: 77309083648
+resource_disk_bytes: 69793218560
 "#;
 
 
@@ -63,7 +63,7 @@ pub const SLOT: &str = "default";
 pub const DISPLAY: &str = "default";
 /// 该模型全部下载文件的 SHA256（(文件名小写, 哈希)），供 `builtin_file_sha256` 聚合。
 pub const HASHES: &[(&str, &str)] = &[
-    ("qwen4-35b-a3b-ud-q4_k_m-00001-of-00002.gguf", "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76"),
-    ("qwen4-35b-a3b-ud-q4_k_m-00002-of-00002.gguf", "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+    ("qwen4-35b-a3b-ud-q4_k_xl-00001-of-00002.gguf", "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"),
+    ("qwen4-35b-a3b-ud-q4_k_xl-00002-of-00002.gguf", "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
     ("mmproj-f16.gguf", "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"),
 ];

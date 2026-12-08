@@ -768,71 +768,24 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
     }
 
     fn create(&self, spec_id: &str, name: Option<&str>) -> MnResult<Instance> {
-        let (gpu_type, gpu, cpu, memory_gb) = mapping::parse_spec_id(spec_id)?;
-        if !self.config.allows_gpu(&gpu_type) {
-            return Err(MnError::bad_request(format!(
-                "GPU 型号 `{gpu_type}` 不在配置允许列表内（gpu_types = {:?}）",
-                self.config.gpu_types
-            )));
-        }
+        self.create_inner(spec_id, name, None)
+    }
 
-        // 1. 可用区与镜像兼容性（避免走到创建才被 226603 拒绝）
-        //    查不到可用区信息时不阻断——交由后续真实校验兜底。
-        self.check_zone_image_compat()?;
-
-        // 2. 库存预检（可按配置关闭）
-        //
-        // 优云的库存接口是模拟调度：连续批量查询会全判无货，而同一时刻
-        // 单独查或直接创建都成功。关掉后由真实创建失败（226604）兜底，
-        // 编排器据此换下一个候选——语义一致，但不会误杀可用节点。
-        if self.config.require_stock {
-            self.ensure_capacity(&gpu_type, gpu, cpu, memory_gb)?;
-        }
-
-        // 3. 提交创建（自带随机密码：厂商自动生成的密码不通过 API 返回，
-        //    拿不到就无法完成首次 SSH 免密配置）
-        let login_password = generate_login_password();
-        let req = CreateRequest {
-            gpu_type: gpu_type.clone(),
-            gpu,
-            cpu,
-            memory_mb: CompshareConfig::memory_mb(memory_gb),
-            // 镜像按 GPU 型号选择（2026-11-25 用户裁决）：
-            // 默认 compshareImage-1t4xyz67cfmh（CUDA 13.2 环境）；
-            // P40/V100S 老卡用 compshareImage-1k99rzcvdg6j。
-            image_id: image_id_for_gpu(&self.config.image_id, &gpu_type),
-            machine_type: self.config.machine_type.clone(),
-            cpu_platform: self.config.cpu_platform.clone(),
-            charge_type: self.config.charge_type.clone(),
-            disk_type: self.config.disk_type.clone(),
-            disk_size_gb: self.config.disk_size_gb,
-            name: Some(self.config.instance_name(name.unwrap_or(""))),
-            remark: Some(self.config.remark.clone()),
-            quantity: None,
-            login_mode: Some("Password".to_string()),
-            password_b64: Some(super::base64::encode(login_password.as_bytes())),
-        };
-        let resp = self.client.create_instance(&req)?;
-        let id = resp
-            .uhost_ids
-            .first()
-            .cloned()
-            .ok_or_else(|| MnError::Provider {
-                provider: self.name.clone(),
-                code: "missing_instance_id".to_string(),
-                message: "创建接口返回成功但未给出实例 ID".to_string(),
-            })?;
-
-        // 4. 补齐详情。失败也要返回带 ID 的占位实例——
-        //    否则编排器拿不到 ID，回滚就无从谈起，实例会持续计费。
-        //    describe 响应不含密码，这里必须把创建时设置的密码写回，
-        //    供给流程的第一步（用密码装公钥）才有凭证可用。
-        let mut inst = match self.describe_raw(&id) {
-            Ok(u) => mapping::to_instance(&self.name, &u, &self.config.image_id),
-            Err(_) => self.placeholder_instance(&id, &gpu_type, gpu, cpu, memory_gb, name),
-        };
-        inst.network.ssh_password = Some(login_password);
-        Ok(inst)
+    /// 创建实例（带镜像覆写，2026-12-07）。
+    ///
+    /// `image_id` 来自模板 `image_id:` / CLI `--image`
+    /// （`CloudPlan.requested_image_id`），优先级高于驱动配置默认与
+    /// GPU 型号回落：vLLM FP8 必须用预装 vLLM 的专属镜像
+    /// （compshareImage-1t4y5aeosple），P40 老卡镜像回落对它不适用
+    /// （显式指定即用户裁决）。
+    fn create_with_image(
+        &self,
+        spec_id: &str,
+        name: Option<&str>,
+        image_id: Option<&str>,
+    ) -> MnResult<Instance> {
+        let override_id = image_id.map(str::trim).filter(|s| !s.is_empty());
+        self.create_inner(spec_id, name, override_id)
     }
 
     fn start(&self, instance_id: &str) -> MnResult<Instance> {
@@ -1036,6 +989,85 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
                 }
             }
         }
+    }
+}
+
+impl<T: Transport> CompshareDriver<T> {
+    /// 创建实例的公共实现。`image_override` 为 `Some` 时直接使用该镜像，
+    /// `None` 时按 GPU 型号回落（`image_id_for_gpu`）。
+    fn create_inner(
+        &self,
+        spec_id: &str,
+        name: Option<&str>,
+        image_override: Option<&str>,
+    ) -> MnResult<Instance> {
+        let (gpu_type, gpu, cpu, memory_gb) = mapping::parse_spec_id(spec_id)?;
+        if !self.config.allows_gpu(&gpu_type) {
+            return Err(MnError::bad_request(format!(
+                "GPU 型号 `{gpu_type}` 不在配置允许列表内（gpu_types = {:?}）",
+                self.config.gpu_types
+            )));
+        }
+
+        // 1. 可用区与镜像兼容性（避免走到创建才被 226603 拒绝）
+        //    查不到可用区信息时不阻断——交由后续真实校验兜底。
+        self.check_zone_image_compat()?;
+
+        // 2. 库存预检（可按配置关闭）
+        //
+        // 优云的库存接口是模拟调度：连续批量查询会全判无货，而同一时刻
+        // 单独查或直接创建都成功。关掉后由真实创建失败（226604）兜底，
+        // 编排器据此换下一个候选——语义一致，但不会误杀可用节点。
+        if self.config.require_stock {
+            self.ensure_capacity(&gpu_type, gpu, cpu, memory_gb)?;
+        }
+
+        // 3. 提交创建（自带随机密码：厂商自动生成的密码不通过 API 返回，
+        //    拿不到就无法完成首次 SSH 免密配置）
+        let login_password = generate_login_password();
+        let req = CreateRequest {
+            gpu_type: gpu_type.clone(),
+            gpu,
+            cpu,
+            memory_mb: CompshareConfig::memory_mb(memory_gb),
+            // 镜像选择（2026-12-07 四层优先级）：显式覆写（模板 image_id /
+            // CLI --image）> 默认 compshareImage-1t4xyz67cfmh（CUDA 13.2
+            // 环境）；无覆写时 P40/V100S 老卡回落 compshareImage-1k99rzcvdg6j。
+            image_id: image_override
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| image_id_for_gpu(&self.config.image_id, &gpu_type)),
+            machine_type: self.config.machine_type.clone(),
+            cpu_platform: self.config.cpu_platform.clone(),
+            charge_type: self.config.charge_type.clone(),
+            disk_type: self.config.disk_type.clone(),
+            disk_size_gb: self.config.disk_size_gb,
+            name: Some(self.config.instance_name(name.unwrap_or(""))),
+            remark: Some(self.config.remark.clone()),
+            quantity: None,
+            login_mode: Some("Password".to_string()),
+            password_b64: Some(super::base64::encode(login_password.as_bytes())),
+        };
+        let resp = self.client.create_instance(&req)?;
+        let id = resp
+            .uhost_ids
+            .first()
+            .cloned()
+            .ok_or_else(|| MnError::Provider {
+                provider: self.name.clone(),
+                code: "missing_instance_id".to_string(),
+                message: "创建接口返回成功但未给出实例 ID".to_string(),
+            })?;
+
+        // 4. 补齐详情。失败也要返回带 ID 的占位实例——
+        //    否则编排器拿不到 ID，回滚就无从谈起，实例会持续计费。
+        //    describe 响应不含密码，这里必须把创建时设置的密码写回，
+        //    供给流程的第一步（用密码装公钥）才有凭证可用。
+        let mut inst = match self.describe_raw(&id) {
+            Ok(u) => mapping::to_instance(&self.name, &u, &self.config.image_id),
+            Err(_) => self.placeholder_instance(&id, &gpu_type, gpu, cpu, memory_gb, name),
+        };
+        inst.network.ssh_password = Some(login_password);
+        Ok(inst)
     }
 }
 

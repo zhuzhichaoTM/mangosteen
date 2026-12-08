@@ -7,13 +7,14 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use mangosteen_base::state::{DeploymentRecord, DeploymentStatus, RunStatus, StateStore};
-use mangosteen_base::{ConfigStore, ModelStore};
+use mangosteen_core::config::ConfigStore;
 use mangosteen_core::config::{Config, SchedulerConfig};
+use mangosteen_core::models::ModelStore;
 use mangosteen_core::plan::ComputeOrigin;
 use mangosteen_core::policy::SelectionConstraints;
+use mangosteen_core::state::{DeploymentRecord, DeploymentStatus, RunStatus, StateStore};
 use mangosteen_core::{MnError, MnResult};
-use mangosteen_engine::llama_cpp::LlamaCppEngine;
+use mangosteen_engine::EngineBuildContext;
 use mangosteen_provider::orchestrator::CloudOrchestrator;
 use mangosteen_provider::TunnelManager;
 
@@ -63,9 +64,9 @@ pub struct ActiveDeployment {
     /// 算力来源
     pub origin: mangosteen_core::plan::ComputeOrigin,
     /// 部署状态：Planned/Provisioning/Ready/Stopped/Failed/Destroyed
-    pub status: mangosteen_base::state::DeploymentStatus,
+    pub status: mangosteen_core::state::DeploymentStatus,
     /// 运行状态：active/unactive
-    pub run_status: mangosteen_base::state::RunStatus,
+    pub run_status: mangosteen_core::state::RunStatus,
     /// 本地访问端口（网关映射端口）
     pub port: Option<u16>,
     /// 远端推理端口（云端实例上的 llama-server 端口）
@@ -107,10 +108,10 @@ pub struct Orchestrator {
     scheduler: std::sync::RwLock<Scheduler>,
     /// 引擎插件注册表。
     ///
-    /// 编排核心层·引擎管理的落地形态：编排层只按 `config.local.engine`
-    /// 取对应插件，**不写任何引擎专属分支**。新增推理框架只需在
-    /// `mangosteen_engine::EngineRegistry::with_builtin` 里登记，
-    /// 本层一行不动（基线「推理引擎插件化原则」）。
+    /// 编排核心层·引擎管理的落地形态：编排层只按部署请求里的推理名称
+    /// 取对应插件（`EngineRegistry::by_name`），**不写任何引擎专属分支**。
+    /// 新增推理框架只需导出自己的 `REGISTRATION` 静态项并在引擎清单中
+    /// 引用，本层一行不动（基线「推理引擎插件化原则」+ 军规十一）。
     engines_registry: mangosteen_engine::EngineRegistry,
     /// 云端编排器。
     ///
@@ -157,7 +158,7 @@ impl Orchestrator {
     pub fn new(
         config: Config,
         assessor: Assessor,
-        local_engine: LlamaCppEngine,
+        engine_ctx: EngineBuildContext,
         cloud: Option<CloudOrchestrator>,
         state: StateStore,
         models: ModelStore,
@@ -220,14 +221,10 @@ impl Orchestrator {
             config: std::sync::RwLock::new(std::sync::Arc::new(config)),
             assessor,
             scheduler: std::sync::RwLock::new(scheduler),
-            // 注册表在此构造：内置插件清单只在 device crate 里维护一份，
-            // 编排层不关心有哪些引擎、各自怎么启动。本地 llama-server
-            // 启动路径已撤销，编排层只保留插件化的 launch_config 能力
-            // 供云端远端拉起使用。Ollama 已移除（用户裁决 2026-11-23）。
-            engines_registry: mangosteen_engine::EngineRegistry::with_builtin(
-                local_engine,
-                mangosteen_engine::StrataEngine::new(),
-            ),
+            // 注册表由框架按静态清单构造：各引擎导出自己的 REGISTRATION，
+            // 编排层只传通用 EngineBuildContext，不认识任何具体引擎类型。
+            // 部署时按推理名称（by_name）从注册表选择插件。
+            engines_registry: mangosteen_engine::EngineRegistry::builtin(&engine_ctx),
             cloud: std::sync::Mutex::new(cloud),
             device_tunnels: std::sync::Mutex::new(device_tunnels),
             remote_inference_routes: std::sync::Mutex::new(remote_inference_routes),

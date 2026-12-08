@@ -33,7 +33,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use mangosteen_core::{MnError, MnResult};
+use crate::error::{MnError, MnResult};
 
 /// 提取结果。
 #[derive(Debug, Clone, PartialEq)]
@@ -201,7 +201,7 @@ fn temp_input_path(filename: &str, ext: &str) -> PathBuf {
         .join(format!(
             "{safe}-{}-{}-{seq}.{ext}",
             std::process::id(),
-            mangosteen_core::time::now_unix_millis()
+            crate::time::now_unix_millis()
         ))
 }
 
@@ -263,9 +263,8 @@ fn extract_rich(
 
     // 平台差异（用哪个工具、传什么参数）由平台层决定。
     // 基础能力层不判断操作系统——这是「跨平台兼容原则」的要求。
-    let cmd = mangosteen_platform::docconv::convert_command(path, ext).ok_or_else(|| {
-        MnError::bad_request(mangosteen_platform::docconv::missing_tool_hint(ext))
-    })?;
+    let cmd = crate::docconv::convert_command(path, ext)
+        .ok_or_else(|| MnError::bad_request(crate::docconv::missing_tool_hint(ext)))?;
     let (program, args, method) = (cmd.program, cmd.args, cmd.method);
 
     let out = Command::new(&program)
@@ -351,16 +350,16 @@ pub fn temp_output_path(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
         "mangosteen-{tag}-{}-{}-{seq}.txt",
         std::process::id(),
-        mangosteen_core::time::now_unix_millis()
+        crate::time::now_unix_millis()
     ))
 }
 
 /// 检测系统中可用的富文档工具（供 UI 提前告知用户能力边界）。
 ///
-/// 工具清单是平台相关的，由 [`mangosteen_platform::docconv`] 给出；
+/// 工具清单是平台相关的，由 [`crate::docconv`] 给出；
 /// 这里只做可用性探测。
 pub fn available_rich_tools() -> Vec<(&'static str, bool)> {
-    mangosteen_platform::docconv::candidate_tools()
+    crate::docconv::candidate_tools()
         .iter()
         .map(|name| {
             let ok = Command::new(name)
@@ -383,7 +382,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "mn-extract-{}-{}-{seq}",
             std::process::id(),
-            mangosteen_core::time::now_unix_millis()
+            crate::time::now_unix_millis()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
@@ -478,9 +477,9 @@ mod tests {
 
     #[test]
     fn rich_tool_selection_comes_from_platform_layer() {
-        // 平台差异已下沉到 mangosteen_platform::docconv，
+        // 平台差异已下沉到 crate::docconv，
         // 本层不再判断操作系统（由 layering 测试守护）
-        let hint = mangosteen_platform::docconv::missing_tool_hint("pdf");
+        let hint = crate::docconv::missing_tool_hint("pdf");
         assert!(hint.contains("pdf"));
     }
 }

@@ -37,7 +37,7 @@ use mangosteen_core::plan::{EngineLaunchConfig, LocalPlan};
 use mangosteen_core::privacy::{redact_ip, redact_node};
 use mangosteen_core::{MnError, MnResult};
 
-use crate::plugin::EnginePlugin;
+use crate::plugin::{EngineBuildContext, EnginePlugin, EngineRegistration, ModelProvisioning};
 use crate::remote::{self, SshTarget};
 
 /// Strata 引擎插件。
@@ -55,6 +55,17 @@ pub struct StrataEngine {
     /// 与模型文件下载。`None` 时不传 `--feed`，走官方源。
     pub feed_url: Option<String>,
 }
+
+/// 静态注册项：Strata 无状态，忽略通用构造上下文。
+fn register(_ctx: &EngineBuildContext) -> Box<dyn EnginePlugin> {
+    Box::new(StrataEngine::new())
+}
+
+/// Strata 引擎的静态注册入口（唯一由框架读取的符号）。
+pub static REGISTRATION: EngineRegistration = EngineRegistration {
+    engine: InferenceEngine::Strata,
+    factory: register,
+};
 
 impl StrataEngine {
     /// 构造。
@@ -137,6 +148,49 @@ impl EnginePlugin for StrataEngine {
         }
     }
 
+    /// Strata 就绪预算覆写：qwen4-35b-a3b 首启需全量校验 37GB、T2 预处理
+    /// 以及分层加载（实测 ~7min），基类按字节估算只给 180s 会误杀。
+    /// 主分片 ≥20GB 给 1800s（30min），就绪即返回不拖慢正常部署；
+    /// 其它家族沿用基类分档（小 60s / 中 300s）。
+    fn ready_budget_secs(&self, model_size_bytes: u64) -> u64 {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        if model_size_bytes >= 20 * GIB {
+            1800
+        } else {
+            // 基类默认分档（20B 以下 60s，20-100B 180s，100B+ 300s）
+            let est_params_b = (model_size_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) * 4.0;
+            if est_params_b > 100.0 {
+                300
+            } else if est_params_b >= 20.0 {
+                180
+            } else {
+                60
+            }
+        }
+    }
+
+    /// 大权重就绪检查按 30s 切片轮询并向进度通道报进度，避免
+    /// 全量校验 + T2 预处理 + 分层加载（实测 ~7min）期间界面静默。
+    /// 小模型沿用框架默认单次调用（返回 0）。
+    fn health_poll_slice_secs(&self, model_size_bytes: u64) -> u64 {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        if model_size_bytes >= 20 * GIB {
+            30
+        } else {
+            0
+        }
+    }
+
+    /// 进度文案由引擎给出（Strata 生命周期专属），框架不拼装。
+    fn health_poll_hint(&self, model_size_bytes: u64) -> String {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        if model_size_bytes >= 20 * GIB {
+            "Strata 全量校验权重 + T2 预处理 + 分层加载中".to_string()
+        } else {
+            "Strata 引擎启动 / 模型加载中".to_string()
+        }
+    }
+
     /// Strata 就绪探测：HTTP + API Key（不支持 TLS）。
     /// Strata 以 `--access local` 启动，不支持 TLS，必须走 http。
     /// API Key 通过 `--api-key-env` 注入环境变量，探测时通过
@@ -155,11 +209,13 @@ impl EnginePlugin for StrataEngine {
         let url = format!("{}://{}:{}{}", scheme, bind_host, port, caps.health_path);
         // 构造完整的 curl 探测命令模板
         let bearer_flag = api_key
-            .map(|k| format!(" -H 'Authorization: Bearer {}'", k))
+            .map(|k| format!("-H 'Authorization: Bearer {}'", k))
             .unwrap_or_default();
+        // 统一 platform curl 前缀（含 --max-redirs 0，防 Bearer 头随跳转泄露）。
         let command_template = format!(
-            "curl -fsS --max-time 3{} {} >/dev/null 2>&1 && echo ready || echo not_ready",
-            bearer_flag, url
+            "{} {} >/dev/null 2>&1 && echo ready || echo not_ready",
+            mangosteen_platform::curl::shell_prefix(&[bearer_flag.as_str()], 3),
+            url
         );
         // 本地隧道健康检查 URL：固定回环 127.0.0.1，http（Strata 不支持 TLS）。
         let local_url = format!("http://127.0.0.1:{}{}", port, caps.health_path);
@@ -248,6 +304,61 @@ impl EnginePlugin for StrataEngine {
         Ok(Some(bin))
     }
 
+    /// 下载所有权：qwen4 家族由 Strata 自己按 `--family/--model` 下载并完成
+    /// T2 预处理（split / iq_pack / profile），框架不得预下载同一份 37GB 权重。
+    /// 其他家族沿用框架 manifest 下载（--model-path 复用已下载文件）。
+    fn model_provisioning(&self, extra_args: &[String]) -> ModelProvisioning {
+        if is_qwen4_family(extra_args) {
+            ModelProvisioning::EngineManaged
+        } else {
+            ModelProvisioning::Framework
+        }
+    }
+
+    /// 引擎自管的存储布局清理：历史部署把 qwen4 权重下到
+    /// `models/qwen4-35b-a3b/<QUANT>/`，strata 0.2.28 改为平铺布局；
+    /// 残留子目录会占用几十 GB 并可能被误识别。仅清理 quant 形态子目录
+    /// 与 `.part` 残片，保留平铺文件。清理失败不阻断部署（与原行为一致）。
+    fn prepare_engine_managed_model(
+        &self,
+        target: &SshTarget,
+        workdir: &str,
+        extra_args: &[String],
+    ) -> MnResult<()> {
+        if !is_qwen4_family(extra_args) {
+            return Ok(());
+        }
+        let wd = workdir.trim_end_matches('/');
+        let cleanup = format!(
+            "D='{wd}/models/qwen4-35b-a3b'; \
+             if [ -d \"$D\" ]; then \
+               for sub in \"$D\"/*/; do \
+                 [ -d \"$sub\" ] || continue; \
+                 n=$(basename \"$sub\"); \
+                 case \"$n\" in UD-*|IQ*|Q[0-9]*|BF16|F16) \
+                   echo \"[strata-cleanup] 删除旧 quant 子目录: $sub\"; \
+                   rm -rf \"$sub\"; \
+                 ;; \
+                 esac; \
+               done; \
+             fi; \
+             rm -f \"$D\"/*.part 2>/dev/null || true; \
+             echo cleaned"
+        );
+        match remote::ssh_exec(target, &cleanup, 30) {
+            Ok(out) => {
+                for line in out.lines().filter(|l| l.contains("[strata-cleanup]")) {
+                    eprintln!("{line}");
+                }
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("[strata-cleanup] 清理旧 quant 子目录失败（不阻断部署）：{e}");
+                Ok(())
+            }
+        }
+    }
+
     /// 远端拉起：`strata launch --family ... --model ... --yes --no-tui`。
     ///
     /// 密钥注入：`API_KEY` 环境变量（Strata 官方形态），
@@ -291,6 +402,14 @@ impl EnginePlugin for StrataEngine {
             .filter(|k| !k.trim().is_empty())
             .map(|k| format!("STRATA_API_KEY={}", shell_quote(k)))
             .unwrap_or_default();
+        // 幂等检查用的密钥字面量（脚本内 curl 需要；空则传空串）。
+        // Strata 开 API key 后无凭证请求 401，curl -f 视为失败会把正在
+        // 服务的实例误判未运行而 pkill 重启，白白重载模型 7 分钟。
+        let api_key_literal = launch
+            .api_key
+            .as_deref()
+            .map(shell_quote)
+            .unwrap_or_else(|| "''".to_string());
         let log = format!("{wd}/strata.log");
         let pid = format!("{wd}/strata.pid");
         // 优先用 workdir 内的 strata（ensure_engine 安装点），回落 PATH
@@ -351,8 +470,12 @@ impl EnginePlugin for StrataEngine {
              [ -x \"$BIN\" ] || BIN=strata\n\
              LOG={log}\n\
              PID={pid}\n\
-             # 幂等：已在 8080 提供服务则跳过\n\
-             if curl -fsS --max-time 3 http://127.0.0.1:{port}/v1/models >/dev/null 2>&1; then\n\
+             API_KEY={api_key_literal}\n\
+             # 幂等：已在 {port} 提供服务则跳过（必须带 Authorization，\n\
+             # 否则开 key 后 401 被 curl -f 判失败，误重启重载模型）\n\
+             if curl -s --max-time 3 -o /dev/null -w '%{{http_code}}' \n\
+                  -H \"Authorization: Bearer $API_KEY\" \n\
+                  http://127.0.0.1:{port}/v1/models 2>/dev/null | grep -q '^[23]'; then\n\
                echo 'strata 已在运行，跳过启动'\n\
                exit 0\n\
              fi\n\
@@ -473,15 +596,22 @@ impl EnginePlugin for StrataEngine {
             ),
             60,
         );
-        // 兜底：按 pid 文件 + 进程名清理（strata.pid 由启动脚本写入）
+        // 兜底：按 pid 文件 + 进程名清理（strata.pid 由启动脚本写入）。
+        // 扩大匹配面以覆盖**手动 launch 残留**（setsid nohup 拉起、无 pid 文件）：
+        // strata launch / strata-bin/strata / strata_control.runtime / serve.server
+        // 以及绑在 workdir 下的 strata 进程。排除 SSH 命令自身（$$/$PPID）避免自杀。
         let script = format!(
-            "PIDS=''; \
+            "SELF=$$; PP=$PPID; PIDS=''; \
              if [ -f {wd}/strata.pid ]; then P=$(cat {wd}/strata.pid 2>/dev/null); \
                if [ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null; then PIDS=\"$PIDS $P\"; fi; fi; \
-             for pid in $(pgrep -f 'strata.*launch' 2>/dev/null); do PIDS=\"$PIDS $pid\"; done; \
-             for pid in $(pgrep -f 'strata_control.runtime' 2>/dev/null); do PIDS=\"$PIDS $pid\"; done; \
-             PIDS=$(printf '%s\\n' $PIDS | sort -u); \
+             for pat in 'strata.*launch' 'strata_control.runtime' 'serve.server' 'strata-bin/strata' '{wd}/strata'; do \
+               for pid in $(pgrep -f \"$pat\" 2>/dev/null); do \
+                 if [ \"$pid\" != \"$SELF\" ] && [ \"$pid\" != \"$PP\" ]; then PIDS=\"$PIDS $pid\"; fi; \
+               done; \
+             done; \
+             PIDS=$(printf '%s\\n' $PIDS | grep -v -x \"$SELF\" | grep -v -x \"$PP\" | sort -u); \
              if [ -z \"$PIDS\" ]; then echo stopped; exit 0; fi; \
+             echo \"stopping strata pids:$PIDS\"; \
              kill -TERM $PIDS 2>/dev/null || true; sleep 3; \
              kill -KILL $PIDS 2>/dev/null || true; sleep 1; \
              STILL=''; for P in $PIDS; do if kill -0 \"$P\" 2>/dev/null; then STILL=\"$STILL $P\"; fi; done; \
@@ -552,6 +682,12 @@ impl EnginePlugin for StrataEngine {
             .and_then(|i| extra_args.get(i + 1))
             .map(|s| s.to_lowercase())
             .unwrap_or_else(|| "default".to_string());
+        // Strata 0.2.28 的 qwen4 GGUF 构建把模型文件平铺在
+        // {data_dir}/models/qwen4-35b-a3b/（无 quant 子目录），从该目录
+        // 直接识别 shard + mmproj。其他家族保持 models/<family>/<quant>。
+        if family.starts_with("qwen4") {
+            return format!("{wd}/models/qwen4-35b-a3b");
+        }
         format!("{wd}/models/{family}/{quant}")
     }
 
@@ -569,6 +705,16 @@ impl EnginePlugin for StrataEngine {
     /// 会加 `custom-` 前缀与规范化（实测 `qwen3.8-flash-next-custom-qwen3-8-flash-next-125b`），
     /// 上游实名与网关 alias 的映射由网关侧动态探测 /v1/models 重写完成。
     fn adapt_launch_args(&self, args: &mut Vec<String>, model_path: &str, _alias: Option<&str>) {
+        // qwen4exp 专用路径：Strata 0.2.28 的 GGUF 构建（family qwen4-35b-a3b）
+        // 需要 --family + --model 同时存在才能识别量化档位（UD-Q4_K_XL 等）。
+        // 四个产物（trunk40 / pack / shard2-PLE / expert-profile）由 Strata install
+        // 流程在 --data-dir 目录下自动生成，没有 --model-path 语义。
+        // 因此 qwen4 分支不做任何适配（no-op）：保留 --family/--model，让 Strata
+        // 通过 --data-dir 发现已下载文件或按名下载，避免移除 --model 导致
+        // Strata 无法识别量化档位而回退到默认模型（coder-IQ1_M）。
+        if is_qwen4_family(args) {
+            return;
+        }
         // --model-path 必须优先于 --family/--model（Strata 同时收到两者时
         // 会走名字下载路径，忽略 --model-path，重新下载 23.8GB）。
         // 2026-11-23 用户裁决：无论 --model-path 是否已存在，都必须移除
@@ -633,6 +779,19 @@ impl EnginePlugin for StrataEngine {
     }
 }
 
+/// 判断一组 Strata 启动参数是否属于 qwen4 家族（family 值以 "qwen4" 开头，
+/// 大小写不敏感）。**模块私有**：家族差异只在 Strata 插件内部消化，
+/// 编排层不得调用（军规二）。qwen4 的 GGUF 构建平铺在
+/// models/qwen4-35b-a3b/（无 quant 子目录），且 adapt_launch_args 必须
+/// no-op（保留 --family/--model）。
+fn is_qwen4_family(args: &[String]) -> bool {
+    args.iter()
+        .position(|a| a == "--family")
+        .and_then(|i| args.get(i + 1))
+        .map(|v| v.to_lowercase().starts_with("qwen4"))
+        .unwrap_or(false)
+}
+
 /// 最小 shell 单引号转义（防注入）。
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -642,7 +801,6 @@ fn shell_quote(s: &str) -> String {
 pub fn strata_api_key_env(key: &str) -> (String, String) {
     ("API_KEY".to_string(), key.to_string())
 }
-
 /// Strata 密钥模式断言（编译期文档）：Env。
 pub const STRATA_KEY_MODE: ApiKeyMode = ApiKeyMode::Env;
 
@@ -790,5 +948,129 @@ mod tests {
         assert_eq!(caps.default_port, 8080);
         assert!(!caps.supports_tls, "Strata 不支持 TLS（依赖 SSH 隧道）");
         assert_eq!(caps.pid_name, "strata");
+    }
+
+    /* ---- qwen4-35b-a3b 家族回归守护 ---- */
+
+    #[test]
+    fn qwen4_family_detection() {
+        assert!(is_qwen4_family(&[
+            "--family".into(),
+            "qwen4-35b-a3b".into()
+        ]));
+        assert!(is_qwen4_family(&["--family".into(), "QWEN4".into()]));
+        assert!(!is_qwen4_family(&["--family".into(), "qwen".into()]));
+        assert!(!is_qwen4_family(&["--family".into(), "qwen35moe".into()]));
+        assert!(!is_qwen4_family(&["--model".into(), "ud-q4_k_xl".into()]));
+        assert!(!is_qwen4_family(&["--family".into()]));
+        assert!(!is_qwen4_family(&[]));
+    }
+
+    /// qwen4 分支 adapt_launch_args 必须 no-op：保留 --family/--model，
+    /// 不注入 --model-path（移除 --model 会导致 strata 回退默认模型 coder-IQ1_M）。
+    #[test]
+    fn adapt_launch_args_qwen4_keeps_family_and_model() {
+        let e = StrataEngine::new();
+        let mut args = vec![
+            "--family".into(),
+            "qwen4-35b-a3b".into(),
+            "--model".into(),
+            "ud-q4_k_xl".into(),
+            "--context".into(),
+            "65536".into(),
+        ];
+        let before = args.clone();
+        e.adapt_launch_args(
+            &mut args,
+            "/home/deploy/mangosteen/models/qwen4-35b-a3b/x.gguf",
+            None,
+        );
+        assert_eq!(args, before, "qwen4 分支必须 no-op");
+        assert!(!args.iter().any(|a| a == "--model-path"));
+    }
+
+    /// qwen4 健康检查预算：主分片 ≥20GB → 1800s（覆盖校验+预处理+加载）。
+    #[test]
+    fn qwen4_ready_budget_is_generous() {
+        let e = StrataEngine::new();
+        let gib = 1024u64 * 1024 * 1024;
+        assert_eq!(e.ready_budget_secs(24 * gib), 1800);
+        // 小模型保持基类分档
+        assert_eq!(e.ready_budget_secs(gib), 60);
+    }
+
+    /// qwen4 落盘布局：models/qwen4-35b-a3b（平铺，无 quant 子目录）。
+    #[test]
+    fn model_download_dir_qwen4_layout() {
+        let e = StrataEngine::new();
+        let dir = e.model_download_dir(
+            "/home/deploy/mangosteen",
+            &[
+                "--family".into(),
+                "qwen4-35b-a3b".into(),
+                "--model".into(),
+                "ud-q4_k_xl".into(),
+            ],
+        );
+        assert_eq!(dir, "/home/deploy/mangosteen/models/qwen4-35b-a3b");
+    }
+
+    /// 非 qwen4 家族保持原 models/<family>/<quant> 布局（回归守护，不影响已有模型）。
+    #[test]
+    fn model_download_dir_non_qwen4_layout() {
+        let e = StrataEngine::new();
+        let dir = e.model_download_dir(
+            "/home/deploy/mangosteen",
+            &[
+                "--family".into(),
+                "qwen".into(),
+                "--model".into(),
+                "iq3_s".into(),
+            ],
+        );
+        assert_eq!(dir, "/home/deploy/mangosteen/models/qwen/iq3_s");
+    }
+
+    /// 下载所有权下沉到插件：qwen4 → EngineManaged，其它家族 → Framework。
+    /// 编排层不再需要知道 qwen4 的存在（军规二）。
+    #[test]
+    fn qwen4_model_provisioning_is_engine_managed() {
+        let e = StrataEngine::new();
+        assert_eq!(
+            e.model_provisioning(&["--family".into(), "qwen4-35b-a3b".into()]),
+            ModelProvisioning::EngineManaged
+        );
+        assert_eq!(
+            e.model_provisioning(&["--family".into(), "qwen35moe".into()]),
+            ModelProvisioning::Framework
+        );
+        // 大小写不敏感
+        assert_eq!(
+            e.model_provisioning(&["--family".into(), "QWEN4-X".into()]),
+            ModelProvisioning::EngineManaged
+        );
+    }
+
+    /// 就绪轮询切片与提示文案由插件提供，框架只负责按片调度。
+    #[test]
+    fn qwen4_health_poll_slice_and_hint_are_plugin_owned() {
+        let e = StrataEngine::new();
+        let gib = 1024u64 * 1024 * 1024;
+        assert_eq!(e.health_poll_slice_secs(24 * gib), 30);
+        assert!(e.health_poll_hint(24 * gib).contains("Strata"));
+        // 小模型不切片：框架保持原单次调用行为
+        assert_eq!(e.health_poll_slice_secs(gib), 0);
+    }
+
+    /// 其它引擎插件保持默认行为（下载由框架、就绪单次调用），
+    /// 证明框架扩展能力没有改变已有模型的行为。
+    #[test]
+    fn other_plugins_keep_default_provisioning_and_polling() {
+        let llama = crate::llama_cpp::LlamaCppEngine::default();
+        assert_eq!(llama.model_provisioning(&[]), ModelProvisioning::Framework);
+        assert_eq!(llama.health_poll_slice_secs(24 * 1024 * 1024 * 1024), 0);
+        let vllm = crate::vllm::VllmEngine::new();
+        assert_eq!(vllm.model_provisioning(&[]), ModelProvisioning::Framework);
+        assert_eq!(vllm.health_poll_slice_secs(24 * 1024 * 1024 * 1024), 0);
     }
 }

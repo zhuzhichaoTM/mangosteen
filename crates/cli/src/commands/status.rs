@@ -49,7 +49,7 @@ pub fn run(args: Args) -> MnResult<i32> {
                 "run_status": r.run_status.as_str(),
                 "port": r.plan.local_access_port(),
                 "remote_port": r.plan.cloud.as_ref().map(|c| c.engine_port),
-                "ready": r.run_status == mangosteen_base::state::RunStatus::Active,
+                "ready": r.run_status == mangosteen_core::state::RunStatus::Active,
             })).collect::<Vec<_>>(),
         });
         println!(
@@ -99,7 +99,7 @@ pub fn run(args: Args) -> MnResult<i32> {
 /// 打印全部部署表（包含 active 和非 active 部署）。
 fn print_all_deployments(
     active: &[mangosteen_gateway::ActiveDeployment],
-    all_records: &[mangosteen_base::state::DeploymentRecord],
+    all_records: &[mangosteen_core::state::DeploymentRecord],
 ) {
     if all_records.is_empty() {
         println!("  {}", output::dim("当前没有部署记录"));
@@ -150,13 +150,13 @@ fn print_all_deployments(
     }
 
     // 再显示非 active 部署（已停止/失败/销毁等）
-    let inactive: Vec<&mangosteen_base::state::DeploymentRecord> = all_records
+    let inactive: Vec<&mangosteen_core::state::DeploymentRecord> = all_records
         .iter()
         .filter(|r| {
             !matches!(
                 r.status,
-                mangosteen_base::state::DeploymentStatus::Provisioning
-                    | mangosteen_base::state::DeploymentStatus::Ready
+                mangosteen_core::state::DeploymentStatus::Provisioning
+                    | mangosteen_core::state::DeploymentStatus::Ready
             )
         })
         .collect();
@@ -193,7 +193,7 @@ fn print_all_deployments(
                         .map(|p| p.to_string())
                         .unwrap_or_else(|| "-".into()),
                     api_key_full,
-                    if r.run_status == mangosteen_base::state::RunStatus::Active {
+                    if r.run_status == mangosteen_core::state::RunStatus::Active {
                         "就绪".to_string()
                     } else {
                         "未就绪".to_string()

@@ -17,7 +17,9 @@
 //!    `providers.<name>.profile` 写入端点、认证方式、字段映射与状态映射，
 //!    由 [`super::rest::RestDriver`] 直接执行。
 //! 2. **代码路径（协议特殊时）**：像 `compshare` 那样新增一个
-//!    `impl ProviderDriver`，并在 [`crate::registry`] 注册。
+//!    `impl ProviderDriver`、导出 `pub static REGISTRATION`，并在
+//!    [`crate::registry::BUILTIN_PROVIDER_REGISTRATIONS`] 清单加一行。
+//!    框架构建逻辑与上层代码零改动。
 //!
 //! 核对完成的内置模板由这里返回，`registry` 与上层无需改动。
 

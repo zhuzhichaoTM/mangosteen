@@ -14,22 +14,22 @@
 //!
 //! | 模块 | 职责 |
 //! |------|------|
-//! | [`paths`] | 配置目录、模型目录、缓存目录的跨平台解析 |
+//! | [`paths`] | 配置目录/模型目录/缓存目录解析（re-export 自 base） |
 //! | [`hardware`] | CPU / 内存 / GPU 采集（`nvidia-smi`、`system_profiler`、`/proc`、`WMI`） |
 //! | [`process`] | 子进程拉起、健康探测、优雅终止 |
-//! | [`fs`] | 文件权限、符号链接、原子写 |
+//! | [`fs`] | 文件权限、符号链接、原子写（re-export 自 base） |
+//! | [`curl`] | curl 命令行统一参数（禁重定向防 Bearer 头泄露、超时、绕代理） |
 //! | [`resmon`] | 实时资源采样（CPU 占用率、可用内存、进程 RSS） |
-//! | [`docconv`] | 富文档转换命令选择（各平台工具差异收敛点） |
+//! | [`remote`] | SSH/远端执行底座（`SshTarget`/`ssh_exec`/远端文件与 GPU 检查/远端 HTTP 探测/下载脚本；2026-12-07 自 engine::remote 下沉） |
 //! | [`ssh`] | SSH 客户端适配：askpass 脚本、可执行名、`/dev/null` 等价物 |
-//! | [`json_store`] | 通用 JSON 单文件存储：原子写 + 私有权限 + 可选备份 |
 
-pub mod docconv;
+pub mod curl;
 pub mod fs;
 pub mod hardware;
-pub mod json_store;
+pub mod hardware_profile;
 pub mod paths;
-pub mod privacy;
 pub mod process;
+pub mod remote;
 pub mod resmon;
 pub mod ssh;
 

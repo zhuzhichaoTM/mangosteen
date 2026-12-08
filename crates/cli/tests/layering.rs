@@ -156,6 +156,106 @@ fn strip_comments_and_strings(src: &str) -> String {
     out
 }
 
+/// 只剥注释、**保留字符串字面量**：用于检查代码里硬编码的家族名/量化名。
+/// 与 `strip_comments_and_strings` 的区别是 state=3 时保留原文，
+/// 否则注释里解释历史模型名的文字会误报。
+fn strip_comments_keep_strings(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    let mut state = 0u8; // 0=code 1=line comment 2=block comment 3=string
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied().unwrap_or('\0');
+        match state {
+            0 => {
+                if c == '/' && next == '/' {
+                    state = 1;
+                    i += 2;
+                    continue;
+                }
+                if c == '/' && next == '*' {
+                    state = 2;
+                    i += 2;
+                    continue;
+                }
+                if c == '"' {
+                    state = 3;
+                }
+                out.push(c);
+                i += 1;
+            }
+            1 => {
+                if c == '\n' {
+                    state = 0;
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            2 => {
+                if c == '*' && next == '/' {
+                    state = 0;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            3 => {
+                out.push(c);
+                if c == '\\' {
+                    if let Some(n) = chars.get(i + 1) {
+                        out.push(*n);
+                    }
+                    i += 2;
+                    continue;
+                }
+                if c == '"' {
+                    state = 0;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// 剥离 `#[cfg(test)] mod tests { ... }` 测试模块（平衡括号）。
+///
+/// 军规四裁决（REFACTOR-RESPONSIBILITY §2.4）：生产代码的平台分支才算
+/// 违规，测试模块内的 `cfg(unix)` 不算。C2 扫描前先剥离测试模块。
+fn strip_test_modules(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(pos) = rest.find("#[cfg(test)]") {
+        // 只处理紧跟 `mod` 的（属性后允许换行/空白）
+        let after = rest[pos + "#[cfg(test)]".len()..].trim_start();
+        if !after.starts_with("mod") {
+            out.push_str(&rest[..pos + "#[cfg(test)]".len()]);
+            rest = &rest[pos + "#[cfg(test)]".len()..];
+            continue;
+        }
+        out.push_str(&rest[..pos]);
+        // 找到 mod 体起点 `{`，做平衡括号匹配
+        let brace = rest[pos..].find('{').expect("cfg(test) mod must have body");
+        let body_start = pos + brace + 1;
+        let mut depth = 1usize;
+        let bytes = rest.as_bytes();
+        let mut i = body_start;
+        while i < bytes.len() && depth > 0 {
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        rest = &rest[i..];
+    }
+    out.push_str(rest);
+    out
+}
+
 // ============================================================ C1
 
 #[test]
@@ -229,6 +329,7 @@ fn c1_cli_does_not_talk_to_vendors_directly() {
 #[test]
 fn c2_core_has_no_platform_branches() {
     for (path, src) in crate_sources("mangosteen-core") {
+        let src = strip_test_modules(&src);
         let code = strip_comments_and_strings(&src);
         for pat in [
             "cfg(target_os",
@@ -267,12 +368,20 @@ fn c2_gateway_has_no_platform_branches() {
 
 #[test]
 fn c2_base_has_no_platform_branches() {
+    // 2026-12-07 core/base 语义归位（方案 R）：base 下沉了 fs/paths/docconv
+    // 三个 OS 触点，`cfg` 允许出现在这三个文件（军规四白名单同步扩展）。
+    let allowed_files = ["fs.rs", "paths.rs", "docconv.rs"];
     for (path, src) in crate_sources("mangosteen-base") {
+        let name = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
+        if allowed_files.contains(&name) {
+            continue;
+        }
+        let src = strip_test_modules(&src);
         let code = strip_comments_and_strings(&src);
         for pat in ["cfg(target_os", "cfg!(target_os"] {
             assert!(
                 !code.contains(pat),
-                "C2 违反：{} 出现平台分支 `{pat}`",
+                "C2 违反：{} 出现平台分支 `{pat}`（base 中仅 fs/paths/docconv 允许）",
                 path.display()
             );
         }
@@ -280,17 +389,16 @@ fn c2_base_has_no_platform_branches() {
 }
 
 #[test]
-fn c2_core_does_not_depend_on_platform() {
+fn c2_core_no_direct_syscall_deps() {
+    // 2026-12-07 core/base 语义归位：core 依赖 base + platform 是新架构的
+    // 合法方向（core::hardware re-export platform 采集类型），但 core 仍
+    // **不得直接依赖** libc / windows-sys——syscall 差异只允许收敛在
+    // base::fs 与 platform。
     let manifest = crate_manifest("mangosteen-core");
-    assert!(
-        !manifest.contains("mangosteen-platform"),
-        "C2 违反：core 不得依赖平台适配层（会造成反向依赖）"
-    );
-    // core 也不应直接依赖 libc / windows-sys
-    assert!(!manifest.contains("libc"), "core 不得依赖 libc");
+    assert!(!manifest.contains("libc"), "core 不得直接依赖 libc");
     assert!(
         !manifest.contains("windows-sys"),
-        "core 不得依赖 windows-sys"
+        "core 不得直接依赖 windows-sys"
     );
 }
 
@@ -312,12 +420,38 @@ fn c2_platform_code_is_centralized() {
     ] {
         assert!(!allowed.contains(crate_name));
         for (path, src) in crate_sources(crate_name) {
+            // base 下沉的 OS 触点白名单（方案 R）：fs/paths/docconv。
+            let name = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
+            if crate_name == "mangosteen-base"
+                && ["fs.rs", "paths.rs", "docconv.rs"].contains(&name)
+            {
+                continue;
+            }
+            // 测试模块允许用 cfg(unix) 造平台专属夹具；只扫生产代码。
+            let src = strip_test_modules(&src);
             let code = strip_comments_and_strings(&src);
-            assert!(
-                !code.contains("libc::") && !code.contains("windows_sys::"),
-                "C2 违反：{} 直接调用平台 API。应改为调用 mangosteen-platform。",
-                path.display()
-            );
+            // 2026-12-07 评审补齐：旧检查只扫 libc::/windows_sys::，
+            // 漏掉了 cfg(unix) + std::os::unix::fs::PermissionsExt 这类
+            // 「不用 libc 但仍然跨平台分叉」的写法（provider 曾因此违规）。
+            for pat in [
+                "libc::",
+                "windows_sys::",
+                "cfg(target_os",
+                "cfg!(target_os",
+                "cfg(unix)",
+                "cfg(windows)",
+                "std::os::unix",
+                "std::os::windows",
+                "PermissionsExt",
+                "from_mode(",
+            ] {
+                assert!(
+                    !code.contains(pat),
+                    "C2 违反：{} 出现平台分支/API `{pat}`。\n\
+                     平台差异必须收敛到 mangosteen-base::fs / mangosteen-platform。",
+                    path.display()
+                );
+            }
         }
     }
 }
@@ -372,9 +506,81 @@ fn c3_engine_differences_are_pluginized() {
         .map(|(_, s)| strip_comments_and_strings(&s))
         .collect();
     assert!(
-        orch.contains("engines_registry.get("),
-        "C3 违反：编排层未通过注册表取引擎插件"
+        orch.contains("engines_registry.get(") || orch.contains("engines_registry.by_name("),
+        "C3 违反：编排层未通过注册表按引擎名取插件"
     );
+}
+
+/// C3 加固（2026-12-07 新军规十一）：编排层不得出现引擎/模型家族特化。
+///
+/// 背景：仅扫 `InferenceEngine::` 字面量挡不住这类写法——
+/// `if is_qwen4_family(&plan.engine.extra_args) { ... }` 通过调用引擎
+/// 专属函数实现了同样的特化，却完全绕过了旧检查。本检查堵住该缺口：
+/// 1. 编排/网关不得直接引用远端引擎插件模块（差异必须走 EngineRegistry
+///    或 EnginePlugin 通用钩子）；
+/// 2. 源码不得硬编码具体模型家族/量化名（配置页除外）；
+/// 3. 框架必须提供可扩展的通用钩子，差异有处可去。
+#[test]
+fn c3_orchestration_has_no_engine_family_specialization() {
+    for crate_name in ["mangosteen-orchestration", "mangosteen-gateway"] {
+        for (path, src) in crate_sources(crate_name) {
+            // 设置页下拉项属于配置序列化，不是执行分支（与 C3 既有豁免一致）
+            if path
+                .file_name()
+                .map(|f| f == "settings.rs")
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let code = strip_comments_and_strings(&src);
+            // 远端引擎插件模块必须经注册表/插件接口访问，不得直接按名调用。
+            // （本地 LlamaCppEngine 是历史依赖注入字段，由军规三重构跟踪，
+            //  不在本条禁令范围。）
+            for forbidden in [
+                "mangosteen_engine::strata::",
+                "mangosteen_engine::vllm::",
+                "engine::strata::",
+                "engine::vllm::",
+            ] {
+                assert!(
+                    !code.contains(forbidden),
+                    "新军规十一违反：{} 直接引用引擎专属模块 `{forbidden}`。\
+                     差异必须收敛到 EnginePlugin 实现。",
+                    path.display()
+                );
+            }
+            // 家族名/量化名属于引擎插件的私有知识；出现在编排层即是特化。
+            let lower = strip_comments_keep_strings(&src).to_lowercase();
+            for literal in ["qwen4", "ud-q4_k_", "coder-iq1", "qwen35moe"] {
+                assert!(
+                    !lower.contains(literal),
+                    "新军规十一违反：{} 硬编码模型家族/量化名 `{literal}`。\
+                     编排层只处理通用部署语义。",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    // 差异必须有「可去之处」：框架扩展能力不能被删掉。
+    let plugin_src = crate_sources("mangosteen-engine")
+        .into_iter()
+        .find(|(p, _)| p.file_name().map(|f| f == "plugin.rs").unwrap_or(false))
+        .map(|(_, s)| s)
+        .expect("plugin.rs 必须存在");
+    let code = strip_comments_and_strings(&plugin_src);
+    for need in [
+        "fn model_provisioning",
+        "fn prepare_engine_managed_model",
+        "fn health_poll_slice_secs",
+        "fn health_poll_hint",
+    ] {
+        assert!(
+            code.contains(need),
+            "新军规十一违反：EnginePlugin 缺少通用扩展能力 `{need}`。\
+             引擎差异必须在插件内表达，不能上浮到编排层。"
+        );
+    }
 }
 
 /// 引擎插件抽象必须存在，且内置清单只有一处。
@@ -430,29 +636,55 @@ fn c3_unimplemented_engines_are_absent_from_registry() {
     // 这条是行为契约，实现在 local crate 的单测里（plugin::tests），
     // 这里做源码级确认：内置注册只登记已实现的引擎。
     // 2026-11-23 用户裁决：Ollama 移除。
-    // 2026-12-07：vLLM 插件接入（Qwen4-35B-A3B-FP8），当前登记
-    // llama.cpp + Strata + vLLM 三个。
+    // 2026-12-07：当前内置登记 llama.cpp + Strata + vLLM 三个（vLLM 已实现
+    // EnginePlugin，FP8 路径走插件）。
     let src = crate_sources("mangosteen-engine")
         .into_iter()
         .find(|(p, _)| p.file_name().map(|f| f == "plugin.rs").unwrap_or(false))
         .map(|(_, s)| s)
         .expect("plugin.rs 必须存在");
     let code = strip_comments_and_strings(&src);
-    let i = code.find("pub fn with_builtin").expect("with_builtin");
+    // 2026-12-07：内置清单改为静态注册项清单，各插件导出自己的 REGISTRATION。
+    let i = code
+        .find("pub static BUILTIN_REGISTRATIONS")
+        .expect("BUILTIN_REGISTRATIONS");
     let seg = &code[i..];
-    let end = seg.find("\n    }").unwrap_or(seg.len());
+    let end = seg.find(';').unwrap_or(seg.len());
     let body = &seg[..end];
-    // 只允许 register 已实现的引擎（llama.cpp + Strata + vLLM）
-    let registers = body.matches(".register(").count();
+    // 只允许登记已实现的引擎（llama.cpp + Strata + vLLM）
+    let registrations = body.matches("::REGISTRATION").count();
     assert_eq!(
-        registers, 3,
-        "内置注册应只登记已实现的引擎（llama.cpp + Strata + vLLM），实际 {registers} 次"
+        registrations, 3,
+        "内置注册应只登记已实现的引擎（llama.cpp + Strata + vLLM），实际 {registrations} 项"
     );
     // Ollama 已删除（2026-11-23 用户裁决）
     assert!(
         !body.contains("Ollama"),
-        "Ollama 已从内置注册移除，with_builtin 不应再引用"
+        "Ollama 已从内置注册移除，静态清单不应再引用"
     );
+}
+
+/// 引擎静态注册原则：上层只认框架类型与推理名称，不认具体引擎 struct。
+///
+/// 旧写法 `use mangosteen_engine::LlamaCppEngine` 让网关/编排层与某个
+/// 引擎强耦合；新增框架就要改上层装配代码。现在各插件导出 `REGISTRATION`，
+/// 框架按名称实例化，上层只持有 `EngineBuildContext` / `EngineRegistry`。
+#[test]
+fn c3_no_concrete_engine_types_outside_engine() {
+    for crate_name in ["mangosteen-orchestration", "mangosteen-gateway"] {
+        for (path, src) in crate_sources(crate_name) {
+            let src = strip_test_modules(&src);
+            let code = strip_comments_and_strings(&src);
+            for concrete in ["LlamaCppEngine", "StrataEngine", "VllmEngine"] {
+                assert!(
+                    !code.contains(concrete),
+                    "C3 违反：{} 直接引用具体引擎类型 `{concrete}`。\n\
+                     请通过 EngineRegistry::by_name（推理名称）或静态 REGISTRATION 选择插件。",
+                    path.display()
+                );
+            }
+        }
+    }
 }
 
 /// C7：云供应商层只负责节点供应，不得持有模型下载/引擎启停逻辑。
@@ -474,10 +706,23 @@ fn c7_provider_does_not_run_models() {
             assert!(
                 !code.contains(pat),
                 "C7 违反：{} 定义了 `{pat}`。\
-                 模型/引擎执行属于 device，provider 只负责创建与连接节点。",
+                 模型/引擎执行属于 engine::node（2026-12-07 归位后），\
+                 provider 只负责节点供给与连接。",
                 path.display()
             );
         }
+        // 加固（2026-12-07 provider/engine 职责归位）：provider 源码不得
+        // 引用 engine crate——两 crate 平级，引擎执行一律经 orchestration
+        // 的编排接缝（engine_ops）串联；provider 引导链的引擎预下载走
+        // OrchestratorConfig::engine_pre_download 钩子（编排层注入）。
+        assert!(
+            !code.contains("mangosteen_engine::"),
+            "C7 违反：{} 引用了 mangosteen_engine::。\
+             provider 与 engine 平级互不依赖（军规五），\
+             引擎执行请走 mangosteen_engine::node（在 orchestration 层调用）\
+             或 OrchestratorConfig::engine_pre_download 钩子。",
+            path.display()
+        );
     }
 }
 
@@ -500,6 +745,96 @@ fn c7_engine_plugin_is_the_only_runtime_contract() {
         !code.contains("pub trait DeviceRuntime"),
         "C7 违反：DeviceRuntime 已废弃，不得再存在"
     );
+}
+
+/// C7c：云厂商静态注册与引擎同构——框架管理代码对厂商零感知。
+///
+/// 新增云厂商 = 实现 ProviderDriver + 导出 REGISTRATION + 清单加一行；
+/// `registry.rs` 的构建逻辑、网关、编排器、CLI 都不出现厂商分支。
+#[test]
+fn c7_provider_registry_is_vendor_agnostic() {
+    let registry = crate_sources("mangosteen-provider")
+        .into_iter()
+        .find(|(p, _)| p.file_name().map(|f| f == "registry.rs").unwrap_or(false))
+        .map(|(_, s)| s)
+        .expect("provider/registry.rs must exist");
+    // 测试夹具允许出现厂商名（要构造具体配置）；只扫描生产代码段。
+    let prod_end = registry.find("#[cfg(test)]").unwrap_or(registry.len());
+    let code = strip_comments_and_strings(&registry[..prod_end]);
+
+    for need in [
+        "pub struct ProviderRegistration",
+        "pub struct ProviderBuildContext",
+        "pub static BUILTIN_PROVIDER_REGISTRATIONS",
+        "fn build_one",
+    ] {
+        assert!(
+            code.contains(need),
+            "C7 违反：provider 注册表缺少 `{need}`（静态注册基础设施）"
+        );
+    }
+
+    // 清单是唯一允许出现具体厂商模块路径的位置；REST 兜底必须最后。
+    let start = code
+        .find("pub static BUILTIN_PROVIDER_REGISTRATIONS")
+        .expect("内置清单");
+    let end = code[start..]
+        .find("];")
+        .map(|i| start + i + 2)
+        .expect("清单结束");
+    let list = &code[start..end];
+    let vendor_pos = list
+        .find("compshare::REGISTRATION")
+        .expect("清单应引用专用驱动注册项");
+    let rest_pos = list
+        .find("REST_REGISTRATION")
+        .expect("清单应有 REST 兜底项");
+    assert!(
+        vendor_pos < rest_pos,
+        "C7 违反：REST 兜底项必须在专用驱动之后，否则专用协议会被通用路径误注册"
+    );
+
+    // 清单之外的 registry.rs 代码不得出现任何厂商字面量。
+    let without_list = format!("{}{}", &code[..start], &code[end..]);
+    assert!(
+        !without_list.contains("compshare"),
+        "C7 违反：registry.rs 的构建逻辑出现厂商特化。\
+         新增云厂商应导出 REGISTRATION 并在清单加一行，框架管理代码零感知。"
+    );
+}
+
+/// C7d：专用驱动导出静态注册项；上层 crate 不重复定义驱动清单。
+#[test]
+fn c7_provider_drivers_export_static_registration() {
+    let compshare = crate_sources("mangosteen-provider")
+        .into_iter()
+        .find(|(p, _)| p.to_string_lossy().ends_with("compshare/mod.rs"))
+        .map(|(_, s)| s)
+        .expect("provider/compshare/mod.rs must exist");
+    let code = strip_comments_and_strings(&compshare);
+    assert!(
+        code.contains("pub static REGISTRATION"),
+        "C7 违反：专用云厂商未导出静态注册项"
+    );
+    assert!(
+        code.contains("ProviderRegistration"),
+        "C7 违反：注册项类型不是框架定义的 ProviderRegistration"
+    );
+
+    for crate_name in [
+        "mangosteen-gateway",
+        "mangosteen-orchestration",
+        "mangosteen-cli",
+    ] {
+        for (path, src) in crate_sources(crate_name) {
+            let c = strip_comments_and_strings(&src);
+            assert!(
+                !c.contains("pub static BUILTIN_PROVIDER_REGISTRATIONS"),
+                "C7 违反：{} 自定义了云厂商清单。唯一来源必须是 provider crate。",
+                path.display()
+            );
+        }
+    }
 }
 
 // ============================================================ C4
@@ -532,40 +867,34 @@ fn c4_default_config_is_cloud_only() {
 fn c5_dependency_direction_is_top_down() {
     // 每层只允许依赖更底层
     let rules: &[(&str, &[&str])] = &[
-        // core 是最底层领域层，不依赖任何自家 crate
-        ("mangosteen-core", &[]),
-        // platform 需要 core 的类型
-        ("mangosteen-platform", &["mangosteen-core"]),
-        // base 需要 core + platform
+        // 2026-12-07 core/base 语义归位（军规五/六）：依赖方向
+        // platform → base → core → engine/provider → orchestration → gateway → cli
+        // core 是业务基础逻辑层，依赖 base（基础能力）+ platform（硬件采集类型）
         (
-            "mangosteen-base",
-            &["mangosteen-core", "mangosteen-platform"],
+            "mangosteen-core",
+            &["mangosteen-base", "mangosteen-platform"],
         ),
+        // platform 只依赖 base（MnError/时间/路径/文件原语）
+        ("mangosteen-platform", &["mangosteen-base"]),
+        // base 是依赖图最底层，不依赖任何自家 crate
+        ("mangosteen-base", &[]),
         // session（第一层·用户会话管理）只需要领域类型与平台文件能力。
         // 它**不得**依赖 gateway/local/cloud——会话层不感知算力来源，
         // 只记录「谁在什么时候做了什么」。
         (
             "mangosteen-session",
-            &["mangosteen-core", "mangosteen-platform"],
+            &["mangosteen-core", "mangosteen-platform", "mangosteen-base"],
         ),
         (
             "mangosteen-engine",
-            &["mangosteen-core", "mangosteen-platform"],
+            &["mangosteen-core", "mangosteen-platform", "mangosteen-base"],
         ),
         (
-            // provider 是云实例节点供应者，与 engine 平级独立、互不依赖。
-            // 引擎执行逻辑归 engine，节点 CRUD 归 provider，串联由 orchestration 完成。
-            //
-            // ⚠ 当前 `crates/provider/src/orchestrator.rs` 仍残留引擎执行逻辑
-            // （91 处 `mangosteen_engine::`），属架构违规，待按
-            // `docs/REFACTOR-RESPONSIBILITY-AND-DEPENDENCY.md` 重构后，
-            // 本白名单即生效（届时 provider 源码不得出现 `mangosteen_engine::`）。
+            // provider 是云实例节点供应者，与 engine 平级独立、互不依赖
+            // （2026-12-07 provider/engine 职责归位落地：引擎执行逻辑已上移
+            // engine::node，节点 CRUD 归 provider，串联由 orchestration 完成）。
             "mangosteen-provider",
-            &[
-                "mangosteen-core",
-                "mangosteen-platform",
-                "mangosteen-engine",
-            ],
+            &["mangosteen-core", "mangosteen-platform", "mangosteen-base"],
         ),
         (
             // 第三层编排调度核心：持有评估、决策、部署编排与运行生命周期，
@@ -641,6 +970,9 @@ fn c5_dependency_direction_is_top_down() {
 fn c5_base_does_not_depend_on_execution_or_gateway() {
     let manifest = crate_manifest("mangosteen-base");
     for forbidden in [
+        // 2026-12-07 core/base 语义归位：base 是最底层，不得反向依赖 core
+        "mangosteen-core",
+        "mangosteen-platform",
         "mangosteen-gateway",
         "mangosteen-engine",
         "mangosteen-provider",
@@ -651,6 +983,29 @@ fn c5_base_does_not_depend_on_execution_or_gateway() {
             "C5 违反：基础能力层不得依赖 `{forbidden}`"
         );
     }
+}
+
+/// C8：core/base 依赖方向钉死（2026-12-07 语义归位的可执行门禁）。
+///
+/// 曾经的违规：`base → core`（语义倒置）。本测试把它钉死为不可逆：
+/// * base 的 manifest **不得**出现 `mangosteen-core`；
+/// * core 的 manifest **必须**声明 `mangosteen-base`。
+#[test]
+fn c8_base_is_below_core() {
+    let base_manifest = crate_manifest("mangosteen-base");
+    assert!(
+        !base_manifest.contains("mangosteen-core"),
+        "C8 违反：base（最底层）不得依赖 core——依赖方向必须 core → base"
+    );
+    assert!(
+        !base_manifest.contains("mangosteen-platform"),
+        "C8 违反：base 不得依赖 platform（OS 原语已下沉 base::fs/paths）"
+    );
+    let core_manifest = crate_manifest("mangosteen-core");
+    assert!(
+        core_manifest.contains("mangosteen-base"),
+        "C8 违反：core 必须显式依赖 mangosteen-base"
+    );
 }
 
 // ============================================================ C6
@@ -816,18 +1171,20 @@ fn c6_five_layer_architecture_is_complete() {
     );
 
     // ---------- 第四层：资产与执行层 ----------
+    // （2026-12-07 core/base 语义归位：模型下载/量化/台账是业务能力，
+    // 已从 base 上移到 core；base 只留与业务无关的基础能力。）
     // 模块 1：模型下载管理
     assert!(
-        crate_has("mangosteen-base", "pub fn download_model"),
+        crate_has("mangosteen-core", "pub fn download_model"),
         "第四层缺少「模型下载管理」"
     );
     // 模块 2：模型量化管理（可选能力）
     assert!(
-        file_exists("crates/base/src/quantize.rs"),
+        file_exists("crates/core/src/quantize.rs"),
         "第四层缺少「模型量化管理」模块（基线的可选工具能力）"
     );
     assert!(
-        crate_has("mangosteen-base", "pub struct QuantizeRequest"),
+        crate_has("mangosteen-core", "pub struct QuantizeRequest"),
         "量化模块缺少任务描述（QuantizeRequest）"
     );
     // 模块 3：加载执行
@@ -850,8 +1207,8 @@ fn c6_five_layer_architecture_is_complete() {
         "第五层缺少配置持久化（Config）"
     );
     assert!(
-        crate_has("mangosteen-base", "pub struct StateStore"),
-        "第五层缺少状态持久化（StateStore）"
+        crate_has("mangosteen-core", "pub struct StateStore"),
+        "第五层缺少状态持久化（StateStore）（2026-12-07 迁至 core）"
     );
     assert!(
         crate_has("mangosteen-base", "pub struct AccessGuard"),
@@ -966,7 +1323,7 @@ fn no_unwrap_in_production_paths() {
 /// 但必须如实标注是什么格式，让用户按自己用的引擎判断。
 #[test]
 fn multi_format_is_identified_not_filtered() {
-    let src = crate_sources("mangosteen-base")
+    let src = crate_sources("mangosteen-core")
         .into_iter()
         .find(|(p, _)| p.file_name().map(|f| f == "download.rs").unwrap_or(false))
         .map(|(_, s)| s)
@@ -1000,7 +1357,7 @@ fn multi_format_is_identified_not_filtered() {
 /// 如实标注比「假装能部署」重要。
 #[test]
 fn model_registration_still_requires_gguf_metadata() {
-    let src = crate_sources("mangosteen-base")
+    let src = crate_sources("mangosteen-core")
         .into_iter()
         .find(|(p, _)| p.file_name().map(|f| f == "models.rs").unwrap_or(false))
         .map(|(_, s)| s)

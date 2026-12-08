@@ -40,7 +40,7 @@ use mangosteen_core::privacy::redact_ip;
 use mangosteen_core::{MnError, MnResult};
 use mangosteen_platform::process;
 
-use crate::plugin::{EnginePlugin, ReadyProbe};
+use crate::plugin::{EngineBuildContext, EnginePlugin, EngineRegistration, ReadyProbe};
 use crate::remote::{self, SshTarget};
 
 // ============================================================ CLI 参数适配
@@ -273,6 +273,21 @@ impl Default for LlamaCppEngine {
     }
 }
 
+/// 静态注册项：框架只按引擎名调用本工厂，不认识 `LlamaCppEngine` 类型。
+fn register(ctx: &EngineBuildContext) -> Box<dyn EnginePlugin> {
+    Box::new(
+        LlamaCppEngine::from_config(ctx.engine_path.clone(), ctx.log_dir.clone())
+            .with_engine_env(ctx.engine_env.clone())
+            .with_auto_library_path(ctx.auto_library_path),
+    )
+}
+
+/// llama.cpp 引擎的静态注册入口（唯一由框架读取的符号）。
+pub static REGISTRATION: EngineRegistration = EngineRegistration {
+    engine: InferenceEngine::LlamaCpp,
+    factory: register,
+};
+
 impl LlamaCppEngine {
     /// 新建。
     pub fn new(
@@ -408,78 +423,6 @@ pub fn ensure_llama_server_from_archive(
         return Ok(probe.trim().to_string());
     }
     ensure_llama_server(target, workdir, download_url, github_proxy, sha256)
-}
-
-/// 节点配置阶段安装模型下载与解压依赖（公共业务流程，不属于任一推理引擎）。
-///
-/// 在“选择 GPU 节点 → 设备配置”环节调用。首次创建 GPU 节点时具备 root 权限，
-/// 可下载外部依赖软件；首次大模型部署成功后，root 权限会被禁止，此时若
-/// 依赖缺失则通过 su 提权安装，失败阻断部署（不静默降级）。
-///
-/// 只在缺失时安装，已存在的工具保持不变。
-pub fn ensure_node_download_dependencies(target: &SshTarget) -> MnResult<String> {
-    // 第一步：先检查依赖是否已全部存在（deploy 身份即可执行）。
-    // 存在则直接返回，跳过安装。
-    let check_script = "set -e; need=''; command -v curl >/dev/null 2>&1 || need=\"$need curl\"; command -v wget >/dev/null 2>&1 || need=\"$need wget\"; command -v aria2c >/dev/null 2>&1 || need=\"$need aria2\"; command -v unzip >/dev/null 2>&1 || need=\"$need unzip\"; command -v tar >/dev/null 2>&1 || need=\"$need tar\"; echo \"NEED:${need}\"";
-    let check_out = remote::ssh_exec(target, check_script, 60)?;
-    let missing = check_out.trim().strip_prefix("NEED:").unwrap_or("").trim();
-
-    if missing.is_empty() {
-        eprintln!("[node-config] 远端下载依赖全部已存在：curl wget aria2c unzip tar");
-        return Ok("curl wget aria2c unzip tar".to_string());
-    }
-
-    // 第二步：有缺失，使用 su 提权执行安装。
-    // 提权策略：ssh_exec_with_sudo = su -c（root 密码经 stdin），不走 sudo。
-    let install_script = format!(
-        "set -e; need='{}'; \
-         command -v curl >/dev/null 2>&1 || need=\"$need curl\"; \
-         command -v wget >/dev/null 2>&1 || need=\"$need wget\"; \
-         command -v aria2c >/dev/null 2>&1 || need=\"$need aria2\"; \
-         command -v unzip >/dev/null 2>&1 || need=\"$need unzip\"; \
-         command -v tar >/dev/null 2>&1 || need=\"$need tar\"; \
-         if [ -n \"$need\" ]; then \
-           if command -v apt-get >/dev/null 2>&1; then \
-             export DEBIAN_FRONTEND=noninteractive; \
-             apt-get update -y >/dev/null 2>&1 && apt-get install -y $need; \
-           elif command -v dnf >/dev/null 2>&1; then \
-             dnf install -y $need; \
-           elif command -v yum >/dev/null 2>&1; then \
-             yum install -y $need; \
-           else \
-             echo \"无法找到 apt-get/dnf/yum，缺少依赖:$need\" >&2; \
-             exit 1; \
-           fi; \
-         fi; \
-         printf 'deps:'; \
-         command -v curl >/dev/null 2>&1 && printf ' curl'; \
-         command -v wget >/dev/null 2>&1 && printf ' wget'; \
-         command -v aria2c >/dev/null 2>&1 && printf ' aria2c'; \
-         command -v unzip >/dev/null 2>&1 && printf ' unzip'; \
-         command -v tar >/dev/null 2>&1 && printf ' tar'; \
-         echo",
-        missing
-    );
-
-    match remote::ssh_exec_with_sudo(target, &install_script, 600) {
-        Ok(out) => {
-            eprintln!("[node-config] 远端下载依赖已就绪：{}", out.trim());
-            Ok(out.trim().to_string())
-        }
-        Err(e) => {
-            // su 提权失败：依赖缺失会导致后续模型下载静默退化为 curl
-            // 单连接（大模型可能超时判死），必须阻断部署而非继续。
-            Err(MnError::Network {
-                stage: "节点配置环境 / 下载依赖安装".to_string(),
-                reason: format!(
-                    "远端缺少下载依赖：{missing}。\n\
-                     安装失败：{e}\n\
-                     建议：确认节点软件源可用，且 root 密码（su 提权密码）正确，\n\
-                     或手动在远端执行：apt-get install -y {missing}"
-                ),
-            })
-        }
-    }
 }
 
 pub fn ensure_llama_server(
@@ -1377,14 +1320,19 @@ impl EnginePlugin for LlamaCppEngine {
         let scheme = "https";
         let url = format!("{}://{}:{}{}", scheme, url_host, port, caps.health_path);
         // 构造完整的 curl 探测命令模板
-        let insecure_flag = " --insecure"; // llama.cpp 自签证书，始终 --insecure
+        let insecure_flag = "--insecure"; // llama.cpp 自签证书，始终 --insecure
         let resolve_arg = format!("--resolve {}:{}:127.0.0.1", url_host, port);
         let bearer_flag = api_key
-            .map(|k| format!(" -H 'Authorization: Bearer {}'", k))
+            .map(|k| format!("-H 'Authorization: Bearer {}'", k))
             .unwrap_or_default();
+        // 统一 platform curl 前缀（含 --max-redirs 0，防 Bearer 头随跳转泄露）。
         let command_template = format!(
-            "curl -fsS --max-time 3{} {} {} {} >/dev/null 2>&1 && echo ready || echo not_ready",
-            insecure_flag, resolve_arg, bearer_flag, url
+            "{} {} >/dev/null 2>&1 && echo ready || echo not_ready",
+            mangosteen_platform::curl::shell_prefix(
+                &[insecure_flag, resolve_arg.as_str(), bearer_flag.as_str()],
+                3
+            ),
+            url
         );
         // 本地隧道健康检查 URL：固定回环 127.0.0.1（隧道入口），
         // scheme 恒 https（llama.cpp 恒启用 TLS）。
@@ -1905,5 +1853,56 @@ mod tests {
     #[allow(dead_code)]
     fn _plan_with_port_unused(port: u16) -> LocalPlan {
         plan_with_port(port, "/m.gguf")
+    }
+}
+
+#[cfg(test)]
+mod stop_script_tests {
+    use super::build_stop_script;
+
+    /// 停止脚本必须按 `--port` 匹配进程，不能只依赖 pid 文件。
+    ///
+    /// 现场：台账 engine_port=8080，远端真实进程跑在 `--port 8081`，
+    /// `llama-server.pid` 里是早已退出的旧 PID。旧判定式三项全真，
+    /// 于是删 pid 文件并报 stopped——一个进程都没杀，节点继续计费。
+    #[test]
+    fn stop_script_locates_process_by_port_flag() {
+        let script = build_stop_script("/root/mangosteen", Some(8081));
+        assert!(
+            script.contains("--port 8081"),
+            "必须按 --port 定位进程，否则端口漂移后停不掉：{script}"
+        );
+        assert!(
+            script.contains("llama-server-8081.pid"),
+            "必须引用该端口自己的 pid 文件：{script}"
+        );
+    }
+
+    /// 停止后必须校验；校验失败要能报错，不能无条件成功。
+    #[test]
+    fn stop_script_verifies_before_reporting_success() {
+        let script = build_stop_script("/root/mangosteen", Some(8081));
+        assert!(script.contains("still-running"), "缺少失败出口：{script}");
+        // cleanup 必须排在 echo stopped 之前（先确认、后删文件）
+        let stopped = script.rfind("echo stopped").unwrap_or(0);
+        let cleanup = script.rfind("rm -f").unwrap_or(0);
+        assert!(cleanup < stopped, "删 pid 文件必须在确认停止之后：{script}");
+        // 必须有 TERM → 等待 → KILL 的升级过程
+        assert!(script.contains("kill -TERM"), "{script}");
+        assert!(script.contains("kill -KILL"), "{script}");
+        assert!(script.contains("sleep 0.5"), "{script}");
+    }
+
+    /// 不带端口（单模型兼容路径）必须退化为「杀掉所有 llama-server」，
+    /// 且不能误删其它端口的 pid 文件。
+    #[test]
+    fn unscoped_stop_falls_back_to_pkill_all() {
+        let script = build_stop_script("/root/mangosteen", None);
+        assert!(script.contains("pgrep -x llama-server"), "{script}");
+        assert!(script.contains("llama-server-*.pid"), "{script}");
+        assert!(
+            !script.contains("--port"),
+            "无端口模式不应出现端口匹配：{script}"
+        );
     }
 }

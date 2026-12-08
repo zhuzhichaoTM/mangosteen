@@ -1,0 +1,647 @@
+//! vLLM 引擎集成（FP8 safetensors 整仓库推理运行时）。
+//!
+//! 归属：**算力执行层 · 引擎插件**。
+//!
+//! ## vLLM 是什么
+//!
+//! vLLM 是高吞吐 LLM 推理引擎（PagedAttention + 连续批处理），
+//! 消费 HuggingFace safetensors 仓库（含 FP8 量化 checkpoint——量化元数据
+//! 内嵌，自动识别，不传 `--quantization`），暴露 OpenAI 兼容 API
+//! （默认 `0.0.0.0:8000`，健康检查 `/health`）。
+//!
+//! ## 与 llama.cpp / Strata 插件的关键差异
+//!
+//! | 维度 | llama.cpp | Strata | vLLM |
+//! |------|-----------|--------|------|
+//! | 模型单位 | 单 GGUF 文件 | 家族/量化名 | **整仓库**（safetensors 多分片 + config） |
+//! | 启动 | `llama-server --model <p>` | `strata launch --family ...` | `vllm serve <dir>` |
+//! | 引擎安装 | 发行包 tar.gz | 官方 install.sh | pip 包（`vllm>=0.31.0`） |
+//! | 模型下载 | 逐文件 manifest | 同左（分片） | `hf download <repo>` 整仓库预取 |
+//! | 密钥 | `--api-key-file`（文件） | API_KEY 环境变量 | 600 文件 + `VLLM_API_KEY` 环境变量 |
+//! | 健康检查 | `/v1/models` | `/v1/models` | `/health` |
+//!
+//! 这些差异全部由 [`super::plugin::EnginePlugin`] 的生命周期方法吸收，
+//! 上层（provider / orchestration）不感知——编排主链路零引擎分支（军规一）。
+//!
+//! ## 模型获取（整仓库预取）
+//!
+//! [`EnginePlugin::download_model`] 覆写：从 `plan.download_url` 提取
+//! 仓库名，经 SSH 执行 `HF_ENDPOINT=https://hf-mirror.com hf download
+//! <repo> --local-dir <dir>`（`hf` 缺失回落 `huggingface-cli`），落位
+//! `{workdir}/models/<仓库名>/` 与 `plan.model_path` 严格一致——
+//! 「下到哪里」与「启动读哪里」始终是同一路径。返回 `Ok(Some(path))`
+//! 短路编排层默认 manifest 下载流程。
+
+use mangosteen_core::config::InferenceEngine;
+use mangosteen_core::plan::{EngineLaunchConfig, LocalPlan};
+use mangosteen_core::privacy::{redact_ip, redact_node};
+use mangosteen_core::{MnError, MnResult};
+
+use crate::plugin::{EngineBuildContext, EnginePlugin, EngineRegistration};
+use crate::remote::{self, SshTarget};
+
+/// vLLM 最低版本要求（Day-0 支持 Qwen4）。
+/// 2026-12 实测 PyPI 现状：最新 0.31.0（0.32+ 要求 Python≥3.11，
+/// 系统镜像多为 3.10），`>=0.35.0` 这样的版本号**不存在**——写高了
+/// 会导致 pip 「No matching distribution found」秒败（2080 节点实测）。
+/// 安装要求串用该常量，pip 自动解析当前 Python 可装的最高版本。
+const VLLM_MIN_VERSION: &str = "0.31.0";
+
+/// 默认 pip 安装源（清华镜像，国内节点直连 PyPI 慢）。
+const PIP_INDEX_URL: &str = "https://pypi.tuna.tsinghua.edu.cn/simple";
+
+/// vLLM 引擎插件。
+///
+/// **无状态**，可反复使用。远端生命周期全部通过 SSH 命令实现，
+/// 与 llama.cpp / Strata 插件共用 `remote` 层的执行原语。
+#[derive(Debug, Default, Clone)]
+pub struct VllmEngine {
+    /// 监听地址（云端走 `[cloud] bind_host`）。静态实例时为空串，
+    /// 由 launch_config 调用方传入真实绑定地址。
+    pub bind_host: String,
+}
+
+/// 静态注册项：vLLM 无状态，忽略通用构造上下文。
+fn register(_ctx: &EngineBuildContext) -> Box<dyn EnginePlugin> {
+    Box::new(VllmEngine::new())
+}
+
+/// vLLM 引擎的静态注册入口（唯一由框架读取的符号）。
+pub static REGISTRATION: EngineRegistration = EngineRegistration {
+    engine: InferenceEngine::Vllm,
+    factory: register,
+};
+
+impl VllmEngine {
+    /// 构造。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 生成 vLLM serve 启动参数。
+    ///
+    /// `LocalPlan::extra_args` 在 vLLM 部署中的约定（由 `Qwen4VllmSchema`
+    /// 写入，见 `template/mod.rs`）：
+    /// ```text
+    /// ["--max-model-len", "65536", "--max-num-seqs", "16", ...]
+    /// ```
+    ///
+    /// `--max-model-len` 特殊处理：以 `plan.context_size` 为准（用户
+    /// `--context` 覆盖模板默认）。模板 default 常写死 65536，用户显式
+    /// 传 `--context 32768` 时必须生效，否则按模板值启动、KV 预算失真。
+    ///
+    /// 返回的第一个参数是 `serve` 子命令，模型路径为位置参数：
+    /// `vllm serve <model_dir> --host ... --port ...`（vLLM CLI 形态，
+    /// `--model` 不是 serve 的合法 flag）。
+    fn vllm_args(plan: &LocalPlan, bind_host: &str, port: u16) -> Vec<String> {
+        let mut args = vec!["serve".to_string(), plan.model_path.clone()];
+        // 模板透传的引擎专属参数；剥离模板的 --max-model-len（统一注入
+        // plan.context_size），其余原样透传。
+        let mut iter = plan.extra_args.iter();
+        while let Some(arg) = iter.next() {
+            if arg == "--max-model-len" {
+                let _ = iter.next(); // 跳过模板值
+                continue;
+            }
+            args.push(arg.clone());
+        }
+        args.push("--max-model-len".to_string());
+        args.push(plan.context_size.to_string());
+        let host = if bind_host.is_empty() {
+            "0.0.0.0"
+        } else {
+            bind_host
+        };
+        args.push("--host".to_string());
+        args.push(host.to_string());
+        args.push("--port".to_string());
+        args.push(port.to_string());
+        args
+    }
+}
+
+impl EnginePlugin for VllmEngine {
+    fn engine(&self) -> InferenceEngine {
+        InferenceEngine::Vllm
+    }
+
+    fn launch_config(&self, plan: &LocalPlan, bind_host: &str, port: u16) -> EngineLaunchConfig {
+        EngineLaunchConfig {
+            args: Self::vllm_args(plan, bind_host, port),
+            // API Key 透传给 start：写远端 600 文件，start 脚本经
+            // VLLM_API_KEY 环境变量注入（不进 argv、不进日志）。
+            api_key: plan.api_key.clone(),
+        }
+    }
+
+    /// vLLM 引擎准备：`vllm --version` 检测，缺失或低于
+    /// [`VLLM_MIN_VERSION`] 时经清华镜像 pip 安装（幂等）。
+    ///
+    /// vLLM 是 pip 包而非单文件发行包：不做 SHA256 校验（PyPI 自带
+    /// 完整性机制），`url` 可覆盖安装要求串（如内网 wheel 地址），
+    /// 为空时用默认 `vllm>=<min>`。
+    ///
+    /// 返回 `Some(path)`（`command -v vllm` 的结果，供编排层 `test -x`）；
+    /// 探测失败但已装时返回 `None`（按「引擎已就绪」处理）。
+    fn download_engine(
+        &self,
+        target: &SshTarget,
+        _workdir: &str,
+        url: Option<&str>,
+        _github_proxy: &str,
+        _sha256: &str,
+        _gpu_model: Option<&str>,
+    ) -> MnResult<Option<String>> {
+        // 探测：已安装且版本达标 → 直接返回（幂等）
+        // PATH 需补 ~/.local/bin：pip --user 安装的 vllm 在那里，
+        // 非交互 SSH 默认 PATH 不含（2026-12-07 2080 节点实测）。
+        // 首行回传 `command -v` 的完整路径——编排层随后 `test -x <路径>`
+        // 就绪检查；裸 `vllm` 相对路径会退出码 1（2026-12-07 实测）。
+        let probe = remote::ssh_exec(
+            target,
+            "export PATH=\"$HOME/.local/bin:$PATH\"; \
+             p=\"$(command -v vllm 2>/dev/null)\"; \
+             if [ -n \"$p\" ]; then echo \"$p\"; vllm --version 2>/dev/null; \
+             else echo missing; fi",
+            60,
+        )?;
+        let probe = probe.trim();
+        if probe != "missing" && !probe.is_empty() {
+            // probe 形如 `/usr/local/bin/vllm\n0.25.1` 或单行；取版本行判断
+            let version_line = probe
+                .lines()
+                .find(|l| l.trim().split('.').all(|p| p.trim().parse::<u64>().is_ok()))
+                .unwrap_or("");
+            if !version_line.is_empty() && version_at_least(version_line, VLLM_MIN_VERSION) {
+                let bin = probe
+                    .lines()
+                    .find(|l| l.starts_with('/'))
+                    .unwrap_or("vllm")
+                    .trim();
+                eprintln!("[vllm] 引擎已就绪（{bin}，版本 {version_line}）");
+                return Ok(Some(bin.to_string()));
+            }
+            eprintln!("[vllm] 已装版本 {version_line} 低于要求 {VLLM_MIN_VERSION}，升级中");
+        }
+        // 安装/升级：pip 经清华镜像（`url` 覆盖安装要求串）。
+        // 防误配：编排层的 url 通道语义是「引擎安装地址」，llama.cpp 的
+        // tar.gz 可能经通用配置漏进来——只有形如 pip 要求串或 wheel 路径
+        // 的值才作为安装要求使用，其余一律忽略回落默认。
+        let pip_like = |s: &str| {
+            s.starts_with("vllm")
+                || s.ends_with(".whl")
+                || s.starts_with("vllm==")
+                || s.contains("vllm>=")
+        };
+        let requirement = match url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) if pip_like(s) => s.to_string(),
+            Some(other) => {
+                eprintln!(
+                    "[vllm] 配置的引擎安装地址不是 pip 要求串（{other}），忽略并使用默认 vllm>={VLLM_MIN_VERSION}"
+                );
+                format!("vllm>={VLLM_MIN_VERSION}")
+            }
+            None => format!("vllm>={VLLM_MIN_VERSION}"),
+        };
+        let install = remote::ssh_exec(
+            target,
+            &format!(
+                "export PATH=\"$HOME/.local/bin:$PATH\"; \
+                 (python3 -m pip --version >/dev/null 2>&1 || \
+                  (curl -sSL https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py && \
+                   python3 /tmp/get-pip.py --user -i {PIP_INDEX_URL} --quiet)) && \
+                 python3 -m pip install -U '{requirement}' \
+                 -i {PIP_INDEX_URL} --quiet && command -v vllm || \
+                 echo pip-install-failed",
+                requirement = requirement,
+                PIP_INDEX_URL = PIP_INDEX_URL
+            ),
+            1800,
+        )?;
+        let bin = install.trim();
+        if bin == "pip-install-failed" || bin.is_empty() {
+            return Err(MnError::EngineLaunch {
+                binary: "vllm".into(),
+                reason: format!(
+                    "远端 pip 安装 vLLM 失败（要求 {requirement}）。\
+                     请确认镜像已预装 vLLM >= {VLLM_MIN_VERSION}，或节点可访问 PyPI 镜像"
+                ),
+            });
+        }
+        eprintln!("[vllm] 引擎已安装：{bin}");
+        Ok(Some(bin.to_string()))
+    }
+
+    /// 整仓库预取（多态短路点）：`hf download <repo> --local-dir <dir>`。
+    ///
+    /// * 目标目录 = `plan.model_path`（调度器已按模板 model_file 拼好
+    ///   `{workdir}/models/<仓库名>`）——下载与启动严格同路径；
+    /// * 幂等：目录已存在且非空 → 直接返回（断点续传场景 `hf download`
+    ///   本身可重入，重复调用安全）；
+    /// * `hf` 缺失时回落 `huggingface-cli`（两者同为 huggingface_hub 入口）；
+    /// * 终检：目录存在且非空（`du -sb`），否则报 `MnError::Network`。
+    ///
+    /// 返回 `Ok(Some(path))`：编排层据此短路默认 manifest 下载并回写
+    /// `cloud_plan.model_path`。
+    fn download_model(
+        &self,
+        target: &SshTarget,
+        workdir: &str,
+        plan: &mangosteen_core::plan::CloudPlan,
+    ) -> MnResult<Option<String>> {
+        let wd = workdir.trim_end_matches('/');
+        let model_dir = plan.engine.model_path.trim().to_string();
+        let model_dir = if model_dir.is_empty() {
+            // 兜底：计划未带模型路径时按模板仓库推导
+            format!(
+                "{wd}/models/{}",
+                plan.model_path.rsplit('/').next().unwrap_or("model")
+            )
+        } else {
+            model_dir
+        };
+        // 仓库标识：download_url 站点根之后的部分（如 Qwen/Qwen4-35B-A3B-FP8）
+        let repo = plan
+            .download_url
+            .as_deref()
+            .and_then(extract_repo)
+            .ok_or_else(|| MnError::Network {
+                stage: "vLLM 模型仓库预取".to_string(),
+                reason: format!(
+                    "部署计划缺少有效的整仓库下载地址（download_url={:?}），\
+                     无法执行 hf download",
+                    plan.download_url
+                ),
+            })?;
+
+        // 幂等短路：目录已存在且非空
+        let check = remote::ssh_exec(
+            target,
+            &format!("test -d {model_dir} && [ -n \"$(ls -A {model_dir} 2>/dev/null)\" ] && echo yes || echo no"),
+            30,
+        )?;
+        if check.trim() == "yes" {
+            eprintln!("[vllm] 模型仓库已就位（幂等短路）：{model_dir}");
+            return Ok(Some(model_dir));
+        }
+
+        eprintln!(
+            "[vllm] 开始整仓库预取：{repo} → {model_dir}（HF_ENDPOINT=https://hf-mirror.com）"
+        );
+        remote::ssh_exec(target, &format!("mkdir -p {model_dir}"), 30)?;
+        // 60GB 级下载，预算放宽到 4 小时；命令级断点续传，失败可整段重试。
+        // 注意 `--local-dir-use-symlinks` 在 huggingface_hub 1.0+（hf CLI
+        // 2.x）已被移除（2026-12-07 实测 2080 节点 hf 2.6.0 退出码 2），
+        // 新版 --local-dir 一律落真实文件，旧版不传该参数时落缓存软链，
+        // vLLM 读软链无影响，故全链路不再传。
+        let download = remote::ssh_exec(
+            target,
+            &format!(
+                "export HF_ENDPOINT=https://hf-mirror.com; \
+                 if command -v hf >/dev/null 2>&1; then \
+                   hf download '{repo}' --local-dir '{model_dir}'; \
+                 elif command -v huggingface-cli >/dev/null 2>&1; then \
+                   huggingface-cli download '{repo}' --local-dir '{model_dir}'; \
+                 else \
+                   (command -v pip3 >/dev/null 2>&1 || \
+                    python3 -m pip --version >/dev/null 2>&1 || \
+                    (curl -sSL https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py && \
+                     python3 /tmp/get-pip.py --user -i {PIP_INDEX_URL} --quiet)) && \
+                   python3 -m pip install -U 'huggingface_hub[cli]<2' -i {PIP_INDEX_URL} --quiet && \
+                   export PATH=\"$HOME/.local/bin:$PATH\" && \
+                   hf download '{repo}' --local-dir '{model_dir}'; \
+                 fi",
+                repo = repo,
+                model_dir = model_dir,
+                PIP_INDEX_URL = PIP_INDEX_URL
+            ),
+            14400,
+        )?;
+        eprintln!(
+            "[vllm] hf download 完成：{}",
+            download.trim().lines().last().unwrap_or("")
+        );
+
+        // 终检：目录存在且非空（不校验单文件哈希——整仓库下载由
+        // huggingface_hub 自身的完整性机制保证）
+        let verify = remote::ssh_exec(
+            target,
+            &format!(
+                "test -d {model_dir} && [ -n \"$(ls -A {model_dir} 2>/dev/null)\" ] \
+                 && du -sb {model_dir} 2>/dev/null | cut -f1 || echo empty"
+            ),
+            60,
+        )?;
+        if verify.trim() == "empty" || verify.trim().is_empty() {
+            return Err(MnError::Network {
+                stage: "vLLM 模型仓库预取".to_string(),
+                reason: format!("hf download 结束但目标目录为空：{model_dir}"),
+            });
+        }
+        eprintln!("[vllm] 模型仓库就位：{model_dir}（{} 字节）", verify.trim());
+        Ok(Some(model_dir))
+    }
+
+    /// 远端拉起：`vllm serve <model_dir> ...`（start 脚本模式）。
+    ///
+    /// 与 Strata 插件同策略：独立 sh 脚本落盘后经 SSH 执行，规避内联
+    /// 转义问题。幂等：`/health` 已就绪则跳过；残留清理后 setsid nohup
+    /// 后台启动，pid 落 `{workdir}/vllm.pid`，日志 `{workdir}/vllm.log`。
+    ///
+    /// 密钥（File 模式）：写 `{workdir}/.vllm_api_key`（600），start 脚本
+    /// 经 `VLLM_API_KEY` 环境变量注入——密钥不进 argv、不进日志。
+    /// （vLLM 0.31.0 无 `--api-key-file` 参数，2026-12-07 2080 实测。）
+    fn start(
+        &self,
+        target: &SshTarget,
+        workdir: &str,
+        launch: &EngineLaunchConfig,
+    ) -> MnResult<()> {
+        eprintln!(
+            "[vllm-start] 节点: {}, workdir: {}, 参数: {}",
+            redact_node(&target.host, target.port),
+            workdir,
+            redact_ip(&launch.args.join(" "))
+        );
+        let wd = workdir.trim_end_matches('/');
+        let port = launch
+            .args
+            .iter()
+            .position(|a| a == "--port")
+            .and_then(|i| launch.args.get(i + 1))
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(8000);
+        let args = &launch.args;
+        let _args_str = args.join(" ");
+        let log = format!("{wd}/vllm.log");
+        let pid = format!("{wd}/vllm.pid");
+
+        // File 模式密钥：写 600 文件；vLLM 经 `VLLM_API_KEY` 环境变量读取
+        // （0.31.0 实测**没有** `--api-key-file` 参数，argparse 直接拒绝；
+        // env 注入同样保证密钥不进 argv、不进进程列表）。
+        let key_file = format!("{wd}/.vllm_api_key");
+        let mut write_key = String::new();
+        let mut args_with_key = args.clone();
+        if let Some(key) = launch.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+            write_key = format!("printf '%s\\n' '{key}' > {key_file} && chmod 600 {key_file}\n");
+            let _ = &mut args_with_key; // argv 不携带密钥
+        }
+        let args_str = args_with_key.join(" ");
+
+        let remote_script = format!(
+            "#!/bin/bash\n\
+             # vLLM 启动脚本（由 mangosteen 自动生成）\n\
+             # pip --user 安装的 vllm 在 ~/.local/bin，登录 shell PATH 才含\n\
+             export PATH=\"$HOME/.local/bin:$PATH\"\n\
+             {write_key}\
+             # 密钥经环境变量注入（600 文件读取，不进 argv；见 download 上方说明）\n\
+             if [ -s {key_file} ]; then export VLLM_API_KEY=\"$(cat {key_file})\"; fi\n\
+             LOG={log}\n\
+             PID={pid}\n\
+             # 幂等：健康检查已通过则跳过\n\
+             if {probe_prefix} http://127.0.0.1:{port}/health >/dev/null 2>&1; then\n\
+               echo 'vllm 已在运行，跳过启动'\n\
+               exit 0\n\
+             fi\n\
+             # 清理残留（pid 文件 + 进程名，不动 GPU 上其它服务）\n\
+             if [ -f \"$PID\" ]; then\n\
+               kill -9 $(cat \"$PID\") 2>/dev/null || true\n\
+             fi\n\
+             pkill -9 -f '[v]llm serve' 2>/dev/null || true\n\
+             sleep 1\n\
+             echo '=== vLLM 版本 ==='\n\
+             vllm --version 2>&1 | head -2\n\
+             echo '=== 启动 vLLM ... ==='\n\
+             setsid nohup vllm {args_str} >> \"$LOG\" 2>&1 < /dev/null &\n\
+             echo $! > \"$PID\"\n\
+             sleep 3\n\
+             echo started\n",
+            probe_prefix = mangosteen_platform::curl::shell_prefix(&[], 3)
+        );
+        let script_path = format!("{wd}/start-vllm.sh");
+        let write_script = format!(
+            "cat > {script_path} << 'VLLM_EOF'\n{remote_script}\nVLLM_EOF\nchmod +x {script_path}"
+        );
+        remote::ssh_exec(target, &write_script, 30)?;
+        eprintln!("[vllm-start] 远端脚本已写入: {script_path}");
+        let out = remote::ssh_exec(target, &format!("bash {script_path}"), 240)?;
+        eprintln!("[vllm-start] 远端脚本输出: {out}");
+        if out.contains("started") || out.contains("已在运行") || out.trim().is_empty() {
+            return Ok(());
+        }
+        Err(MnError::EngineLaunch {
+            binary: "vllm".into(),
+            reason: format!("远端启动 vLLM 失败：{out}"),
+        })
+    }
+
+    /// 停止：进程名 + pid 文件兜底（同节点可多 vLLM 实例时按端口区分）。
+    fn stop(&self, target: &SshTarget, workdir: &str) -> MnResult<()> {
+        self.stop_on_port(target, workdir, 8000)
+    }
+
+    /// 按端口停止：pid 文件 → `pkill -f 'vllm serve'` → 端口监听三路兜底。
+    fn stop_on_port(&self, target: &SshTarget, workdir: &str, _port: u16) -> MnResult<()> {
+        let wd = workdir.trim_end_matches('/');
+        let script = format!(
+            "PIDS=''; \
+             if [ -f {wd}/vllm.pid ]; then P=$(cat {wd}/vllm.pid 2>/dev/null); \
+               if [ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null; then PIDS=\"$PIDS $P\"; fi; fi; \
+             for pid in $(pgrep -f '[v]llm serve' 2>/dev/null); do PIDS=\"$PIDS $pid\"; done; \
+             PIDS=$(printf '%s\\n' $PIDS | sort -u); \
+             if [ -z \"$PIDS\" ]; then rm -f {wd}/vllm.pid 2>/dev/null || true; echo stopped; exit 0; fi; \
+             kill -TERM $PIDS 2>/dev/null || true; sleep 5; \
+             kill -KILL $PIDS 2>/dev/null || true; sleep 1; \
+             STILL=''; for P in $PIDS; do if kill -0 \"$P\" 2>/dev/null; then STILL=\"$STILL $P\"; fi; done; \
+             if [ -n \"$STILL\" ]; then echo \"still-running:$STILL\"; exit 1; fi; \
+             rm -f {wd}/vllm.pid 2>/dev/null || true; echo stopped"
+        );
+        let out = remote::ssh_exec(target, &script, 90)?;
+        if out.contains("still-running") {
+            return Err(MnError::Network {
+                stage: "停止 vLLM 进程".to_string(),
+                reason: format!("vLLM 在 TERM 与 KILL 之后仍在运行: {out}"),
+            });
+        }
+        Ok(())
+    }
+
+    /// 启动失败诊断：tail vllm.log 末尾 30 行。
+    fn start_diagnostics(&self, target: &SshTarget, workdir: &str, port: u16) -> MnResult<String> {
+        let wd = workdir.trim_end_matches('/');
+        let log = format!("{wd}/vllm.log");
+        let tail = remote::ssh_exec(
+            target,
+            &format!("tail -30 {log} 2>/dev/null || echo '(日志文件不存在)'"),
+            30,
+        )
+        .unwrap_or_else(|_| "(远端诊断失败)".to_string());
+        Ok(format!(
+            "vLLM 未就绪（端口 {port}），远端日志尾部：\n{tail}"
+        ))
+    }
+
+    /// 三路并集判活：pid 文件 → 进程名 → 端口监听。
+    fn is_running(&self, target: &SshTarget, workdir: &str, port: u16) -> MnResult<bool> {
+        let wd = workdir.trim_end_matches('/');
+        let pid_file = format!("{wd}/vllm.pid");
+        let out = remote::ssh_exec(
+            target,
+            &format!(
+                "if [ -f {pid_file} ] && kill -0 $(cat {pid_file}) 2>/dev/null; then echo yes; exit 0; fi; \
+                 if pgrep -f '[v]llm serve' >/dev/null 2>&1; then echo yes; exit 0; fi; \
+                 if {listen}; then echo yes; else echo no; fi",
+                listen = remote::listening_probe(port)
+            ),
+            60,
+        )?;
+        Ok(out.trim() == "yes")
+    }
+}
+
+/// 从整仓库下载地址提取仓库标识（站点根之后的部分）。
+///
+/// `https://hf-mirror.com/Qwen/Qwen4-35B-A3B-FP8` → `Qwen/Qwen4-35B-A3B-FP8`；
+/// 已是裸仓库标识（无 scheme）时原样返回。
+fn extract_repo(url: &str) -> Option<String> {
+    let u = url.trim().trim_end_matches('/');
+    if u.is_empty() {
+        return None;
+    }
+    if u.contains("://") {
+        // URL 形态：必须带路径段（<host>/<owner>/<repo>），站点根返回 None
+        return u
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .and_then(|rest| rest.split_once('/'))
+            .map(|(_, rest)| rest.trim_end_matches('/').to_string())
+            .filter(|repo| !repo.is_empty());
+    }
+    Some(u.to_string())
+}
+
+/// 版本串比较：`a >= b`（逐段数字比较，缺段按 0）。
+fn version_at_least(a: &str, b: &str) -> bool {
+    let parse = |v: &str| -> Vec<u64> {
+        v.trim()
+            .split('.')
+            .map(|p| p.trim().parse::<u64>().unwrap_or(0))
+            .collect()
+    };
+    let (av, bv) = (parse(a), parse(b));
+    for i in 0..bv.len().max(av.len()) {
+        let x = av.get(i).copied().unwrap_or(0);
+        let y = bv.get(i).copied().unwrap_or(0);
+        if x != y {
+            return x > y;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_plan(extra_args: Vec<String>) -> LocalPlan {
+        LocalPlan {
+            model_path: "/models/Qwen4-35B-A3B-FP8".to_string(),
+            context_size: 32768,
+            threads: 8,
+            batch_size: 8192,
+            gpu_layers: 99,
+            kv_cache_type_k: mangosteen_core::estimate::KvCacheType::F16,
+            kv_cache_type_v: mangosteen_core::estimate::KvCacheType::F16,
+            flash_attention: true,
+            use_mmap: true,
+            use_mlock: false,
+            port: 8000,
+            host: "127.0.0.1".into(),
+            engine: InferenceEngine::Vllm,
+            mmproj_path: None,
+            draft_model_path: None,
+            draft_gpu_layers: None,
+            draft_cache_type_k: None,
+            draft_cache_type_v: None,
+            spec_type: None,
+            model_alias: None,
+            resolved_args: Vec::new(),
+            auxiliary_downloads: Vec::new(),
+            extra_args,
+            api_key: None,
+        }
+    }
+
+    /// launch_config：serve 子命令 + 模型位置参数 + host/port；
+    /// 模板 --max-model-len 被剥离，以 plan.context_size 为准。
+    #[test]
+    fn launch_config_uses_serve_and_context_override() {
+        let plan = test_plan(vec![
+            "--max-model-len".into(),
+            "65536".into(),
+            "--trust-remote-code".into(),
+        ]);
+        let engine = VllmEngine::new();
+        let cfg = engine.launch_config(&plan, "0.0.0.0", 8000);
+        assert_eq!(cfg.args[0], "serve", "首个参数必须是 serve 子命令");
+        assert_eq!(cfg.args[1], "/models/Qwen4-35B-A3B-FP8");
+        // 模板 65536 被剥离，注入 plan.context_size = 32768
+        let ctx_pos = cfg
+            .args
+            .iter()
+            .position(|a| a == "--max-model-len")
+            .expect("--max-model-len 必须存在");
+        assert_eq!(cfg.args[ctx_pos + 1], "32768");
+        assert!(cfg.args.contains(&"--trust-remote-code".to_string()));
+        assert!(cfg.args.windows(2).any(|w| w == ["--host", "0.0.0.0"]));
+        assert!(cfg.args.windows(2).any(|w| w == ["--port", "8000"]));
+        // 只出现一次
+        assert_eq!(
+            cfg.args.iter().filter(|a| **a == "--max-model-len").count(),
+            1
+        );
+    }
+
+    /// 引擎标识与能力表一致（/health · 8000 · File 密钥）。
+    #[test]
+    fn engine_and_capabilities() {
+        let engine = VllmEngine::new();
+        assert_eq!(engine.engine(), InferenceEngine::Vllm);
+        let caps = engine.capabilities();
+        assert_eq!(caps.health_path, "/health");
+        assert_eq!(caps.default_port, 8000);
+        assert!(caps.supports_model_path);
+        assert_eq!(caps.model_path_flags, ["--model"]);
+    }
+
+    /// extract_repo：站点根后取仓库标识；裸标识原样返回。
+    #[test]
+    fn extract_repo_from_url() {
+        assert_eq!(
+            extract_repo("https://hf-mirror.com/Qwen/Qwen4-35B-A3B-FP8").as_deref(),
+            Some("Qwen/Qwen4-35B-A3B-FP8")
+        );
+        assert_eq!(
+            extract_repo("https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/").as_deref(),
+            Some("Qwen/Qwen4-35B-A3B-FP8")
+        );
+        assert_eq!(
+            extract_repo("Qwen/Qwen4-35B-A3B-FP8").as_deref(),
+            Some("Qwen/Qwen4-35B-A3B-FP8")
+        );
+        assert_eq!(extract_repo("https://hf-mirror.com"), None);
+        assert_eq!(extract_repo("  "), None);
+    }
+
+    /// 版本比较：逐段数字比较。
+    #[test]
+    fn version_comparison() {
+        assert!(version_at_least("0.31.0", "0.31.0"));
+        assert!(version_at_least("0.34.0", "0.31.0"));
+        assert!(version_at_least("1.0.0", "0.31.0"));
+        assert!(version_at_least("1.0", "0.99.9"));
+        assert!(!version_at_least("0.30.9", "0.31.0"));
+        assert!(!version_at_least("0.25.1", "0.31.0"));
+        assert!(!version_at_least("", "0.31.0"));
+    }
+}

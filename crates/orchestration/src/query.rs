@@ -177,7 +177,7 @@ impl Orchestrator {
         for r in keep {
             let id = r.plan.id.clone();
             // 云端：只信台账状态（真实探测需要网络往返，放到推理时兜底）
-            let ready = r.run_status == mangosteen_base::state::RunStatus::Active;
+            let ready = r.run_status == mangosteen_core::state::RunStatus::Active;
 
             // 远端推理端口（云端实例上的 llama-server 监听端口）
             let remote_port = r.plan.cloud.as_ref().map(|c| c.engine_port);
@@ -369,7 +369,7 @@ impl Orchestrator {
                 run_status: r.run_status.clone(),
                 port: r.plan.local_access_port(),
                 remote_port: r.plan.cloud.as_ref().map(|c| c.engine_port),
-                ready: r.run_status == mangosteen_base::state::RunStatus::Active,
+                ready: r.run_status == mangosteen_core::state::RunStatus::Active,
                 api_key: r.plan.cloud.as_ref().and_then(|c| c.api_key.clone()),
                 tls: r.plan.cloud.as_ref().map(|c| c.tls).unwrap_or(false),
             })
@@ -391,10 +391,10 @@ impl Orchestrator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mangosteen_base::state::{DeploymentRecord, DeploymentStatus};
     use mangosteen_core::estimate::{Assessment, KvCacheType, Placement, ResourceRequirement};
     use mangosteen_core::model::{ModelSpec, Quantization};
     use mangosteen_core::plan::{CloudPlan, DeploymentPlan, LocalPlan};
+    use mangosteen_core::state::{DeploymentRecord, DeploymentStatus};
 
     /// 构造一份只关心「复用判定」字段的云端方案记录。
     fn record(id: &str, instance_id: &str, status: DeploymentStatus, at: i64) -> DeploymentRecord {
@@ -467,6 +467,7 @@ mod tests {
                 remote_model: None,
                 node_ip: None,
                 requested_spec_id: None,
+                requested_image_id: None,
                 requested_gpu_model: None,
                 node_ssh_port: None,
                 node_ssh_user: None,

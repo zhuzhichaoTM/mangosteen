@@ -324,7 +324,7 @@ fn default_remote_workdir() -> String {
 
 fn default_llama_server_url() -> String {
     // 默认 CUDA 13.2 全 NVIDIA 卡版本（2026-11-25 用户更新）；
-    // P40/V100S 老卡由 configure_node 按 GPU 型号切换到
+    // P40/V100S 老卡由 install_engine 按 GPU 型号切换到
     // llama-cpp-bin-linux-x86_64.tar.gz（见 engine_install_url_for_gpu）。
     "https://github.com/zhuzhichaoTM/mangosteen/releases/download/v0.1.0/llama-server-cuda-13.2-allnvidia.tar.gz".to_string()
 }
@@ -746,9 +746,14 @@ impl InferenceEngine {
     /// - `LlamaCpp`：完整实现（拉起 llama-server 进程）
     /// - `Ollama`：复用已运行的守护进程（不拉进程，没在跑就报错）
     /// - `Strata`：完整实现（远端拉起 strata launch 服务，OpenAI 兼容）
+    /// - `Vllm`：完整实现（2026-12-07：FP8 整仓库预取 + `vllm serve`，
+    ///   见 `engine/src/vllm.rs` 与 Qwen4VllmSchema）
     /// - 其余：未适配，选中后部署会明确拒绝
     pub fn is_supported(self) -> bool {
-        matches!(self, Self::LlamaCpp | Self::Ollama | Self::Strata)
+        matches!(
+            self,
+            Self::LlamaCpp | Self::Ollama | Self::Strata | Self::Vllm
+        )
     }
 
     /// 是否复用外部常驻服务（而非本进程拉起）。
@@ -1106,32 +1111,9 @@ impl StorageConfig {
 /// 与 `Path::starts_with` 不同，这里先做 `..` 归约，防止
 /// `/models/../../etc/passwd` 这类绕过。
 pub fn lexical_starts_with(path: &Path, root: &Path) -> bool {
-    let p = lexical_normalize(path);
-    let r = lexical_normalize(root);
+    let p = mangosteen_base::fs::lexical_normalize(path);
+    let r = mangosteen_base::fs::lexical_normalize(root);
     p.starts_with(&r)
-}
-
-/// 纯词法归一化：消解 `.` 与 `..`，不触碰文件系统。
-pub fn lexical_normalize(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                // 无法再上溯时保留 `..`（相对路径场景）
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
 }
 
 /// 网关配置。
@@ -1510,39 +1492,13 @@ fn newline_before_closing(text: &str) -> String {
     out
 }
 
+pub use crate::config_store::{ConfigSource, ConfigStore, LoadedConfig};
 /// 配置文件的候选路径。
 ///
-/// 平台差异（`~/Library/Application Support` vs `~/.config` vs `%APPDATA%`）
-/// 由 `mangosteen-platform` 提供，这里只定义结构。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigPaths {
-    /// 显式指定的路径（最高优先级）
-    pub explicit: Option<PathBuf>,
-    /// 用户配置目录（平台相关）
-    pub user_config_dir: PathBuf,
-    /// 系统级配置目录（只读兜底）
-    pub system_config_dir: Option<PathBuf>,
-}
-
-impl ConfigPaths {
-    /// 按优先级返回待尝试的配置文件路径。
-    pub fn candidates(&self) -> Vec<PathBuf> {
-        let mut v = Vec::new();
-        if let Some(p) = &self.explicit {
-            v.push(p.clone());
-        }
-        v.push(self.user_config_dir.join("config.toml"));
-        if let Some(sys) = &self.system_config_dir {
-            v.push(sys.join("config.toml"));
-        }
-        v
-    }
-
-    /// 找到第一个存在的配置文件。
-    pub fn discover(&self) -> Option<PathBuf> {
-        self.candidates().into_iter().find(|p| p.is_file())
-    }
-}
+/// 2026-12-07 core/base 语义归位：结构定义迁至
+/// [`mangosteen_base::paths`](mangosteen_base::paths)（配置路径发现是
+/// 与业务无关的基础能力），此处 re-export 保持路径稳定。
+pub use mangosteen_base::paths::ConfigPaths;
 
 #[cfg(test)]
 mod tests {
@@ -1638,16 +1594,6 @@ cache_dir = "/c"
         assert!(!s.is_read_allowed(Path::new("/opt/mangosteen/models/../../etc/passwd")));
         // 前缀相同但不是子目录，也不应放行
         assert!(!s.is_read_allowed(Path::new("/opt/mangosteen/models-evil/x.gguf")));
-    }
-
-    #[test]
-    fn lexical_normalize_handles_dot_segments() {
-        assert_eq!(
-            lexical_normalize(Path::new("/a/b/../c/./d")),
-            PathBuf::from("/a/c/d")
-        );
-        assert_eq!(lexical_normalize(Path::new("")), PathBuf::from("."));
-        assert_eq!(lexical_normalize(Path::new("/a/b/..")), PathBuf::from("/a"));
     }
 
     #[test]

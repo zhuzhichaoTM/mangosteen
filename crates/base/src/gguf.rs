@@ -32,8 +32,235 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use std::fmt;
+
 use crate::error::{MnError, MnResult};
-use crate::model::{ModelSpec, Quantization};
+
+/// GGUF 量化格式。
+///
+/// `bits_per_weight` 是**名义**位宽（含 scale/min 等辅助张量的摊销后近似值），
+/// 用于资源估算；精确计算以 GGUF 头部真实张量为准（见 [`crate::gguf::parse_file`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Quantization {
+    // 非量化
+    F32,
+    F16,
+    Bf16,
+    // 传统 k-quant 之前的老格式
+    Q4_0,
+    Q4_1,
+    Q5_0,
+    Q5_1,
+    Q8_0,
+    // K-quant
+    Q2K,
+    Q3KS,
+    Q3KM,
+    Q3KL,
+    Q4KS,
+    Q4KM,
+    Q5KS,
+    Q5KM,
+    Q6K,
+    // I-quant（llama.cpp 的 importance-matrix 量化）
+    Iq1S,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq2S,
+    Iq3Xxs,
+    Iq3Xs,
+    Iq3S,
+    Iq4Xs,
+    Iq4Nl,
+}
+
+impl Quantization {
+    /// 名义每权重比特数（含辅助张量摊销近似）。
+    pub const fn bits_per_weight(self) -> f32 {
+        match self {
+            Quantization::F32 => 32.0,
+            Quantization::F16 | Quantization::Bf16 => 16.0,
+            Quantization::Q8_0 => 8.5,
+            Quantization::Q6K => 6.5625,
+            Quantization::Q5KM => 5.6875,
+            Quantization::Q5KS => 5.625,
+            Quantization::Q5_1 => 5.5,
+            Quantization::Q5_0 => 5.5,
+            Quantization::Q4KM => 4.8375,
+            Quantization::Q4KS => 4.625,
+            Quantization::Q4_1 => 4.5,
+            Quantization::Q4_0 => 4.5,
+            Quantization::Iq4Xs => 4.25,
+            Quantization::Iq4Nl => 4.25,
+            Quantization::Q3KL => 3.875,
+            Quantization::Q3KM => 3.75,
+            Quantization::Q3KS => 3.4375,
+            Quantization::Iq3S => 3.4375,
+            Quantization::Iq3Xs => 3.1875,
+            Quantization::Iq3Xxs => 2.9375,
+            Quantization::Q2K => 2.625,
+            Quantization::Iq2S => 2.5,
+            Quantization::Iq2Xs => 2.3125,
+            Quantization::Iq2Xxs => 2.0625,
+            Quantization::Iq1S => 1.5625,
+        }
+    }
+
+    /// 是否近似无损（f16/bf16/f32），用于向用户提示质量取舍。
+    pub const fn is_lossless_class(self) -> bool {
+        matches!(
+            self,
+            Quantization::F32 | Quantization::F16 | Quantization::Bf16
+        )
+    }
+
+    /// 单 token 权重读取放大系数。低比特量化在 CPU/GPU 上均需要反量化，
+    /// 会额外消耗算力；该系数用于算力需求估算的保守修正。
+    pub const fn dequant_penalty(self) -> f32 {
+        if self.is_lossless_class() {
+            1.0
+        } else if self.bits_per_weight() >= 6.0 {
+            1.05
+        } else if self.bits_per_weight() >= 4.0 {
+            1.10
+        } else {
+            1.25
+        }
+    }
+
+    /// GGUF 文件内使用的规范标识符（`general.file_type` 及文件名后缀）。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Quantization::F32 => "F32",
+            Quantization::F16 => "F16",
+            Quantization::Bf16 => "BF16",
+            Quantization::Q4_0 => "Q4_0",
+            Quantization::Q4_1 => "Q4_1",
+            Quantization::Q5_0 => "Q5_0",
+            Quantization::Q5_1 => "Q5_1",
+            Quantization::Q8_0 => "Q8_0",
+            Quantization::Q2K => "Q2_K",
+            Quantization::Q3KS => "Q3_K_S",
+            Quantization::Q3KM => "Q3_K_M",
+            Quantization::Q3KL => "Q3_K_L",
+            Quantization::Q4KS => "Q4_K_S",
+            Quantization::Q4KM => "Q4_K_M",
+            Quantization::Q5KS => "Q5_K_S",
+            Quantization::Q5KM => "Q5_K_M",
+            Quantization::Q6K => "Q6_K",
+            Quantization::Iq1S => "IQ1_S",
+            Quantization::Iq2Xxs => "IQ2_XXS",
+            Quantization::Iq2Xs => "IQ2_XS",
+            Quantization::Iq2S => "IQ2_S",
+            Quantization::Iq3Xxs => "IQ3_XXS",
+            Quantization::Iq3Xs => "IQ3_XS",
+            Quantization::Iq3S => "IQ3_S",
+            Quantization::Iq4Xs => "IQ4_XS",
+            Quantization::Iq4Nl => "IQ4_NL",
+        }
+    }
+
+    /// 从 GGUF 的 `general.file_type` 枚举值反解量化格式。
+    ///
+    /// 依据 llama.cpp `llama_ftype` 的公开枚举顺序。无法识别时返回 `None`，
+    /// 由调用方回退为**基于文件尺寸的实测位宽**推导，避免臆测。
+    pub fn from_gguf_file_type(ftype: u32) -> Option<Self> {
+        // llama_ftype: 0=ALL_F32,1=MOSTLY_F16,2=MOSTLY_Q4_0,3=MOSTLY_Q4_1,
+        // 7=MOSTLY_Q8_0, 8=MOSTLY_Q5_0, 9=MOSTLY_Q5_1, 10=MOSTLY_Q2_K,
+        // 11=MOSTLY_Q3_K_S,12=Q3_K_M,13=Q3_K_L,14=Q4_K_S,15=Q4_K_M,
+        // 16=Q5_K_S,17=Q5_K_M,18=Q6_K,19=IQ2_XXS,20=IQ2_XS,21=Q2_K_S,
+        // 22=IQ3_XS,23=IQ3_XXS,24=IQ1_S,25=IQ4_NL,26=IQ3_S,27=IQ3_M,
+        // 28=IQ2_S,29=IQ2_M,30=IQ4_XS,31=IQ1_M,32=BF16
+        Some(match ftype {
+            0 => Quantization::F32,
+            1 => Quantization::F16,
+            32 => Quantization::Bf16,
+            2 => Quantization::Q4_0,
+            3 => Quantization::Q4_1,
+            7 => Quantization::Q8_0,
+            8 => Quantization::Q5_0,
+            9 => Quantization::Q5_1,
+            10 | 21 => Quantization::Q2K,
+            11 => Quantization::Q3KS,
+            12 => Quantization::Q3KM,
+            13 => Quantization::Q3KL,
+            14 => Quantization::Q4KS,
+            15 => Quantization::Q4KM,
+            16 => Quantization::Q5KS,
+            17 => Quantization::Q5KM,
+            18 => Quantization::Q6K,
+            19 => Quantization::Iq2Xxs,
+            20 => Quantization::Iq2Xs,
+            22 => Quantization::Iq3Xs,
+            23 => Quantization::Iq3Xxs,
+            24 => Quantization::Iq1S,
+            25 => Quantization::Iq4Nl,
+            26 => Quantization::Iq3S,
+            28 => Quantization::Iq2S,
+            30 => Quantization::Iq4Xs,
+            _ => return None,
+        })
+    }
+
+    /// 大模型权重可用的全部量化格式，按体积从大到小排列。
+    /// 供资源评估引擎在「给定预算内挑最优量化」时遍历。
+    pub const ALL_DESCENDING: &'static [Quantization] = &[
+        Quantization::F32,
+        Quantization::F16,
+        Quantization::Bf16,
+        Quantization::Q8_0,
+        Quantization::Q6K,
+        Quantization::Q5KM,
+        Quantization::Q5KS,
+        Quantization::Q5_1,
+        Quantization::Q5_0,
+        Quantization::Q4KM,
+        Quantization::Q4KS,
+        Quantization::Q4_1,
+        Quantization::Q4_0,
+        Quantization::Iq4Xs,
+        Quantization::Iq4Nl,
+        Quantization::Q3KL,
+        Quantization::Q3KM,
+        Quantization::Q3KS,
+        Quantization::Iq3S,
+        Quantization::Iq3Xs,
+        Quantization::Iq3Xxs,
+        Quantization::Q2K,
+        Quantization::Iq2S,
+        Quantization::Iq2Xs,
+        Quantization::Iq2Xxs,
+        Quantization::Iq1S,
+    ];
+}
+
+impl fmt::Display for Quantization {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Quantization {
+    type Err = crate::error::MnError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let norm = s.trim().to_ascii_uppercase().replace('-', "_");
+        for q in Quantization::ALL_DESCENDING {
+            if q.as_str() == norm {
+                return Ok(*q);
+            }
+        }
+        Err(crate::error::MnError::bad_request(format!(
+            "未知量化格式 `{s}`，可选：{}",
+            Quantization::ALL_DESCENDING
+                .iter()
+                .map(|q| q.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )))
+    }
+}
 
 /// GGUF magic：小端读入时等于 `0x46554747`（"GGUF" 四字节按小端解释）。
 pub const GGUF_MAGIC: u32 = 0x4655_4747;
@@ -132,37 +359,22 @@ pub struct GgufInfo {
 }
 
 impl GgufInfo {
-    /// 转换为资源评估所需的 [`ModelSpec`]。
+    /// 由文件体积与量化位宽推导参数量（十亿为单位）。
     ///
-    /// 参数量由文件大小与量化位宽反推（比让用户填更准），
-    /// 若 `file_type` 缺失则用 4.5 bpw 的中位经验值。
-    pub fn to_model_spec(&self) -> ModelSpec {
+    /// 2026-12-07 core/base 语义归位：原 `to_model_spec` 的数值推导部分
+    /// 留在本模块（纯计算），`ModelSpec` 组装迁至 `core::model::model_spec_from_gguf`
+    /// （业务领域类型不进 base）。
+    pub fn derived_params_b(&self) -> f64 {
         let bpw = self
             .quant
             .map(|q| q.bits_per_weight())
             .unwrap_or(DEFAULT_BPW);
-        let params_b = if self.file_size_bytes > 0 {
+        if self.file_size_bytes > 0 {
             // 扣掉元数据/词表对齐的近似开销（约 1%）
             let params = (self.file_size_bytes as f64 * 8.0 / bpw as f64) / 1e9;
             params * 0.99
         } else {
             0.0
-        };
-        ModelSpec {
-            name: self
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("{}-{}L", self.architecture, self.n_layers)),
-            alias: None, // GGUF 解析时没有别名
-            params_b,
-            quant: self.quant.unwrap_or(Quantization::Q4KM),
-            n_layers: self.n_layers,
-            n_heads: self.n_heads,
-            n_kv_heads: self.n_kv_heads,
-            embedding_dim: self.embedding_dim,
-            vocab_size: self.vocab_size,
-            native_context: self.native_context,
-            file_size_bytes: self.file_size_bytes,
         }
     }
 }
@@ -449,7 +661,7 @@ fn enrich(e: MnError, path: &Path) -> MnError {
 }
 
 /// 从元数据映射中抽取架构参数。
-fn extract_info(
+pub fn extract_info(
     path: &Path,
     version: u32,
     tensor_count: u64,
@@ -796,28 +1008,6 @@ mod tests {
         let msg = e.to_string();
         assert!(msg.contains("block_count"), "got {msg}");
         assert!(msg.contains("attention.head_count"), "got {msg}");
-    }
-
-    #[test]
-    fn to_model_spec_derives_params_from_size() {
-        let bytes = build_test_gguf("qwen2", 28, 28, 4, 3584, 32768);
-        let (_v, _t, meta) = parse_reader(Cursor::new(&bytes), bytes.len() as u64).unwrap();
-        // 假设真实文件 4.68GB
-        let info = extract_info(Path::new("/t.gguf"), 3, 0, meta, 4_683_073_024).unwrap();
-        let spec = info.to_model_spec();
-        assert_eq!(spec.n_layers, 28);
-        assert_eq!(spec.n_kv_heads, 4);
-        assert!(spec.is_gqa());
-        assert_eq!(spec.native_context, 32768);
-        // 无 file_type → 默认 Q4_K_M
-        assert_eq!(spec.quant, Quantization::Q4KM);
-        // 参数量应在 7~9B 量级
-        assert!(
-            (7.0..9.0).contains(&spec.params_b),
-            "params={}",
-            spec.params_b
-        );
-        assert!(spec.validate().is_ok());
     }
 
     #[test]

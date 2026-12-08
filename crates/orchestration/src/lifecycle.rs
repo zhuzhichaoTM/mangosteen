@@ -124,7 +124,7 @@ impl Orchestrator {
                                 continue;
                             }
                         };
-                        if let Err(e) = mangosteen_provider::orchestrator::start_node_engine(
+                        if let Err(e) = mangosteen_engine::node::start_node_engine(
                             &target,
                             &workdir,
                             &launch_config,
@@ -138,9 +138,14 @@ impl Orchestrator {
                     // 云厂商实例路径
                     let mut cloud = self.cloud();
                     if let Some(o) = cloud.as_mut() {
-                        let running = o
-                            .is_service_running(provider, instance_id, cloud_plan.engine_port)
-                            .unwrap_or(false);
+                        let running = crate::engine_ops::is_service_running(
+                            o,
+                            provider,
+                            instance_id,
+                            cloud_plan.engine_port,
+                            None,
+                        )
+                        .unwrap_or(false);
 
                         if !running {
                             eprintln!("[restore] {id}：推理进程未运行，尝试启动");
@@ -151,9 +156,12 @@ impl Orchestrator {
                                     continue;
                                 }
                             };
-                            if let Err(e) =
-                                o.start_service(provider, instance_id, &cloud_plan, &launch_config)
-                            {
+                            if let Err(e) = crate::engine_ops::start_service(
+                                o,
+                                provider,
+                                instance_id,
+                                &launch_config,
+                            ) {
                                 errors.push(format!("{id}：启动推理进程失败：{e}"));
                                 continue;
                             }
@@ -410,7 +418,7 @@ impl Orchestrator {
     /// 查询云端实例的实际状态。
     fn query_instance_state(
         &self,
-        record: &mangosteen_base::state::DeploymentRecord,
+        record: &mangosteen_core::state::DeploymentRecord,
     ) -> Option<mangosteen_core::cloud::InstanceState> {
         let ComputeOrigin::Cloud {
             provider,
@@ -442,7 +450,7 @@ impl Orchestrator {
     /// - 自定义节点（device_id 非空）——云 API 查不到用户自己的机器；
     /// - `origin` 的 provider/instance_id 为空；
     /// - 云编排器不可用、driver 未注册、`describe` 查询失败。
-    fn node_is_running(&self, record: &mangosteen_base::state::DeploymentRecord) -> bool {
+    fn node_is_running(&self, record: &mangosteen_core::state::DeploymentRecord) -> bool {
         // 自定义节点：云 API 无法判断，保守走 SSH。
         if record
             .plan
@@ -639,7 +647,8 @@ impl Orchestrator {
                                     .map(|c| c.engine_port)
                                     .unwrap_or(8080);
                                 let engine = record.plan.cloud.as_ref().map(|c| c.engine.engine);
-                                if let Err(e) = o.stop_service_on_port_with_engine(
+                                if let Err(e) = crate::engine_ops::stop_service_on_port(
+                                    o,
                                     provider,
                                     instance_id,
                                     port,
@@ -878,7 +887,7 @@ impl Orchestrator {
     pub(crate) fn has_other_active_on_node(
         &self,
         current_id: &str,
-        current: &mangosteen_base::state::DeploymentRecord,
+        current: &mangosteen_core::state::DeploymentRecord,
     ) -> bool {
         let Ok(records) = self.state.list() else {
             // 读取失败时采取保守策略：不关机，避免误伤其它模型。
@@ -893,7 +902,7 @@ impl Orchestrator {
         })
     }
 
-    fn node_key(record: &mangosteen_base::state::DeploymentRecord) -> String {
+    fn node_key(record: &mangosteen_core::state::DeploymentRecord) -> String {
         let cloud = record.plan.cloud.as_ref();
         if let Some(device_id) = cloud.and_then(|c| c.device_id.as_deref()) {
             if !device_id.trim().is_empty() {
@@ -934,7 +943,7 @@ impl Orchestrator {
     /// 就不存在，且**不能**退化成按端口盲关——那会误删其它节点同端口隧道）。
     fn tunnel_target_for(
         &self,
-        record: &mangosteen_base::state::DeploymentRecord,
+        record: &mangosteen_core::state::DeploymentRecord,
     ) -> Option<mangosteen_engine::remote::SshTarget> {
         let cloud = record.plan.cloud.as_ref()?;
         // 自定义节点优先（device_id 非空）
@@ -960,7 +969,7 @@ impl Orchestrator {
     /// 本工具 `tunnels()` 与编排器 `cloud().tunnels_mut()` 各持一张隧道表，
     /// 两张都要清，否则残留 ssh 进程 + 本地端口泄漏。目标取不到时直接跳过，
     /// **绝不**退化为按 remote_port 关闭。
-    fn close_tunnel_for(&self, record: &mangosteen_base::state::DeploymentRecord) {
+    fn close_tunnel_for(&self, record: &mangosteen_core::state::DeploymentRecord) {
         let Some(c) = record.plan.cloud.as_ref() else {
             return;
         };
@@ -1034,9 +1043,13 @@ impl Orchestrator {
                     .map(|c| c.engine_port)
                     .unwrap_or(8080);
                 let engine = rec.plan.cloud.as_ref().map(|c| c.engine.engine);
-                if let Err(e) =
-                    o.stop_service_on_port_with_engine(provider, instance_id, engine_port, engine)
-                {
+                if let Err(e) = crate::engine_ops::stop_service_on_port(
+                    o,
+                    provider,
+                    instance_id,
+                    engine_port,
+                    engine,
+                ) {
                     return Err(MnError::Network {
                         stage: "删除节点并停止实例".to_string(),
                         reason: format!("实例 {instance_id} 可能仍在计费：{e}"),
@@ -1124,9 +1137,13 @@ impl Orchestrator {
         warnings: &mut Vec<String>,
     ) {
         if let Some(o) = self.cloud().as_ref() {
-            if let Err(e) =
-                o.stop_service_on_port_with_engine(provider, instance_id, engine_port, engine)
-            {
+            if let Err(e) = crate::engine_ops::stop_service_on_port(
+                o,
+                provider,
+                instance_id,
+                engine_port,
+                engine,
+            ) {
                 warnings.push(format!("停止推理进程：{e}"));
             }
         }
@@ -1220,7 +1237,12 @@ impl Orchestrator {
                     let busy_ports = if node_running {
                         match self.cloud().as_ref() {
                             Some(o) => {
-                                match o.engine_ports_busy(&provider, instance_id, &ENGINE_PORTS) {
+                                match crate::engine_ops::engine_ports_busy(
+                                    o,
+                                    &provider,
+                                    instance_id,
+                                    &ENGINE_PORTS,
+                                ) {
                                     Ok(v) => v,
                                     // SSH 不可达（实例已关机等）：无法探测，
                                     // 视为无占用（已关机的实例上没有监听）。
@@ -1505,7 +1527,12 @@ impl Orchestrator {
                 let others = self.other_deployments_on_instance(&provider, instance_id, id);
                 let mut warnings = Vec::new();
                 const ENGINE_PORTS: [u16; 2] = [8080, 8081];
-                let busy_ports = match o.engine_ports_busy(&provider, instance_id, &ENGINE_PORTS) {
+                let busy_ports = match crate::engine_ops::engine_ports_busy(
+                    o,
+                    &provider,
+                    instance_id,
+                    &ENGINE_PORTS,
+                ) {
                     Ok(v) => v,
                     // SSH 不可达（实例已关机等）：无法探测，视为无占用。
                     Err(e) => {
@@ -1518,7 +1545,8 @@ impl Orchestrator {
                     // 只按端口停本部署进程；端口与模型强绑定全局唯一，
                     // 不会误伤同节点其它模型的进程
                     let engine = record.plan.cloud.as_ref().map(|c| c.engine.engine);
-                    if let Err(e) = o.stop_service_on_port_with_engine(
+                    if let Err(e) = crate::engine_ops::stop_service_on_port(
+                        o,
                         &provider,
                         instance_id,
                         engine_port,
@@ -1556,9 +1584,13 @@ impl Orchestrator {
                 // 1) 先停推理进程（按端口精确停，失败不致命——它可能
                 //    本来就没跑）。端口与模型强绑定全局唯一。
                 let engine = record.plan.cloud.as_ref().map(|c| c.engine.engine);
-                if let Err(e) =
-                    o.stop_service_on_port_with_engine(&provider, instance_id, engine_port, engine)
-                {
+                if let Err(e) = crate::engine_ops::stop_service_on_port(
+                    o,
+                    &provider,
+                    instance_id,
+                    engine_port,
+                    engine,
+                ) {
                     warnings.push(format!("停止推理进程：{e}"));
                 }
                 // P0 优化（2026-11-21）：stop_service 保留密文与密钥，
@@ -1644,7 +1676,7 @@ impl Orchestrator {
     fn stop_service_on_self_hosted(
         &self,
         id: &str,
-        record: &mangosteen_base::state::DeploymentRecord,
+        record: &mangosteen_core::state::DeploymentRecord,
     ) -> MnResult<()> {
         let mut warnings = Vec::new();
         if let Some(cloud) = record.plan.cloud.as_ref() {
@@ -1871,7 +1903,7 @@ impl Orchestrator {
         self.state
             .set_status(id, DeploymentStatus::Provisioning, None)?;
 
-        let mark_failed = |st: &mangosteen_base::state::StateStore, e: &MnError| {
+        let mark_failed = |st: &mangosteen_core::state::StateStore, e: &MnError| {
             let _ = st.set_status(id, DeploymentStatus::Failed, Some(e.to_string()));
         };
 
@@ -1915,7 +1947,7 @@ impl Orchestrator {
                         format!("正在启动推理引擎：{}:{}", target.host, target.port),
                     );
                     let workdir = self.config().cloud.remote_workdir.clone();
-                    if let Err(e) = mangosteen_provider::orchestrator::start_node_engine(
+                    if let Err(e) = mangosteen_engine::node::start_node_engine(
                         &target,
                         &workdir,
                         &launch_config,
@@ -2002,7 +2034,8 @@ impl Orchestrator {
                     StageOutcome::Running,
                     format!("实例已运行，正在启动推理引擎：{instance_id}"),
                 );
-                if let Err(e) = o.start_service(provider, instance_id, &cloud_plan, &launch_config)
+                if let Err(e) =
+                    crate::engine_ops::start_service(o, provider, instance_id, &launch_config)
                 {
                     mark_failed(&self.state, &e);
                     return Err(e);
@@ -2234,7 +2267,8 @@ impl Orchestrator {
                     if vendor_managed {
                         if let Some(o) = self.cloud().as_mut() {
                             // 先停推理进程（可能已经起来了），再关机。
-                            let _ = o.stop_service_on_port(
+                            let _ = crate::engine_ops::stop_service_on_port(
+                                o,
                                 provider,
                                 instance_id,
                                 rec.plan
@@ -2242,6 +2276,7 @@ impl Orchestrator {
                                     .as_ref()
                                     .map(|c| c.engine_port)
                                     .unwrap_or(8080),
+                                None,
                             );
                             // 关机失败意味着仍在计费：这是唯一必须让用户知道的事。
                             if let Err(e) = o.power_off(provider, instance_id) {
@@ -2388,7 +2423,8 @@ impl Orchestrator {
                     if !provider.trim().is_empty() && !instance_id.trim().is_empty() {
                         if let Some(o) = self.cloud().as_mut() {
                             // 端口全局唯一绑定模型，直接按端口停
-                            let _ = o.stop_service_on_port_with_engine(
+                            let _ = crate::engine_ops::stop_service_on_port(
+                                o,
                                 provider,
                                 instance_id,
                                 port,
@@ -2713,8 +2749,6 @@ mod tests {
     // ===== 卸载节点状态预判（2026-12-05）：node_is_running 看护测试 =====
 
     use mangosteen_base::guard::AccessGuard;
-    use mangosteen_base::models::ModelStore;
-    use mangosteen_base::state::StateStore;
     use mangosteen_core::cloud::{
         AvailableSpec, DriverCapabilities, DriverRegistry, GpuSpec, Instance, InstanceSpec,
         InstanceState, NetworkEndpoint, ProviderDriver,
@@ -2722,11 +2756,13 @@ mod tests {
     use mangosteen_core::estimate::{Assessment, KvCacheType, Placement, ResourceRequirement};
     use mangosteen_core::hardware::{HardwareProfile, HostProfile};
     use mangosteen_core::model::{ModelSpec, Quantization};
+    use mangosteen_core::models::ModelStore;
     use mangosteen_core::plan::ComputeOrigin;
     use mangosteen_core::plan::{CloudPlan, DeploymentPlan, LocalPlan};
     use mangosteen_core::policy::{NodeSelector, ScoreWeights};
+    use mangosteen_core::state::StateStore;
     use mangosteen_core::MnResult;
-    use mangosteen_engine::LlamaCppEngine;
+    use mangosteen_engine::EngineBuildContext;
     use mangosteen_provider::net::TunnelManager;
     use mangosteen_provider::orchestrator::{CloudOrchestrator, OrchestratorConfig};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2844,7 +2880,7 @@ mod tests {
         provider: &str,
         instance_id: &str,
         device_id: Option<&str>,
-    ) -> mangosteen_base::state::DeploymentRecord {
+    ) -> mangosteen_core::state::DeploymentRecord {
         let spec = ModelSpec {
             name: "qwen".into(),
             alias: None,
@@ -2914,6 +2950,7 @@ mod tests {
                 remote_model: None,
                 node_ip: None,
                 requested_spec_id: None,
+                requested_image_id: None,
                 requested_gpu_model: None,
                 node_ssh_port: None,
                 node_ssh_user: None,
@@ -2928,7 +2965,7 @@ mod tests {
             created_at: 1_700_000_000,
             fallback_trail: vec![],
         };
-        let mut r = mangosteen_base::state::DeploymentRecord::from_plan(plan);
+        let mut r = mangosteen_core::state::DeploymentRecord::from_plan(plan);
         r.status = DeploymentStatus::Ready;
         r.updated_at = 1_700_000_000;
         r
@@ -2953,12 +2990,20 @@ mod tests {
             },
             accelerators: vec![],
         });
-        let engine = LlamaCppEngine::new(None, vec![], None);
+        let engine = EngineBuildContext::default();
         let mut reg = DriverRegistry::new();
         reg.register(Box::new(driver));
         let selector = NodeSelector::with_weights(ScoreWeights::default()).unwrap();
         let tunnels = TunnelManager::new(30500, 30510, "/nonexistent/ssh", None).unwrap();
-        let cloud = CloudOrchestrator::new(reg, selector, tunnels, OrchestratorConfig::default());
+        let orch_cfg = OrchestratorConfig {
+            engine_pre_download: Some(crate::engine_ops::engine_pre_download_hook(
+                String::new(),
+                String::new(),
+                String::new(),
+            )),
+            ..OrchestratorConfig::default()
+        };
+        let cloud = CloudOrchestrator::new(reg, selector, tunnels, orch_cfg);
         let tmp = std::env::temp_dir().join(format!(
             "mangosteen-node-test-{}-{:?}",
             std::process::id(),

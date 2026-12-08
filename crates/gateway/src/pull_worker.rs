@@ -108,7 +108,7 @@ pub fn spawn(
     job_id: String,
     source: ModelSource,
     model: ModelRef,
-    mut opts: mangosteen_base::DownloadOptions,
+    mut opts: mangosteen_core::DownloadOptions,
     register: RegisterHook,
     // 下载并登记成功后自动部署。`None` 表示只下载不部署（CLI 行为）。
     deploy: Option<DeployHooks>,
@@ -118,7 +118,7 @@ pub fn spawn(
     // 进度回调把字节数写回任务表
     let jobs_for_cb = jobs.clone();
     let id_for_cb = job_id.clone();
-    opts.on_progress = Some(mangosteen_base::download::ProgressSink(Arc::new(
+    opts.on_progress = Some(mangosteen_core::download::ProgressSink(Arc::new(
         move |done, total| {
             jobs_for_cb.set_progress(&id_for_cb, done, total);
         },
@@ -130,7 +130,7 @@ pub fn spawn(
     // 文件下完还会登记进台账，冒出个用户以为已经取消的「幽灵模型」。
     let jobs_for_cancel = jobs.clone();
     let id_for_cancel = job_id.clone();
-    opts.should_cancel = Some(mangosteen_base::download::CancelCheck(Arc::new(
+    opts.should_cancel = Some(mangosteen_core::download::CancelCheck(Arc::new(
         move || jobs_for_cancel.is_cancelled(&id_for_cancel),
     )));
 
@@ -190,7 +190,7 @@ pub fn spawn(
             // 先看到「跑不跑得动、占多少内存」再决定要不要花时间下载。
             //
             // 评估所需的 GGUF 元数据由 `prepare` 内部用 HTTP Range 取文件
-            // 头部拿到（见 `mangosteen_base::probe_remote_metadata`），
+            // 头部拿到（见 `mangosteen_core::probe_remote_metadata`），
             // 失败则降级为按体积粗估。
             if let Some(hooks) = deploy.as_ref() {
                 // 准备阶段开始前先看一次：用户可能在请求返回后就点了停止
@@ -280,7 +280,7 @@ pub fn spawn(
                     StageOutcome::Running,
                     match opts.expected_bytes {
                         Some(n) => {
-                            format!("开始下载 {}", mangosteen_base::download::human_bytes(n))
+                            format!("开始下载 {}", mangosteen_core::download::human_bytes(n))
                         }
                         None => "开始下载（源未提供总大小）".to_string(),
                     },
@@ -299,8 +299,8 @@ pub fn spawn(
             // HF 形态源（自建镜像）必须原样使用，不能被替换掉。
             let is_builtin_hf = matches!(source.name.as_str(), "hf-mirror" | "hf");
             if is_builtin_hf && source.kind == mangosteen_core::source::SourceKind::HuggingFace {
-                let candidates = mangosteen_base::download::huggingface_candidates(&model);
-                let ranked = mangosteen_base::download::ranked_candidates(
+                let candidates = mangosteen_core::download::huggingface_candidates(&model);
+                let ranked = mangosteen_core::download::ranked_candidates(
                     &candidates,
                     &opts.curl_bin,
                     PROBE_TIMEOUT_SECS,
@@ -311,10 +311,10 @@ pub fn spawn(
                 }
             }
 
-            match mangosteen_base::download_model(&source, &model, &opts, false) {
+            match mangosteen_core::download_model(&source, &model, &opts, false) {
                 Ok(dl) => {
                     if let Some(sha) = &dl.sha256 {
-                        let _ = mangosteen_base::download::write_sha_sidecar(&dl.path, sha);
+                        let _ = mangosteen_core::download::write_sha_sidecar(&dl.path, sha);
                     }
                     // 下载成功但用户已在最后一刻点了停止 → 回滚（含删文件）
                     if let Some(hooks) = deploy.as_ref() {
@@ -360,7 +360,7 @@ pub fn spawn(
                                     StageOutcome::Done,
                                     format!(
                                         "已下载 {} 并登记为 {}",
-                                        mangosteen_base::download::human_bytes(dl.bytes),
+                                        mangosteen_core::download::human_bytes(dl.bytes),
                                         model_id
                                     ),
                                 );
@@ -379,7 +379,7 @@ pub fn spawn(
                                 false,
                                 Some(format!(
                                     "文件已下载完成（{}），但无法登记为模型：{e}",
-                                    mangosteen_base::download::human_bytes(dl.bytes)
+                                    mangosteen_core::download::human_bytes(dl.bytes)
                                 )),
                             );
                             // 传输本身成功了，所以阶段是 Done；不能因为

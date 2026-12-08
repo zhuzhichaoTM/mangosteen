@@ -265,6 +265,13 @@ pub struct ModelDeploySpec {
     /// 模板驱动部署的默认 API 模型名（如 `qwen2.5-0.5b`），
     /// 让 curl 调用无需拼接量化后缀。优先级低于 CLI `--alias`。
     pub alias: Option<String>,
+    /// 云端镜像 ID（模板 `image_id:` 字段）。
+    ///
+    /// vLLM 等引擎对运行环境有硬性要求（CUDA 版本 / 预装框架），
+    /// 模板可声明专属镜像（如 `compshareImage-1t4y5aeosple`）。优先级：
+    /// CLI `--image` > 模板 `image_id` > 配置 options.image_id >
+    /// 驱动按 GPU 型号的默认镜像。`None` = 不覆写，走驱动默认链。
+    pub image_id: Option<String>,
     /// 主模型远端文件名
     pub model_file: String,
     /// 主模型完整下载地址
@@ -703,6 +710,9 @@ pub fn schema_for_text_with_model(
 ) -> Option<&'static dyn ModelTemplateSchema> {
     let raw = parse_raw(text).ok()?;
     let engine = raw.get("engine").unwrap_or("").trim().to_lowercase();
+    if engine == "vllm" {
+        return Some(&Qwen4VllmSchema);
+    }
     if engine == "strata" {
         return Some(&QwenFlashNextSchema);
     }
@@ -736,8 +746,12 @@ pub fn schema_for(model: &str) -> Option<&'static dyn ModelTemplateSchema> {
 
 /// 全部已注册 schema（供测试与兼容）。
 #[allow(dead_code)]
-static SCHEMAS: &[&dyn ModelTemplateSchema] =
-    &[&SimpleGgufSchema, &Qwen38Schema, &QwenFlashNextSchema];
+static SCHEMAS: &[&dyn ModelTemplateSchema] = &[
+    &SimpleGgufSchema,
+    &Qwen38Schema,
+    &QwenFlashNextSchema,
+    &Qwen4VllmSchema,
+];
 
 /// 当前支持的模型清单（从 BUILTIN_TEMPLATES 提取，供 CLI/UI 展示与校验）。
 ///
@@ -789,6 +803,7 @@ impl ModelTemplateSchema for SimpleGgufSchema {
                 .get("alias")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            image_id: None,
             model_file,
             download_url,
             aux_files: Vec::new(),
@@ -1001,6 +1016,7 @@ impl ModelTemplateSchema for Qwen38Schema {
                 .get("alias")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            image_id: None,
             model_file,
             download_url,
             aux_files,
@@ -1065,18 +1081,29 @@ impl ModelTemplateSchema for QwenFlashNextSchema {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        let Some(main_file) = model_files.first().cloned() else {
+        let Some(main_rel) = model_files.first().cloned() else {
             return Err(crate::MnError::config(
                 "config_template",
                 "模板 `model` 字段为空：至少需要一个模型文件名",
             ));
         };
-        let download_url = main_url(raw, &main_file)?;
+        let download_url = main_url(raw, &main_rel)?;
         // download_url 的拼接基准（resolve/main/ 之前），供分片与 aux 使用
         let base = download_url
             .rsplit_once("resolve/main/")
             .map(|(b, _)| format!("{b}resolve/main/"))
             .unwrap_or_else(|| download_url.clone());
+
+        // 落盘文件名取 basename（2026-12-07 修正）：Strata 0.2.28 的 qwen4
+        // GGUF 构建把模型文件平铺在 {data_dir}/models/qwen4-35b-a3b/（无
+        // quant 子目录，setup.py qwen4_folder），`model:` 字段里的
+        // `UD-Q4_K_XL/` 只是仓库相对路径。下载 URL 必须保留完整相对路径
+        //（否则 404），但 file_name 若带子目录会把文件下到
+        // models/qwen4-35b-a3b/UD-Q4_K_XL/，Strata 找不到已下载文件而
+        // 重复下载 36GB。对无子目录的模板（qwen3.8-flash-next 等）basename
+        // 与原值相同，行为不变。
+        let flat = |rel: &str| -> String { rel.rsplit('/').next().unwrap_or(rel).to_string() };
+        let main_file = flat(&main_rel);
 
         // 分片 2..N：作为 aux_files（下载清单统一遍历主+aux）
         // required=true：分片是主模型的一部分，下载失败必须阻断部署
@@ -1084,13 +1111,13 @@ impl ModelTemplateSchema for QwenFlashNextSchema {
         let shard_files: Vec<AuxFile> = model_files
             .iter()
             .skip(1)
-            .map(|file_name| AuxFile {
-                url: format!("{base}{file_name}"),
+            .map(|rel| AuxFile {
+                url: format!("{base}{rel}"),
                 sha256: builtin_file_sha256(
                     raw.get("model_id").unwrap_or(""),
-                    &file_name.to_lowercase(),
+                    &flat(rel).to_lowercase(),
                 ),
-                file_name: file_name.clone(),
+                file_name: flat(rel),
                 required: true,
             })
             .collect();
@@ -1104,9 +1131,12 @@ impl ModelTemplateSchema for QwenFlashNextSchema {
             .get_list("auxiliary_models")
             .iter()
             .filter_map(|item| {
-                let file_name = first_token(item)?;
+                let rel = first_token(item)?;
+                // URL 保留仓库相对路径（含 quant 子目录），落盘名取 basename
+                //（与主文件/shard 的平铺策略一致，见上方 flat 注释）
+                let file_name = flat(&rel);
                 Some(AuxFile {
-                    url: format!("{base}{file_name}"),
+                    url: format!("{base}{rel}"),
                     sha256: builtin_file_sha256(
                         raw.get("model_id").unwrap_or(""),
                         &file_name.to_lowercase(),
@@ -1185,6 +1215,10 @@ impl ModelTemplateSchema for QwenFlashNextSchema {
                 .get("alias")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            image_id: raw
+                .get("image_id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             model_file: main_file,
             download_url,
             aux_files,
@@ -1209,6 +1243,148 @@ impl ModelTemplateSchema for QwenFlashNextSchema {
             draft_cache_v: None,
             spec_type: None,
             extra_args,
+            model_params: parse_model_params(raw),
+            gpu_profiles: parse_gpu_profiles(raw)?,
+        })
+    }
+}
+
+/* ================================================== vLLM FP8 整仓库 schema */
+
+/// vLLM FP8 整仓库模板 schema（`engine: vllm` 分发）。
+///
+/// 与 GGUF 单文件 schema 的根本差异：**下载单位是仓库而不是文件**。
+/// safetensors 多分片 + config/tokenizer 等配置文件构成一个 HuggingFace
+/// 仓库，由 vLLM 插件的 `download_model` 整仓库预取（`hf download`），
+/// 因此：
+/// * `download_url` = `{source}/{repository}`（不是 `resolve/main/<file>`）；
+/// * `model_file` = 仓库名（模型落位目录名）；
+/// * `aux_files` 恒空（无单文件白名单，`HASHES` 为空表）；
+/// * vLLM 吞吐参数（§2.3）进 `extra_args`，由 VllmEngine 拼成 serve flags。
+pub struct Qwen4VllmSchema;
+
+impl ModelTemplateSchema for Qwen4VllmSchema {
+    fn model_names(&self) -> &'static [&'static str] {
+        &["qwen4-35b-a3b-fp8"]
+    }
+
+    fn parse(&self, raw: &RawTemplate) -> MnResult<ModelDeploySpec> {
+        let source = raw
+            .get("source")
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                crate::MnError::config(
+                    "config_template",
+                    "vLLM 模板缺少 `source`（下载站点，如 https://hf-mirror.com）",
+                )
+            })?;
+        let repository = require(raw, "repository")?;
+        // 整仓库地址（不是文件 URL）：VllmEngine::download_model 从中提取
+        // repo 并 `hf download <repo>`，`model_file` 为落位目录名。
+        let download_url = format!("{source}/{repository}");
+        let model_file = repository
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                crate::MnError::config(
+                    "config_template",
+                    format!("vLLM 模板 `repository` 字段无效：{repository}"),
+                )
+            })?
+            .to_string();
+
+        // vLLM serve 吞吐参数（设计文档 §2.3）。`--max-model-len` 以模板
+        // context 为初值；用户 --context 覆盖由 VllmEngine::launch_config
+        // 统一处理（剥离模板值，注入 plan.context_size，与 Strata 同策略）。
+        // 注意：FP8 checkpoint 自带量化元数据，vLLM 自动识别——不传
+        // `--quantization`（传了反而会用非内核路径重量化）。
+        let mut extra_args: Vec<String> = vec![
+            "--max-model-len".into(),
+            raw.get_u32("context").unwrap_or(65536).to_string(),
+            "--max-num-seqs".into(),
+            raw.get_u32("max_num_seqs").unwrap_or(16).to_string(),
+            "--max-num-batched-tokens".into(),
+            raw.get_u32("max_num_batched_tokens")
+                .unwrap_or(8192)
+                .to_string(),
+        ];
+        if raw.get_bool("enable_chunked_prefill").unwrap_or(true) {
+            extra_args.push("--enable-chunked-prefill".into());
+        }
+        if raw.get_bool("enable_prefix_caching").unwrap_or(true) {
+            extra_args.push("--enable-prefix-caching".into());
+        }
+        extra_args.push("--gpu-memory-utilization".into());
+        extra_args.push(
+            raw.get("gpu_memory_utilization")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "0.92".to_string()),
+        );
+        if raw.get_bool("trust_remote_code").unwrap_or(false) {
+            extra_args.push("--trust-remote-code".into());
+        }
+        if raw.get_bool("enable_auto_tool_choice").unwrap_or(false) {
+            extra_args.push("--enable-auto-tool-choice".into());
+        }
+        if let Some(p) = raw
+            .get("tool_call_parser")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            extra_args.push("--tool-call-parser".into());
+            extra_args.push(p);
+        }
+        if let Some(p) = raw
+            .get("reasoning_parser")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            extra_args.push("--reasoning-parser".into());
+            extra_args.push(p);
+        }
+
+        Ok(ModelDeploySpec {
+            template_name: raw.name.clone(),
+            engine: raw
+                .get("engine")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            sha256: None, // 整仓库下载，无单文件哈希
+            alias: raw
+                .get("alias")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            image_id: raw
+                .get("image_id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            model_file,
+            download_url,
+            aux_files: Vec::new(),
+            context: raw.get_u32("context").unwrap_or(65536),
+            gpu_layers: 99,
+            batch: 8192,
+            ubatch: 8192,
+            threads: None,
+            cache_k: "f16".into(),
+            cache_v: "f16".into(),
+            flash_attn: true,
+            mmproj: None,
+            draft_model: None,
+            draft_gpu_layers: None,
+            draft_n_max: None,
+            draft_cache_k: None,
+            draft_cache_v: None,
+            spec_type: None,
+            extra_args,
+            // vLLM FP8 资源预算由模板预编码（显存 48GB / 内存 32GB N-gram
+            // 锁页 / 磁盘 120GB），避免被 llama.cpp 显存公式误估。
+            resource_vram_bytes: raw.get_u64("resource_vram_bytes"),
+            resource_memory_bytes: raw.get_u64("resource_memory_bytes"),
+            resource_disk_bytes: raw.get_u64("resource_disk_bytes"),
             model_params: parse_model_params(raw),
             gpu_profiles: parse_gpu_profiles(raw)?,
         })
@@ -2177,6 +2353,7 @@ gpu_layers: 99"#;
             engine: None,
             sha256: None,
             alias: None,
+            image_id: None,
             model_file: "m.gguf".into(),
             download_url: "https://x/m.gguf".into(),
             aux_files: Vec::new(),

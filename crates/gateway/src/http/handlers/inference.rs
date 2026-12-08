@@ -436,7 +436,7 @@ pub(crate) fn rebuild_snapshot(
     };
     snapshot.clear();
     for record in records {
-        if record.status != mangosteen_base::state::DeploymentStatus::Ready {
+        if record.status != mangosteen_core::state::DeploymentStatus::Ready {
             continue;
         }
         let Some(port) = record.plan.local_access_port() else {

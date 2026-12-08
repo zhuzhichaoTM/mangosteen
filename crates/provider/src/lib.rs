@@ -18,15 +18,18 @@
 //! │  · 失败清理与重试                              │
 //! └──────────────────────────────────────────────┘
 //!      │
-//!      ├── drivers::autodl / ucloud / aliyun
+//!      ├── registry::BUILTIN_PROVIDER_REGISTRATIONS（静态清单 → 按 driver 名选择）
+//!      │    ├── compshare（UCloud RPC + SHA1 专用驱动）
+//!      │    └── REST_REGISTRATION（配置 profile 通用兜底）
 //!      └── net::TunnelManager（SSH 端口映射）
 //! ```
 //!
 //! ## 多云抽象的核心承诺
 //!
 //! 上层只调用 [`CloudOrchestrator`] 的方法，拿 [`Instance`] 结构；
-//! 新增服务商只需在 [`drivers`] 里加一个 `impl ProviderDriver` 并在
-//! [`registry`] 注册，**不改动本文件与网关任何代码**。
+//! 新增服务商只需实现 `ProviderDriver`、导出 `pub static REGISTRATION`、
+//! 在 [`registry`] 的静态清单加一行，**不改动注册表构建逻辑与网关 /
+//! 编排器 / CLI 任何代码**（与引擎静态注册同构）。
 //!
 //! [`Instance`]: mangosteen_core::cloud::Instance
 
@@ -38,5 +41,8 @@ pub mod registry;
 
 pub use compshare::CompshareDriver;
 pub use net::TunnelManager;
-pub use orchestrator::{CloudOrchestrator, OrchestratorConfig, Provisioned};
-pub use registry::build_registry;
+pub use orchestrator::{CloudOrchestrator, OrchestratorConfig};
+pub use registry::{
+    build_registry, build_registry_with_registrations, ProviderBuildContext, ProviderRegistration,
+    BUILTIN_PROVIDER_REGISTRATIONS, REST_REGISTRATION,
+};

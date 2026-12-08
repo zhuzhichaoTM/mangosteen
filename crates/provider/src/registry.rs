@@ -1,26 +1,26 @@
-//! 驱动注册表构建：配置驱动的动态加载点。
+//! 驱动注册表构建：静态清单驱动的动态加载点。
 //!
 //! 归属：**算力执行层 · 多云统一适配层**。
 //!
 //! ## 加载规则
 //!
-//! 遍历 `config.providers`，对每个启用的服务商：
+//! 遍历 `BUILTIN_PROVIDER_REGISTRATIONS`，按配置的 `driver` 名选第一个
+//! 匹配的注册项，把通用 [`ProviderBuildContext`] 交给它的工厂：
 //!
-//! 0. 若 `driver` 是**协议形态特殊**的服务商（当前为 `compshare`：
-//!    UCloud RPC + SHA1 签名，无法用字段映射表达）→ 转交
-//!    `cloud::compshare` 构造专用驱动；
-//! 1. 若配置带了 `profile` 段 → 用它构造 [`RestDriver`]（**配置路径**）；
-//! 2. 否则查内置 profile（autodl / ucloud / aliyun）→ 构造 [`RestDriver`]；
-//! 3. 都没有 → 记入 `skipped`，**不中断**其它服务商的加载。
+//! 1. 专用驱动（当前为 `compshare`：UCloud RPC + SHA1 签名，无法用字段
+//!    映射表达）由自己的模块导出 [`ProviderRegistration`]；
+//! 2. 通用 REST 驱动是清单最后一个兜底项（`driver = "*"`），吃配置里的
+//!    `profile` 段或内置 profile；
+//! 3. 都没匹配到 → 记入 `skipped`，**不中断**其它服务商的加载。
 //!
 //! 「部分失败不中断」是关键：某个服务商密钥没配好，不该导致整个客户端不可用。
 //! 这与「部署失败自动降级重试」的容错哲学一致。
 //!
-//! ## 为什么第 0 步要排在最前
+//! ## 框架零感知
 //!
-//! `compshare` 若走通用 REST 路径会构造出一个「看起来注册成功、实际调不通」
-//! 的驱动：签名算法无法用 `AuthStyle` 表达。必须先分流，避免用户拿到
-//! 一个假就绪的服务商。
+//! 本文件**不含任何厂商专属分支或字面量**。新增云厂商只需：
+//! 实现 `ProviderDriver` → 导出 `pub static REGISTRATION` → 在清单加一行。
+//! 本文件与网关、编排器、CLI 一行不动（与引擎静态注册同构）。
 
 use std::sync::Arc;
 
@@ -30,6 +30,52 @@ use mangosteen_core::{MnError, MnResult};
 
 use super::drivers::rest::SharedRestDriver;
 use super::drivers::{builtin_profile, Credentials, CurlTransport, RestDriverProfile, Transport};
+
+/// 驱动构造上下文：框架传给注册项的通用参数。
+///
+/// 与 `mangosteen_engine::EngineBuildContext` 同构——上层只装配「配置值」，
+/// 不认识任何具体云厂商类型。新增服务商不改本结构、不改构造签名。
+pub struct ProviderBuildContext<'a> {
+    /// 配置里的服务商实例名（如 `compshare-prod`）。
+    pub name: &'a str,
+    /// 该服务商的完整配置（driver / secret / options / profile / priority）。
+    pub provider_config: &'a ProviderConfig,
+    /// 传输层工厂。body 走 stdin 避免私钥派生参数进 argv 被 `ps` 看到。
+    pub make_transport: &'a dyn Fn() -> Arc<dyn Transport + Send + Sync>,
+}
+
+/// 云厂商静态注册项。
+///
+/// 每个驱动模块导出一个 `pub static REGISTRATION`，声明自己的驱动名与
+/// 工厂函数；框架只遍历清单，不 `match` 具体厂商。
+#[derive(Debug, Clone, Copy)]
+pub struct ProviderRegistration {
+    /// 配置里 `driver = "..."` 的匹配标识；`"*"` 表示兜底项（必须放最后）。
+    pub driver: &'static str,
+    /// 从通用上下文构造驱动实例。
+    pub factory: fn(&ProviderBuildContext<'_>) -> MnResult<Box<dyn ProviderDriver>>,
+}
+
+impl ProviderRegistration {
+    /// 该注册项是否服务给定驱动名（大小写不敏感，与旧 `handles` 语义一致）。
+    pub fn matches(&self, driver: &str) -> bool {
+        self.driver == "*" || self.driver.eq_ignore_ascii_case(driver.trim())
+    }
+}
+
+/// 通用 REST 驱动的注册项：配置 profile 路径的兜底实现。
+///
+/// 必须是清单最后一项——专用驱动优先，避免「看似注册成功、实际调不通」。
+pub static REST_REGISTRATION: ProviderRegistration = ProviderRegistration {
+    driver: "*",
+    factory: register_rest,
+};
+
+/// 内置驱动清单（唯一来源，进程级静态）。
+///
+/// 新增云厂商只在此加一行引用；未适配的驱动名由兜底项给出明确拒绝。
+pub static BUILTIN_PROVIDER_REGISTRATIONS: &[&ProviderRegistration] =
+    &[&crate::compshare::REGISTRATION, &REST_REGISTRATION];
 
 /// 构建结果。
 pub struct RegistryBuild {
@@ -54,6 +100,20 @@ pub fn build_registry_with<F>(config: &Config, make_transport: F) -> RegistryBui
 where
     F: Fn() -> Arc<dyn Transport + Send + Sync>,
 {
+    build_registry_with_registrations(config, make_transport, BUILTIN_PROVIDER_REGISTRATIONS)
+}
+
+/// 从配置与指定清单构建注册表。
+///
+/// 这是自动扩展的通用入口：框架代码不变，注入不同清单即可获得不同驱动集。
+pub fn build_registry_with_registrations<F>(
+    config: &Config,
+    make_transport: F,
+    registrations: &[&ProviderRegistration],
+) -> RegistryBuild
+where
+    F: Fn() -> Arc<dyn Transport + Send + Sync>,
+{
     let mut registry = DriverRegistry::new();
     let mut skipped = Vec::new();
 
@@ -62,7 +122,7 @@ where
             skipped.push((name.clone(), "未启用（enabled = false）".to_string()));
             continue;
         }
-        match build_one(name, pc, &make_transport) {
+        match build_one(name, pc, &make_transport, registrations) {
             Ok(driver) => registry.register(driver),
             Err(e) => skipped.push((name.clone(), user_facing_reason(&e))),
         }
@@ -88,74 +148,38 @@ fn user_facing_reason(e: &MnError) -> String {
     }
 }
 
-/// 构建单个驱动。
+/// 按静态清单构建单个驱动。框架层无厂商分支。
 fn build_one<F>(
     name: &str,
     pc: &ProviderConfig,
     make_transport: &F,
+    registrations: &[&ProviderRegistration],
 ) -> MnResult<Box<dyn ProviderDriver>>
 where
     F: Fn() -> Arc<dyn Transport + Send + Sync>,
 {
-    // 0. 优云智算：UCloud RPC + SHA1 签名（通用 REST profile 表达不了），
-    //    走 `compshare` 专用驱动。这是当前唯一内置、经验证的云厂商。
-    if crate::compshare::handles(&pc.driver) {
-        return build_compshare(name, pc, make_transport);
-    }
-
-    // 1. 解析 profile：内置优先，配置可覆盖
-    let profile = resolve_profile(name, pc)?;
-
-    // 2. 解析凭证
-    let creds = resolve_credentials(name, pc)?;
-
-    // 3. 构造驱动
-    let transport = make_transport();
-    let driver = SharedRestDriver::from_shared(profile, creds, transport)?;
-    Ok(Box::new(driver))
+    let ctx = ProviderBuildContext {
+        name,
+        provider_config: pc,
+        make_transport,
+    };
+    let registration = registrations
+        .iter()
+        .find(|r| r.matches(&pc.driver))
+        .ok_or_else(|| MnError::DriverUnavailable {
+            provider: format!("{}（驱动 `{}` 未注册）", name, pc.driver),
+        })?;
+    (registration.factory)(&ctx)
 }
 
-/// 构造优云智算驱动。
-///
-/// 凭证分两段：`PublicKey` 放在 `options.public_key`（公开标识），
-/// `PrivateKey` 走 `secret`（可加密来源）。这一点与 REST 服务商不同，
-/// 所以单独一条路径。
-fn build_compshare<F>(
-    name: &str,
-    pc: &ProviderConfig,
-    make_transport: &F,
-) -> MnResult<Box<dyn ProviderDriver>>
-where
-    F: Fn() -> Arc<dyn Transport + Send + Sync>,
-{
-    let private_key = resolve_private_key(name, pc)?;
-    let transport: Arc<dyn crate::compshare::Transport + Send + Sync> = make_transport();
-    let driver = crate::compshare::build_from_options(name, &pc.options, &private_key, transport)?;
-    Ok(Box::new(driver))
-}
-
-/// 解析私钥（`secret` 字段）。
-///
-/// 错误文案以「优云智算需要申请 API 公钥和私钥」开头、附注册链接；
-/// `build_registry_with` 的 `user_facing_reason` 会剥掉「配置项 `field`
-/// 非法：」前缀，doctor / cloud providers 展示时即为干净的申请引导。
-fn resolve_private_key(name: &str, pc: &ProviderConfig) -> MnResult<String> {
-    if pc.secret.is_none() {
-        return Err(MnError::config(
-            format!("providers.{name}.secret"),
-            "优云智算需要申请 API 公钥和私钥，申请链接:\
-             https://passport.compshare.cn/register?referral_code=D7ulbLWjdVHCJ0gNwdFxoa",
-        ));
-    }
-    let key = pc.secret.resolve(mangosteen_platform::paths::real_env)?;
-    if key.trim().is_empty() {
-        return Err(MnError::config(
-            format!("providers.{name}.secret"),
-            "优云智算需要申请 API 公钥和私钥，申请链接:\
-             https://passport.compshare.cn/register?referral_code=D7ulbLWjdVHCJ0gNwdFxoa",
-        ));
-    }
-    Ok(key)
+/// 通用 REST 驱动工厂：配置 profile 或内置 profile + 凭证。
+fn register_rest(ctx: &ProviderBuildContext<'_>) -> MnResult<Box<dyn ProviderDriver>> {
+    let profile = resolve_profile(ctx.name, ctx.provider_config)?;
+    let creds = resolve_credentials(ctx.name, ctx.provider_config)?;
+    let transport = (ctx.make_transport)();
+    Ok(Box::new(SharedRestDriver::from_shared(
+        profile, creds, transport,
+    )?))
 }
 
 /// 解析 profile。
@@ -241,7 +265,8 @@ fn profile_uses_double_header(profile: &serde_json::Value) -> bool {
 
 /// 检查配置能否构成可用的云端能力，返回人类可读的诊断。
 ///
-/// 供 `mangosteen doctor` 使用。
+/// 供 `mangosteen doctor` 使用。与构建走同一条注册路径——
+/// 诊断说「可用」就一定能注册成功，反之亦然。
 pub fn diagnose(config: &Config) -> Vec<String> {
     let mut out = Vec::new();
     let enabled: Vec<&String> = config
@@ -257,31 +282,16 @@ pub fn diagnose(config: &Config) -> Vec<String> {
     }
 
     for name in enabled {
-        let pc = &config.providers[name];
-
-        // 优云智算走专用驱动，**没有** REST profile——漏掉这个分流会让诊断
-        // 输出「无内置 profile，将被跳过」这种与事实相反的警告。
-        // body 走 stdin：UCloud 签名参数含私钥派生值，进 argv 会被 `ps` 看到。
-        if crate::compshare::handles(&pc.driver) {
-            let built = build_compshare(name, pc, &|| {
-                Arc::new(CurlTransport::with_body_via_stdin(30)) as Arc<dyn Transport + Send + Sync>
-            });
-            if let Err(e) = built {
-                out.push(format!("服务商 `{name}`：{e}"));
-            }
-            continue;
-        }
-
-        match resolve_credentials(name, pc) {
-            Ok(_) => {
-                if builtin_profile(&pc.driver).is_none() && pc.profile.is_none() {
-                    out.push(format!(
-                        "服务商 `{name}`：驱动 `{}` 无内置 profile 且未提供 profile 段，将被跳过",
-                        pc.driver
-                    ));
-                }
-            }
-            Err(e) => out.push(format!("服务商 `{name}`：{e}")),
+        let make =
+            || Arc::new(CurlTransport::with_body_via_stdin(30)) as Arc<dyn Transport + Send + Sync>;
+        if let Err(e) = build_one(
+            name,
+            &config.providers[name],
+            &make,
+            BUILTIN_PROVIDER_REGISTRATIONS,
+        ) {
+            let reason = user_facing_reason(&e);
+            out.push(format!("服务商 `{name}`：{reason}"));
         }
     }
 
@@ -439,6 +449,7 @@ mod tests {
 
     #[test]
     fn missing_env_secret_is_reported() {
+        std::env::set_var("MANGOSTEEN_ABSENT_TOKEN_XYZ", "");
         let mut c = base_config();
         c.providers.insert(
             "compshare".into(),
@@ -447,6 +458,7 @@ mod tests {
         let r = build_registry_with(&c, mock_factory());
         assert!(r.registry.is_empty());
         assert!(r.skipped[0].1.contains("环境变量"), "got {:?}", r.skipped);
+        std::env::remove_var("MANGOSTEEN_ABSENT_TOKEN_XYZ");
     }
 
     #[test]
@@ -481,7 +493,7 @@ mod tests {
         );
     }
 
-    // ---------------------------------------------------------- compshare 分流
+    // ---------------------------------------------------------- 静态注册
 
     #[test]
     fn compshare_is_registered_via_driver() {
@@ -564,7 +576,7 @@ mod tests {
 
     #[test]
     fn compshare_driver_name_is_not_confused_with_ucloud_profile() {
-        // 配置 profile 与 compshare 专用驱动是两条路径，不能混淆
+        // 配置 profile 与专用驱动是两条路径，不能混淆
         assert!(crate::compshare::handles("compshare"));
         assert!(!crate::compshare::handles("ucloud"));
         assert!(builtin_profile("ucloud").is_none());
@@ -598,5 +610,69 @@ mod tests {
         let d = diagnose(&c);
         assert!(d.is_empty(), "合法配置不应有告警：{d:?}");
         std::env::remove_var("MANGOSTEEN_TEST_COMPSHARE_SK");
+    }
+
+    /// 新厂商只需一个静态注册项即可被框架自动加载——本测试用注入清单模拟，
+    /// 证明 registry.rs 的构建逻辑对厂商零感知。
+    #[test]
+    fn new_vendor_registers_without_framework_change() {
+        struct Dummy;
+        impl ProviderDriver for Dummy {
+            fn name(&self) -> &str {
+                "dummy-vendor"
+            }
+            fn display_name(&self) -> &str {
+                "Dummy Vendor"
+            }
+            fn capabilities(&self) -> mangosteen_core::cloud::DriverCapabilities {
+                mangosteen_core::cloud::DriverCapabilities::default()
+            }
+            fn list_available_specs(&self) -> MnResult<Vec<mangosteen_core::cloud::AvailableSpec>> {
+                Ok(vec![])
+            }
+            fn create(
+                &self,
+                _spec_id: &str,
+                _name: Option<&str>,
+            ) -> MnResult<mangosteen_core::cloud::Instance> {
+                unimplemented!()
+            }
+            fn start(&self, _id: &str) -> MnResult<mangosteen_core::cloud::Instance> {
+                unimplemented!()
+            }
+            fn stop(&self, _id: &str) -> MnResult<mangosteen_core::cloud::Instance> {
+                unimplemented!()
+            }
+            fn destroy(&self, _id: &str) -> MnResult<()> {
+                unimplemented!()
+            }
+            fn describe(&self, _id: &str) -> MnResult<mangosteen_core::cloud::Instance> {
+                unimplemented!()
+            }
+            fn list(&self) -> MnResult<Vec<mangosteen_core::cloud::Instance>> {
+                Ok(vec![])
+            }
+        }
+
+        fn register(_ctx: &ProviderBuildContext<'_>) -> MnResult<Box<dyn ProviderDriver>> {
+            Ok(Box::new(Dummy))
+        }
+        static DUMMY: ProviderRegistration = ProviderRegistration {
+            driver: "dummy-vendor",
+            factory: register,
+        };
+
+        let mut c = base_config();
+        c.providers.insert(
+            "dummy".into(),
+            provider("dummy-vendor", SecretRef::Inline("tok".into()), true),
+        );
+        // 注入清单只含新厂商：框架构建逻辑一行未改，自动识别并注册。
+        let r = build_registry_with_registrations(&c, mock_factory(), &[&DUMMY]);
+        assert_eq!(r.registry.len(), 1, "skipped: {:?}", r.skipped);
+        assert_eq!(
+            r.registry.get("dummy-vendor").unwrap().display_name(),
+            "Dummy Vendor"
+        );
     }
 }

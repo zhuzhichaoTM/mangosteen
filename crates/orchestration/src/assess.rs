@@ -344,7 +344,7 @@ impl Assessor {
     #[deprecated(note = "使用 evaluate_spec（模板参数）或 evaluate_estimated（纯粗估）代替")]
     pub fn evaluate_file(&self, path: &Path, req: &DeploymentRequest) -> MnResult<Evaluated> {
         let info = gguf::parse_file(path)?;
-        let spec = info.to_model_spec();
+        let spec = mangosteen_core::model::model_spec_from_gguf(&info);
         spec.validate().map_err(|reason| MnError::GgufFormat {
             path: path.to_path_buf(),
             reason,
@@ -380,7 +380,7 @@ impl Assessor {
         info: &mangosteen_core::gguf::GgufInfo,
         req: &DeploymentRequest,
     ) -> Evaluated {
-        self.evaluate_spec(&info.to_model_spec(), req)
+        self.evaluate_spec(&mangosteen_core::model::model_spec_from_gguf(info), req)
     }
 
     /// 仅凭「名字 + 量化 + 字节数」的**粗估**评估。

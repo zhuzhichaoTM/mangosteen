@@ -74,6 +74,7 @@ pub(crate) fn legacy_spec(
                 .clone()
                 .unwrap_or_else(|| "default".to_string()),
             alias: None,
+            image_id: None,
             engine: None,
             sha256: None,
             model_file: remote_file,
@@ -128,6 +129,7 @@ pub(crate) fn legacy_spec(
             .clone()
             .unwrap_or_else(|| "default".to_string()),
         alias: None,
+        image_id: None,
         engine: None,
         sha256: None,
         model_file: remote_file.clone(),

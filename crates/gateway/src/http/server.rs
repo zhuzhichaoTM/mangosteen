@@ -221,7 +221,7 @@ impl GatewayServer {
             if let Ok(records) = gw.list_deployments() {
                 if let Ok(mut snapshot) = backend_snapshot.write() {
                     for record in records {
-                        if record.status != mangosteen_base::state::DeploymentStatus::Ready {
+                        if record.status != mangosteen_core::state::DeploymentStatus::Ready {
                             continue;
                         }
                         let Some(port) = record.plan.local_access_port() else {

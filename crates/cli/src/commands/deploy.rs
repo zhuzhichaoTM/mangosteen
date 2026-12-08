@@ -19,8 +19,8 @@
 
 use std::time::Duration;
 
-use mangosteen_base::state::DeploymentStatus;
-use mangosteen_base::state::RunStatus;
+use mangosteen_core::state::DeploymentStatus;
+use mangosteen_core::state::RunStatus;
 use mangosteen_core::{MnError, MnResult};
 use mangosteen_gateway::DeploymentRequest;
 
@@ -631,7 +631,7 @@ fn cloud_placement_label(plan: &mangosteen_core::plan::DeploymentPlan) -> String
 
 /// 打印完整的部署结果（从台账记录）。
 fn print_deploy_result_full(
-    record: &mangosteen_base::state::DeploymentRecord,
+    record: &mangosteen_core::state::DeploymentRecord,
     gw: &mangosteen_gateway::Gateway,
 ) {
     let plan = &record.plan;

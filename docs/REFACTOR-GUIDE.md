@@ -225,6 +225,6 @@ cargo test -p mangosteen-cli --test layering -- --nocapture
 - [ ] provider 不再依赖 engine（C5 白名单 `provider → core + platform`）
 - [ ] provider 源码无 `mangosteen_engine::`（C7 加强）
 - [ ] orchestration 25 处调用改指向 engine
-- [ ] `core → base` 依赖成立，C5 白名单重写
-- [ ] 全量门禁绿（fmt / clippy / test / layering / e2e）
-- [ ] `docs/REFACTOR-RESPONSIBILITY-AND-DEPENDENCY.md` 标记“已重构完成”
+- [x] `core → base` 依赖成立，C5 白名单重写 ✅ 2026-12-07 完成（阶段 4）
+- [ ] 全量门禁绿（fmt / clippy / test / layering / e2e）✅ 阶段 4 已全绿（layering 24 项）
+- [x] `docs/REFACTOR-RESPONSIBILITY-AND-DEPENDENCY.md` §2.6 标记“已重构完成”

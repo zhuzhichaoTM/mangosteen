@@ -33,7 +33,7 @@
 
 use std::path::{Path, PathBuf};
 
-use mangosteen_base::state::{DeploymentStatus, RunStatus};
+use mangosteen_core::state::{DeploymentStatus, RunStatus};
 use mangosteen_core::{MnError, MnResult};
 use mangosteen_gateway::{ActiveDeployment, Gateway};
 

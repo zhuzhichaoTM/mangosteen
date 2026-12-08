@@ -283,7 +283,7 @@ pub fn run(args: Args) -> MnResult<i32> {
                 Ok(_) => {
                     cfg.gateway.api_key =
                         mangosteen_core::config::SecretRef::File(key_path.clone());
-                    let store = mangosteen_base::config::ConfigStore::platform_default(None);
+                    let store = mangosteen_core::config::ConfigStore::platform_default(None);
                     if let Err(e) = store.save(&cfg) {
                         eprintln!("[gateway-auth] ⚠ Inline key 迁移后配置写回失败（{e}），本次会话临时生效");
                     } else {
@@ -334,7 +334,7 @@ pub fn run(args: Args) -> MnResult<i32> {
             .and_then(|gw| gw.list_deployments())
             .map(|records| {
                 records.iter().any(|r| {
-                    r.status == mangosteen_base::state::DeploymentStatus::Ready
+                    r.status == mangosteen_core::state::DeploymentStatus::Ready
                         && matches!(
                             r.plan.origin,
                             mangosteen_core::plan::ComputeOrigin::Cloud { .. }
@@ -400,7 +400,7 @@ pub fn run(args: Args) -> MnResult<i32> {
                 }
             }
             // 持久化（写回 config.toml，600 权限；api_key 已是 File 引用）
-            let store = mangosteen_base::config::ConfigStore::platform_default(None);
+            let store = mangosteen_core::config::ConfigStore::platform_default(None);
             if let Err(e) = store.save(&cfg) {
                 eprintln!("[gateway-auth] ⚠ 自动开启鉴权配置写入失败（{e}），本次会话临时开启");
             }

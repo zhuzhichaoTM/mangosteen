@@ -47,8 +47,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use mangosteen_base::state::{DeploymentRecord, DeploymentStatus};
 use mangosteen_core::config::InferenceEngine;
+use mangosteen_core::state::{DeploymentRecord, DeploymentStatus};
 
 use crate::gateway::Gateway;
 use crate::protocol::BackendTarget;
@@ -270,7 +270,7 @@ pub fn spawn_runtime_probe(
                 // 且推理正常却永远显示 unactive/未就绪；改为本地隧道探活。
                 let mapped = {
                     let gw = gateway.as_ref();
-                    match gw.engines_registry().get(t.engine) {
+                    match gw.engines_registry().by_name(t.engine.id()) {
                         Some(plugin) => plugin.probe_local(
                             "127.0.0.1",
                             t.port.unwrap(),

@@ -32,9 +32,9 @@
 
 use std::path::{Path, PathBuf};
 
-use mangosteen_core::{MnError, MnResult};
+use mangosteen_base::{MnError, MnResult};
 
-use crate::fs as pfs;
+use mangosteen_base::fs as pfs;
 
 /// 一次 askpass 会话的两个临时文件：脚本本身 + 密码 sidecar。
 ///
@@ -115,7 +115,7 @@ pub const fn null_device_path() -> &'static str {
 /// 指纹不符直接拒绝（防中间人）。文件不存在时降级旧行为（/dev/null +
 /// accept-new，兼容未引导场景）。路径固定在 {config_dir}/ssh_known_hosts。
 pub fn pinned_known_hosts_path() -> std::path::PathBuf {
-    crate::paths::config_dir(&crate::paths::real_env).join("ssh_known_hosts")
+    mangosteen_base::paths::config_dir(&mangosteen_base::paths::real_env).join("ssh_known_hosts")
 }
 
 /// 生成本平台的 askpass 脚本 + 密码文件。

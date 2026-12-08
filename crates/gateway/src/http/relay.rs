@@ -177,14 +177,12 @@ impl GatewayServer {
         // ---- 拉起 curl ----
         let timeout = self.upstream_timeout.max(Duration::from_secs(600));
         let mut cmd = std::process::Command::new("curl");
-        cmd.arg("--no-buffer")
-            .arg("--silent")
-            .arg("--show-error")
-            .arg("--noproxy")
-            .arg("*")
-            .arg("--max-time")
-            .arg(timeout.as_secs().to_string())
-            .arg("-X")
+        cmd.arg("--no-buffer");
+        // 统一安全参数（禁重定向，防 Bearer 头随 30x 泄露）。
+        for arg in mangosteen_platform::curl::args(timeout.as_secs()) {
+            cmd.arg(arg);
+        }
+        cmd.arg("-X")
             .arg("POST")
             .arg("-H")
             .arg("Content-Type: application/json");

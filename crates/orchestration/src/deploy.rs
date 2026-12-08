@@ -229,10 +229,12 @@ impl Orchestrator {
         // 未适配的引擎必须**明确拒绝并说明**，绝不假装能跑：
         // 假装的结果是用户等到超时才发现根本没有服务在监听。
         let engine = self.config().local.engine;
-        if !self.engines_registry.has(engine) {
+        // 按推理名称（InferenceEngine::id()，与设置页下发值一致）选插件：
+        // 未注册就明确拒绝，不写引擎专属名单。
+        if self.engines_registry.by_name(engine.id()).is_none() {
             return Err(MnError::bad_request(format!(
                 "当前推理引擎为 {}，但该引擎尚未适配（未注册插件）。\n\
-                 请在设置页改用已支持的引擎（如 llama.cpp / Ollama / Strata），\
+                 请在设置页改用已支持的引擎（如 llama.cpp / Strata / vLLM），\
                  或使用命令行工具自行启动 {}。",
                 engine.display_name(),
                 engine.display_name()

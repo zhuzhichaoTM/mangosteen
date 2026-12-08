@@ -33,11 +33,11 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use mangosteen_base::state::StateStore;
-use mangosteen_base::ModelStore;
 use mangosteen_core::config::{Config, SchedulerConfig};
+use mangosteen_core::models::ModelStore;
+use mangosteen_core::state::StateStore;
 use mangosteen_core::MnResult;
-use mangosteen_engine::LlamaCppEngine;
+use mangosteen_engine::EngineBuildContext;
 pub use mangosteen_orchestration::deployment::{
     CloudCandidateBrief, CloudInstanceBrief, CloudPreview, DeploymentPreview, PreparedDeployment,
 };
@@ -62,7 +62,7 @@ pub struct GatewayBuilder {
     ///
     /// 必须可覆盖：内置模板补齐与设置页保存都会写配置，若测试注入的
     /// 配置走平台默认路径，就会覆盖开发者本机的真实 `config.toml`。
-    config_store_override: Option<mangosteen_base::config::ConfigStore>,
+    config_store_override: Option<mangosteen_core::config::ConfigStore>,
 }
 
 impl GatewayBuilder {
@@ -81,7 +81,7 @@ impl GatewayBuilder {
     /// 覆盖配置持久化目标。
     ///
     /// **测试必须调用**：否则内置模板补齐会把测试配置写进真实用户配置。
-    pub fn config_store(mut self, store: mangosteen_base::config::ConfigStore) -> Self {
+    pub fn config_store(mut self, store: mangosteen_core::config::ConfigStore) -> Self {
         self.config_store_override = Some(store);
         self
     }
@@ -133,9 +133,10 @@ impl GatewayBuilder {
         let engine_path = self
             .engine_path
             .or_else(|| self.config.local.engine_path.clone());
-        let local_engine = LlamaCppEngine::from_config(engine_path, Some(log_dir.clone()))
-            .with_engine_env(self.config.local.engine_env.clone())
-            .with_auto_library_path(self.config.local.auto_library_path);
+        // 只装配框架级构造上下文；具体引擎由静态注册清单按名称实例化，
+        // 网关不认识 LlamaCppEngine / StrataEngine 等具体类型。
+        let engine_ctx =
+            EngineBuildContext::from_config(&self.config, engine_path, Some(log_dir.clone()));
 
         // 云端编排器：始终构造（即使当前无启用的服务商），以便后续
         // 通过 UI 配置密钥后能热重建驱动（reload_cloud_drivers 需要
@@ -173,11 +174,21 @@ impl GatewayBuilder {
                 github_proxy: self.config.cloud.github_proxy.clone(),
                 llama_server_sha256: self.config.cloud.llama_server_sha256.clone(),
                 engine_urls: self.config.cloud.engine_urls(),
+                engine_pre_download: Some(
+                    mangosteen_orchestration::engine_ops::engine_pre_download_hook(
+                        self.config.cloud.llama_server_url.clone(),
+                        self.config.cloud.github_proxy.clone(),
+                        self.config.cloud.llama_server_sha256.clone(),
+                    ),
+                ),
                 ..Default::default()
             },
         ));
 
-        let guard = mangosteen_base::AccessGuard::from_config(&self.config.storage);
+        let guard = mangosteen_base::AccessGuard::new(
+            self.config.storage.allowed_read_roots.clone(),
+            self.config.storage.max_model_bytes,
+        );
         let models = ModelStore::new(model_index_path, guard, self.config.storage.verify_hash);
         let state = StateStore::new(state_path);
 
@@ -218,7 +229,7 @@ impl GatewayBuilder {
         let orch = mangosteen_orchestration::Orchestrator::new(
             self.config,
             assessor,
-            local_engine,
+            engine_ctx,
             cloud,
             state,
             models,

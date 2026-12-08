@@ -9,6 +9,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+mangosteen-base = { workspace = true }
 mangosteen-core = { workspace = true }
 mangosteen-platform = { workspace = true }
 serde = { workspace = true }

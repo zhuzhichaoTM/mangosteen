@@ -452,6 +452,24 @@ pub trait ProviderDriver: Send + Sync {
     /// 创建实例。`spec_id` 来自 [`AvailableSpec::spec_id`]。
     fn create(&self, spec_id: &str, name: Option<&str>) -> MnResult<Instance>;
 
+    /// 创建实例（带镜像覆写，2026-12-07）。
+    ///
+    /// `image_id` 来自部署计划（`CloudPlan.requested_image_id`：CLI
+    /// `--image` 或模板 `image_id:` 字段），优先级高于驱动配置的默认
+    /// 镜像。vLLM FP8 等引擎需要预装框架的专属镜像，通用 CUDA 镜像
+    /// 起不来服务，必须支持按计划覆写。`None` = 不覆写，等价 `create`。
+    ///
+    /// 默认实现忽略覆写（未适配的驱动按各自默认镜像创建）。
+    fn create_with_image(
+        &self,
+        spec_id: &str,
+        name: Option<&str>,
+        image_id: Option<&str>,
+    ) -> MnResult<Instance> {
+        let _ = image_id;
+        self.create(spec_id, name)
+    }
+
     /// 启动实例。
     fn start(&self, instance_id: &str) -> MnResult<Instance>;
 

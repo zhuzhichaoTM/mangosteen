@@ -76,7 +76,10 @@ impl GatewayServer {
 
         let guard = {
             let gw = self.gateway.as_ref();
-            mangosteen_base::AccessGuard::from_config(&gw.config().storage)
+            mangosteen_base::AccessGuard::new(
+                gw.config().storage.allowed_read_roots.clone(),
+                gw.config().storage.max_model_bytes,
+            )
         };
 
         // 访问控制：越权直接拒绝

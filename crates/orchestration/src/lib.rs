@@ -28,6 +28,7 @@
 pub mod assess;
 pub mod backend;
 pub mod deployment;
+pub mod engine_ops;
 #[path = "runtime.rs"]
 pub mod orchestrator;
 pub mod perf;

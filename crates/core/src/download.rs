@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use mangosteen_core::source::{ModelRef, ModelSource};
-use mangosteen_core::{gguf, MnError, MnResult};
+use crate::source::{ModelRef, ModelSource};
+use mangosteen_base::{gguf, MnError, MnResult};
 
 /// 下载结果。
 #[derive(Debug, Clone)]
@@ -285,7 +285,7 @@ fn fetch_header_bytes(url: &str, opts: &DownloadOptions, n: u64) -> MnResult<Hea
     let head_path = dir.join(format!(
         "mn-hdr-{}-{}.txt",
         std::process::id(),
-        mangosteen_core::time::now_unix_millis()
+        mangosteen_base::time::now_unix_millis()
     ));
 
     let mut cmd = Command::new(&opts.curl_bin);
@@ -1415,7 +1415,7 @@ fn _touch(p: &Path) -> MnResult<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mangosteen_core::source::ModelSource;
+    use crate::source::ModelSource;
 
     #[test]
     fn human_bytes_scales() {
@@ -1547,7 +1547,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "mn-dl-test-{}-{}",
             std::process::id(),
-            mangosteen_core::time::now_unix_millis()
+            mangosteen_base::time::now_unix_millis()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("m.gguf");

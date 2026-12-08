@@ -20,8 +20,7 @@
 
 use std::path::{Path, PathBuf};
 
-use mangosteen_core::config::StorageConfig;
-use mangosteen_core::{MnError, MnResult};
+use crate::error::{MnError, MnResult};
 
 /// 文件访问检查器。
 #[derive(Debug, Clone)]
@@ -33,18 +32,11 @@ pub struct AccessGuard {
 }
 
 impl AccessGuard {
-    /// 由存储配置构造。
+    /// 由授权根目录与单文件体积上限构造。
     ///
-    /// 授权范围 = `allowed_read_roots`。
-    pub fn from_config(cfg: &StorageConfig) -> Self {
-        let roots = cfg.allowed_read_roots.to_vec();
-        Self {
-            roots,
-            max_bytes: cfg.max_model_bytes,
-        }
-    }
-
-    /// 直接指定授权根目录（测试与特殊场景用）。
+    /// 2026-12-07 core/base 语义归位：原 `from_config(&StorageConfig)`
+    /// 把 base 耦合到 core 的业务配置类型，改为裸参数——业务侧
+    /// （gateway）自行从 `StorageConfig` 取字段传入。
     pub fn new(roots: Vec<PathBuf>, max_bytes: u64) -> Self {
         Self { roots, max_bytes }
     }
@@ -60,9 +52,9 @@ impl AccessGuard {
     /// 以免检查与使用之间的路径发生变化（TOCTOU）。
     pub fn check_read(&self, path: &Path) -> MnResult<PathBuf> {
         // 1. 授权范围
-        let real = mangosteen_platform::fs::canonicalize_for_access(path);
+        let real = crate::fs::canonicalize_for_access(path);
         if !self.roots.iter().any(|r| {
-            let rr = mangosteen_platform::fs::canonicalize_for_access(r);
+            let rr = crate::fs::canonicalize_for_access(r);
             real.starts_with(&rr)
         }) {
             return Err(MnError::AccessDenied {
@@ -95,8 +87,8 @@ impl AccessGuard {
                 path: path.to_path_buf(),
                 reason: format!(
                     "文件 {} 超过上限 {}",
-                    mangosteen_platform::fs::human_bytes(meta.len()),
-                    mangosteen_platform::fs::human_bytes(self.max_bytes)
+                    crate::fs::human_bytes(meta.len()),
+                    crate::fs::human_bytes(self.max_bytes)
                 ),
             });
         }
@@ -130,9 +122,9 @@ impl AccessGuard {
             path: path.to_path_buf(),
             reason: "路径无父目录".to_string(),
         })?;
-        let real_parent = mangosteen_platform::fs::canonicalize_for_access(parent);
+        let real_parent = crate::fs::canonicalize_for_access(parent);
         if !self.roots.iter().any(|r| {
-            let rr = mangosteen_platform::fs::canonicalize_for_access(r);
+            let rr = crate::fs::canonicalize_for_access(r);
             real_parent.starts_with(&rr)
         }) {
             return Err(MnError::AccessDenied {
@@ -297,15 +289,9 @@ mod tests {
     }
 
     #[test]
-    fn from_config_builds_union_of_roots() {
+    fn new_builds_union_of_roots() {
         let d = tmpdir("fromcfg");
-        let cfg = StorageConfig {
-            default_source: "modelscope".to_string(),
-            allowed_read_roots: vec![d.join("extra")],
-            verify_hash: false,
-            max_model_bytes: 42,
-        };
-        let g = AccessGuard::from_config(&cfg);
+        let g = AccessGuard::new(vec![d.join("extra")], 42);
         assert_eq!(g.roots().len(), 1);
         assert_eq!(g.max_bytes, 42);
         fs::remove_dir_all(&d).ok();

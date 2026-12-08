@@ -22,8 +22,10 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use mangosteen_base::{AccessGuard, ModelStore, StateStore};
+use mangosteen_base::AccessGuard;
 use mangosteen_core::config::{Config, StorageConfig};
+use mangosteen_core::models::ModelStore;
+use mangosteen_core::state::StateStore;
 use mangosteen_gateway::{DeploymentRequest, Gateway, GatewayBuilder};
 
 // ---------------------------------------------------------------- 测试脚手架
@@ -196,7 +198,10 @@ HTTPServer((host, port), H).serve_forever()
 
     /// 组装网关。
     fn gateway(&self, cfg: Config) -> Gateway {
-        let guard = AccessGuard::from_config(&cfg.storage);
+        let guard = AccessGuard::new(
+            cfg.storage.allowed_read_roots.clone(),
+            cfg.storage.max_model_bytes,
+        );
         let models = ModelStore::new(self.index_path(), guard, false);
         let state = StateStore::new(self.state_path());
         GatewayBuilder::new(cfg)
@@ -207,7 +212,7 @@ HTTPServer((host, port), H).serve_forever()
             // **必须**注入隔离的配置存储。网关启动会把内置模板"补缺"落盘，
             // 若不指定，它会写到真实用户配置路径——跑一次测试就把开发者
             // 本机的 config.toml 改成测试用的临时目录与空服务商列表。
-            .config_store(mangosteen_base::config::ConfigStore::new(
+            .config_store(mangosteen_core::config::ConfigStore::new(
                 mangosteen_core::config::ConfigPaths {
                     explicit: None,
                     user_config_dir: self.root.join("cfg"),
@@ -507,7 +512,7 @@ fn e2e_register_assess_deploy_stop() {
     let after = gw.get_deployment(&id).expect("get").expect("exists");
     assert_eq!(
         after.status,
-        mangosteen_base::state::DeploymentStatus::Destroyed
+        mangosteen_core::state::DeploymentStatus::Destroyed
     );
     // 端口应被释放
     let mut freed = false;
@@ -608,7 +613,7 @@ fn e2e_local_failure_degrades_and_reports_accurately() {
     assert_eq!(all.len(), 1);
     assert_eq!(
         all[0].status,
-        mangosteen_base::state::DeploymentStatus::Failed
+        mangosteen_core::state::DeploymentStatus::Failed
     );
     assert!(all[0].error.is_some());
 }
@@ -2145,7 +2150,7 @@ fn e2e_search_filters_non_gguf_repos() {
         {"id":"c/also-gguf","downloads":80,"tags":[]},
         {"id":"d/dataset","downloads":70,"tags":["dataset"]}
     ]"#;
-    let repos = mangosteen_base::download::parse_repo_list_for_test(json).unwrap();
+    let repos = mangosteen_core::download::parse_repo_list_for_test(json).unwrap();
     assert_eq!(repos.len(), 4);
 
     let gguf: Vec<_> = repos.iter().filter(|r| r.has_gguf).collect();
@@ -2186,18 +2191,18 @@ fn e2e_engine_selection_defaults_to_llama_cpp_and_rejects_unsupported() {
         assert!(ids.contains(&want), "缺少引擎 {want}");
     }
 
-    // llama.cpp 与 ollama 已实现；其余三种未适配
+    // llama.cpp、Ollama 与 vLLM 已实现；其余两种未适配
     assert!(InferenceEngine::LlamaCpp.is_supported());
     assert!(
         InferenceEngine::Ollama.is_supported(),
         "Ollama 走「复用守护进程」模式，已实现"
     );
     assert!(InferenceEngine::Ollama.reuses_external_service());
-    for e in [
-        InferenceEngine::Vllm,
-        InferenceEngine::Sglang,
-        InferenceEngine::TensorrtLlm,
-    ] {
+    assert!(
+        InferenceEngine::Vllm.is_supported(),
+        "vLLM 已实现 EnginePlugin（FP8 safetensors 路径）"
+    );
+    for e in [InferenceEngine::Sglang, InferenceEngine::TensorrtLlm] {
         assert!(
             !e.is_supported(),
             "{} 尚未适配，不能标成 supported",
@@ -2232,7 +2237,7 @@ fn e2e_deploy_rejects_unsupported_engine() {
     let engine = env.write_fake_engine();
     let gguf = env.write_gguf("q.gguf", 4096);
     let mut cfg = env.config(&engine);
-    cfg.local.engine = InferenceEngine::Vllm; // 切到未适配引擎
+    cfg.local.engine = InferenceEngine::Sglang; // 切到未适配引擎
     let gw = env.gateway(cfg);
     gw.models().register_local(&gguf, None).unwrap();
 
@@ -2240,7 +2245,7 @@ fn e2e_deploy_rejects_unsupported_engine() {
     let err = gw.deploy(&req).expect_err("未适配引擎必须拒绝部署");
     let msg = err.to_string();
     assert!(
-        msg.contains("vLLM") && (msg.contains("尚未适配") || msg.contains("未适配")),
+        msg.contains("SGLang") && (msg.contains("尚未适配") || msg.contains("未适配")),
         "拒绝原因应说明引擎未适配，实际：{msg}"
     );
     assert!(
@@ -2252,7 +2257,7 @@ fn e2e_deploy_rejects_unsupported_engine() {
 /// 搜索/下载不再按格式过滤，但要标识格式。
 #[test]
 fn e2e_download_accepts_any_format_and_labels_it() {
-    use mangosteen_base::download::detect_format;
+    use mangosteen_core::download::detect_format;
 
     // 常见格式都能识别
     assert_eq!(detect_format("model-q4.gguf"), "gguf");
@@ -2271,7 +2276,7 @@ fn e2e_download_accepts_any_format_and_labels_it() {
         {"rfilename":"pytorch_model.bin","size":300},
         {"rfilename":"imatrix_unsloth.gguf","size":50}
     ]"#;
-    let files = mangosteen_base::download::parse_files_for_test(json).unwrap();
+    let files = mangosteen_core::download::parse_files_for_test(json).unwrap();
     assert_eq!(files.len(), 4, "任何格式都应列出，不做过滤");
 
     // 格式标识正确，辅助数据额外标注

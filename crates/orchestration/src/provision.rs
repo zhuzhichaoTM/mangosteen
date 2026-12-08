@@ -53,7 +53,8 @@ impl Orchestrator {
         &self,
         plan: &mangosteen_core::plan::CloudPlan,
     ) -> MnResult<mangosteen_core::plan::EngineLaunchConfig> {
-        let Some(plugin) = self.engines_registry.get(plan.engine.engine) else {
+        // 部署按推理名称选引擎插件（框架静态注册 -> 注册表查询）。
+        let Some(plugin) = self.engines_registry.by_name(plan.engine.engine.id()) else {
             return Err(MnError::bad_request(format!(
                 "云端部署记录中的推理引擎 {} 尚未适配",
                 plan.engine.engine.display_name()
@@ -259,7 +260,29 @@ impl Orchestrator {
 
         // 远端下载进度 → 阶段说明（回调来自轮询线程，只做内存写入）
         let total = cloud_plan.download_bytes;
+        // 下载全程台账心跳：看门狗以 updated_at 判 provisioning 超时
+        // （PROVISIONING_TIMEOUT_SECS=600s），而大模型下载（vLLM FP8
+        // 整仓库 60GB+）30+ 分钟不写台账会被误杀。这里按 ≥30s 节流
+        // touch，让看门狗感知仍在推进。用 AtomicU64 存「上次心跳的
+        // unix 秒」，0 表示从未心跳。
+        let last_beat = std::sync::atomic::AtomicU64::new(0);
         let progress = |done: u64, expected: Option<u64>| {
+            let now = mangosteen_core::time::now_unix() as u64;
+            let prev = last_beat.load(std::sync::atomic::Ordering::Relaxed);
+            if now.saturating_sub(prev) >= 30
+                && last_beat
+                    .compare_exchange(
+                        prev,
+                        now,
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                if let Err(e) = self.state.touch(&id) {
+                    eprintln!("[cloud] ⚠ {id} 下载心跳刷新台账失败：{e}");
+                }
+            }
             let total_text = expected
                 .or(total)
                 .map(mangosteen_platform::fs::human_bytes)
@@ -419,7 +442,13 @@ impl Orchestrator {
                 // 先按端口停本部署的进程（可能已起来），再关机。
                 // 端口与大模型强绑定且全局唯一（2026-12-02 用户裁决）：
                 // 直接按 engine_port 精确停止，不再按模型名模糊匹配。
-                let _ = o.stop_service_on_port(provider, instance_id, cloud.engine_port);
+                let _ = crate::engine_ops::stop_service_on_port(
+                    o,
+                    provider,
+                    instance_id,
+                    cloud.engine_port,
+                    None,
+                );
                 if let Err(e) = o.power_off(provider, instance_id) {
                     note = format!("{err}；且实例 {instance_id} 关机失败，可能仍在计费：{e}");
                 } else {
@@ -468,17 +497,87 @@ impl Orchestrator {
     ///
     /// ## 每个文件的判定
     ///
-    /// 交给 [`mangosteen_provider::orchestrator::download_model_node`]：真实远端
-    /// 文件大小严格匹配（缺期望大小时先取源站 `Content-Length`）+ GGUF 魔数。
+    /// 交给 [`mangosteen_core::remote_model_download::download_model_node_inner`]：
+    /// `.download.ok` 标记 + 文件非空 + GGUF 魔数（按 `ModelFileKind` 判定）。
     /// 只有它返回成功，才认为该文件可用于加载。
+    ///
+    /// ## 插件多态分发（2026-12-07）
+    ///
+    /// 覆写了 `EnginePlugin::download_model` 的插件（vLLM：整仓库
+    /// hf download 预取）返回 `Ok(Some(path))` 表示模型已就位，短路
+    /// 默认 manifest 流程；默认实现 `Ok(None)` 的引擎（llama.cpp /
+    /// Strata）走下方原流程。这是**插件接口调用**，不是引擎 if 分支
+    /// ——符合军规一（引擎差异收敛插件）。
     fn download_all_node_models(
         &self,
+        id: &str,
         ssh: &SshTarget,
+        workdir: &str,
         cloud_plan: &mut mangosteen_core::plan::CloudPlan,
         progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
         sink: crate::progress::ProgressSink<'_>,
     ) -> MnResult<()> {
         use crate::progress::{DeployStage, StageOutcome};
+
+        // 插件多态分发：插件返回 Some(path) 表示模型已就位（如 vLLM 整仓库
+        // 预取），短路默认 manifest 流程。默认 Ok(None) 走原流程。
+        //
+        // 插件下载可能长达数小时（vLLM FP8 整仓库 60GB+）且**不经过**
+        // 下方 manifest 的进度回调——看门狗会误杀。起独立心跳线程按 30s
+        // 周期 touch 台账，插件返回后停掉（与健康检查阶段心跳同模式）。
+        if let Some(plugin) = mangosteen_engine::plugin::plugin_for(cloud_plan.engine.engine) {
+            stage_enter(
+                sink,
+                DeployStage::Downloading,
+                "准备模型仓库（插件多态分发）".to_string(),
+            );
+            // 下载所有权由插件声明（通用能力，非引擎分支）：EngineManaged
+            // 表示引擎按名自管下载 + 预处理，框架跳过 manifest 下载阶段。
+            // 清理历史遗留布局也属于引擎自己的存储知识，交给插件执行。
+            if plugin.model_provisioning(&cloud_plan.engine.extra_args)
+                == mangosteen_engine::plugin::ModelProvisioning::EngineManaged
+            {
+                plugin.prepare_engine_managed_model(ssh, workdir, &cloud_plan.engine.extra_args)?;
+                stage_done(
+                    sink,
+                    DeployStage::Downloading,
+                    "模型下载由引擎自管（按名下载 + 预处理），框架仅做实例准备与健康检查"
+                        .to_string(),
+                );
+                return Ok(());
+            }
+            let beat_id = id.to_string();
+            let beat_state = self.state.clone();
+            let beat_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let beat_handle = {
+                let stop = beat_stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_secs(30));
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Err(e) = beat_state.touch(&beat_id) {
+                            eprintln!("[cloud] ⚠ {beat_id} 插件下载心跳刷新台账失败：{e}");
+                        }
+                    }
+                })
+            };
+            let fetched = plugin.download_model(ssh, workdir, cloud_plan);
+            beat_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = beat_handle.join();
+            let fetched = fetched?;
+            if let Some(path) = fetched {
+                cloud_plan.model_path = path.clone();
+                cloud_plan.engine.model_path = path;
+                stage_done(
+                    sink,
+                    DeployStage::Downloading,
+                    "模型仓库已就位（插件预取完成）".to_string(),
+                );
+                return Ok(());
+            }
+        }
 
         let hf_token = self
             .config()
@@ -643,7 +742,7 @@ impl Orchestrator {
             // 不存在于 unsloth/Qwen3.8-27B-GGUF 仓库，导致 default 模板
             // 部署失败；修复后辅助文件缺失不再卡死部署）。
             let is_aux = path != main_model_path;
-            let downloaded = match mangosteen_provider::orchestrator::download_model_node_inner(
+            let downloaded = match mangosteen_core::remote_model_download::download_model_node_inner(
                 ssh,
                 &file_plan,
                 hf_token.as_deref(),
@@ -794,7 +893,16 @@ impl Orchestrator {
             .cloud
             .engine_install_url_for_gpu(cloud_plan.engine.engine, gpu_model.as_deref());
         let engine_url = engine_url_binding.as_deref();
-        if let Err(e) = mangosteen_provider::orchestrator::configure_node(
+        // 节点环境准备（provider 职责，2026-12-07 职责归位）：SSH 探活 →
+        // 下载依赖安装 → 建模型目录。原 configure_node 前半段的节点配置
+        // 动作已剥离到 provider，engine::node::install_engine 只剩引擎
+        // 下载与可执行校验。
+        if let Err(e) =
+            mangosteen_provider::orchestrator::prepare_node_environment(&ssh, &device.workdir)
+        {
+            return Err(stage_fail(sink, DeployStage::Configuring, e.to_string()));
+        }
+        if let Err(e) = mangosteen_engine::node::install_engine(
             &ssh,
             &device.workdir,
             cloud_plan.engine.engine,
@@ -805,7 +913,7 @@ impl Orchestrator {
         ) {
             return Err(stage_fail(sink, DeployStage::Configuring, e.to_string()));
         }
-        // Installing：引擎二进制已就绪（configure_node 内已完成下载 + test -x）
+        // Installing：引擎二进制已就绪（install_engine 内已完成下载 + test -x）
         stage_enter(
             sink,
             DeployStage::Installing,
@@ -840,7 +948,15 @@ impl Orchestrator {
         // 引擎自管存储（Strata/Ollama）的文件检查与显存预检在启动阶段跳过
         // （supports_model_path=false），但下载阶段仍走预下载链路，
         // 保证下载进度可见、断点续传可控（2026-11-22 用户裁决）。
-        if let Err(e) = self.download_all_node_models(&ssh, &mut cloud_plan, progress, sink) {
+        // vLLM 插件覆写 download_model（整仓库预取），多态短路默认流程。
+        if let Err(e) = self.download_all_node_models(
+            id,
+            &ssh,
+            &device.workdir,
+            &mut cloud_plan,
+            progress,
+            sink,
+        ) {
             return Err(stage_fail(sink, DeployStage::Downloading, e.to_string()));
         }
 
@@ -1053,7 +1169,15 @@ impl Orchestrator {
             .cloud
             .engine_install_url_for_gpu(cloud_plan.engine.engine, gpu_model.as_deref());
         let engine_url = engine_url_binding.as_deref();
-        if let Err(e) = mangosteen_provider::orchestrator::configure_node(
+        // 节点环境准备（provider 职责，2026-12-07 职责归位）：SSH 探活 →
+        // 下载依赖安装 → 建模型目录；随后 engine::node::install_engine
+        // 只负责引擎下载与可执行校验。
+        if let Err(e) =
+            mangosteen_provider::orchestrator::prepare_node_environment(&ssh, &p.workdir)
+        {
+            return Err(stage_fail(sink, DeployStage::Configuring, e.to_string()));
+        }
+        if let Err(e) = mangosteen_engine::node::install_engine(
             &ssh,
             &p.workdir,
             cloud_plan.engine.engine,
@@ -1064,7 +1188,7 @@ impl Orchestrator {
         ) {
             return Err(stage_fail(sink, DeployStage::Configuring, e.to_string()));
         }
-        // Installing：引擎二进制已就绪（configure_node 内已完成下载 + test -x）
+        // Installing：引擎二进制已就绪（install_engine 内已完成下载 + test -x）
         stage_enter(
             sink,
             DeployStage::Installing,
@@ -1100,7 +1224,10 @@ impl Orchestrator {
         // 引擎自管存储的文件检查与显存预检在启动阶段跳过
         // （supports_model_path=false），但下载阶段仍走预下载链路，
         // 保证下载进度可见、断点续传可控（2026-11-22 用户裁决）。
-        if let Err(e) = self.download_all_node_models(&ssh, &mut cloud_plan, progress, sink) {
+        // vLLM 插件覆写 download_model（整仓库预取），多态短路默认流程。
+        if let Err(e) =
+            self.download_all_node_models(id, &ssh, &p.workdir, &mut cloud_plan, progress, sink)
+        {
             return Err(stage_fail(sink, DeployStage::Downloading, e.to_string()));
         }
         perf.leave("模型下载完成");
@@ -1417,7 +1544,7 @@ impl Orchestrator {
                 }
             }
         }
-        let started = mangosteen_provider::orchestrator::start_node_engine(
+        let started = mangosteen_engine::node::start_node_engine(
             &ssh,
             &workdir,
             &launch_config,
@@ -1468,7 +1595,8 @@ impl Orchestrator {
                 .map(|p| p.probe_ready("127.0.0.1", engine_port, tls_on, model_size, api_key))
                 .unwrap_or_else(|| mangosteen_engine::plugin::ReadyProbe {
                     command_template: format!(
-                        "curl -fsS --max-time 3 http://127.0.0.1:{engine_port}{health_path} >/dev/null 2>&1 && echo ready || echo not_ready"
+                        "{} http://127.0.0.1:{engine_port}{health_path} >/dev/null 2>&1 && echo ready || echo not_ready",
+                        mangosteen_platform::curl::shell_prefix(&[], 3)
                     ),
                     url: format!("http://127.0.0.1:{engine_port}{health_path}"),
                     ready_budget_secs: 300,
@@ -1498,7 +1626,8 @@ impl Orchestrator {
                 format!("http://127.0.0.1:{engine_port}{health_path}")
             };
             let dedup_probe = format!(
-                "curl -fsS --max-time 3 {dedup_curl_opts} '{dedup_url}' 2>/dev/null | grep -q '{model_name}' && echo already_running || echo not_running"
+                "{} '{dedup_url}' 2>/dev/null | grep -q '{model_name}' && echo already_running || echo not_running",
+                mangosteen_platform::curl::shell_prefix(&[dedup_curl_opts.as_str()], 3)
             );
             let mut already_running = false;
             if let Ok(out) = mangosteen_engine::remote::ssh_exec(&ssh, &dedup_probe, 15) {
@@ -1670,13 +1799,81 @@ impl Orchestrator {
         // Bug 3 修复：证书钉扎路径传入 wait_http_ready_full，
         // https 探测用 --cacert 强校验替代 --insecure。
         let cacert = tls_cert_path.as_deref().map(std::path::Path::new);
-        let health_result = mangosteen_engine::remote::wait_http_ready_full(
-            &health,
-            timeout,
-            Duration::from_secs(2),
-            api_key,
-            cacert,
-        );
+        // 启动/健康检查阶段台账心跳：大模型加载（vLLM FP8 60GB 权重
+        // 进显存可达数分钟）期间原有逻辑不写台账，看门狗同样可能误杀。
+        // wait_http_ready_full 是阻塞调用，先起一个心跳线程按 30s 周期
+        // touch，调用返回后停掉。心跳失败只打日志（台账短暂不可写不应
+        // 阻断部署本身）。StateStore 内部是 PathBuf，Clone 后 move 进
+        // 线程满足 'static。
+        let beat_id = id.clone();
+        let beat_state = self.state.clone();
+        let beat_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let beat_handle = {
+            let stop = beat_stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_secs(30));
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Err(e) = beat_state.touch(&beat_id) {
+                        eprintln!("[cloud] ⚠ {beat_id} 启动阶段心跳刷新台账失败：{e}");
+                    }
+                }
+            })
+        };
+        // 就绪轮询切片由插件声明（通用调度能力，非引擎分支）：
+        // 切片 >0 时按片轮询 wait_http_ready_full，每片向进度通道报一次
+        // 插件给出的提示；累计不超过插件给出的预算。切片=0（默认）时
+        // 保持原单次调用，所有现有引擎行为不变。
+        let poll_slice = engine_plugin
+            .as_ref()
+            .map(|p| p.health_poll_slice_secs(model_size))
+            .unwrap_or(0);
+        let poll_hint = engine_plugin
+            .as_ref()
+            .map(|p| p.health_poll_hint(model_size))
+            .unwrap_or_else(|| "引擎启动 / 模型加载中".to_string());
+        let health_result = if poll_slice > 0 {
+            let slice = Duration::from_secs(poll_slice);
+            let started = std::time::Instant::now();
+            let mut last = mangosteen_engine::remote::wait_http_ready_full(
+                &health,
+                slice,
+                Duration::from_secs(2),
+                api_key,
+                cacert,
+            );
+            while last.is_err() && started.elapsed() < timeout {
+                sink(
+                    DeployStage::Launching,
+                    crate::progress::StageOutcome::Running,
+                    format!(
+                        "正在轮询 {health}：已等待 {}s / 预算 {}s（{poll_hint}）",
+                        started.elapsed().as_secs(),
+                        timeout.as_secs(),
+                    ),
+                );
+                last = mangosteen_engine::remote::wait_http_ready_full(
+                    &health,
+                    slice,
+                    Duration::from_secs(2),
+                    api_key,
+                    cacert,
+                );
+            }
+            last
+        } else {
+            mangosteen_engine::remote::wait_http_ready_full(
+                &health,
+                timeout,
+                Duration::from_secs(2),
+                api_key,
+                cacert,
+            )
+        };
+        beat_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = beat_handle.join();
         if let Err(e) = health_result {
             perf.leave("健康检查失败");
             // 诊断信息（P1 修复，2026-11-25）：多态分发到引擎插件的

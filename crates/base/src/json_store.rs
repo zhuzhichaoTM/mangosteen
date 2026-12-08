@@ -19,7 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
-use mangosteen_core::{MnError, MnResult};
+use crate::error::{MnError, MnResult};
 use serde::{de::DeserializeOwned, Serialize};
 
 /// JSON 单文件存储：原子写 + 私有权限 + 可选 .bak 备份。
@@ -64,7 +64,7 @@ where
 
     /// 读取。文件不存在或为空时返回 `T::default()`。
     pub fn load(&self) -> MnResult<T> {
-        match mangosteen_platform::fs::read_to_string_opt(&self.path)? {
+        match crate::fs::read_to_string_opt(&self.path)? {
             None => Ok(T::default()),
             Some(t) if t.trim().is_empty() => Ok(T::default()),
             Some(t) => serde_json::from_str(&t).map_err(|e| MnError::ConfigIo {
@@ -81,8 +81,8 @@ where
         if self.backup && self.path.is_file() {
             if let Ok(prev) = std::fs::read(&self.path) {
                 let bak = self.path.with_extension("json.bak");
-                if mangosteen_platform::fs::atomic_write(&bak, &prev).is_ok() {
-                    let _ = mangosteen_platform::fs::set_private_permissions(&bak);
+                if crate::fs::atomic_write(&bak, &prev).is_ok() {
+                    let _ = crate::fs::set_private_permissions(&bak);
                 }
             }
         }
@@ -96,7 +96,7 @@ where
                 text.len()
             );
         }
-        let result = mangosteen_platform::fs::atomic_write_private(&self.path, text.as_bytes());
+        let result = crate::fs::atomic_write_private(&self.path, text.as_bytes());
         if !quiet {
             match &result {
                 Ok(()) => eprintln!("[{}] save: written OK path={:?}", self.domain, self.path),
@@ -126,7 +126,7 @@ mod tests {
             "mn-jsonstore-{}-{}-{}",
             tag,
             std::process::id(),
-            mangosteen_core::time::now_unix_millis()
+            crate::time::now_unix_millis()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("test.json")

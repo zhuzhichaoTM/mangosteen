@@ -30,7 +30,7 @@
 use std::process::Command;
 use std::sync::Mutex;
 
-use mangosteen_core::{MnError, MnResult};
+use mangosteen_base::{MnError, MnResult};
 
 /// 一次采样结果。
 #[derive(Debug, Clone, PartialEq)]
@@ -115,7 +115,7 @@ impl CpuSampler {
             logical_cores: logical,
             total_memory_bytes: total_mem,
             available_memory_bytes: avail_mem,
-            sampled_at_ms: mangosteen_core::time::now_unix_millis() as u64,
+            sampled_at_ms: mangosteen_base::time::now_unix_millis() as u64,
         }
     }
 }

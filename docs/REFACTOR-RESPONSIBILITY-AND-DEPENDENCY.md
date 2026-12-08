@@ -33,7 +33,23 @@ core
 
 ## 二、当前违规点清单
 
-### 2.1 `crates/provider/src/orchestrator.rs`（4993 行，91 处 `mangosteen_engine::`）
+### 2.1 `crates/provider/src/orchestrator.rs`（4993 行，91 处 `mangosteen_engine::`）——✅ 已重构完成（2026-12-07）
+
+> **重构落地**：① SSH/远端执行底座（`SshTarget`/`ssh_exec`/密钥/known_hosts/
+> 远端文件与 GPU 检查/远端 HTTP 探测/下载脚本）整体自 `engine::remote` 下沉
+> `platform::remote`（engine 留 re-export shim；顺带修复 remote.rs:473 与
+> provider 两处生产代码 `cfg(unix)` 越界，收敛为 `base::fs::set_permissions_mode`）。
+> ② 引擎执行逻辑上移 `engine::node`（`configure_node` / `download_model_node(_inner)`
+> / `prepare_node` / `start_node_engine` / `stop_engine_process` / `engine_running_on_port`
+> / `confirm_remote_reachable`(→platform) / `ensure_engine_binary` + 自方法抽取的
+> `stop_on_port` / `is_running` / `ports_busy` / `start_service`）。
+> ③ provider 删除引擎方法与旧 provision 主链路（外部无调用方，编排走
+> orchestration 自己的流水线）；bootstrap 的引擎预下载改为编排层注入钩子
+> `OrchestratorConfig::engine_pre_download`；provider Cargo 删除 mangosteen-engine。
+> 与文档偏差：`bootstrap_deploy_target` / `ensure_key_target`（SSH 引导：建 deploy
+> 用户/装公钥/加固/TLS 证书）是**节点供给**语义，留在 provider（文档表格原判
+> engine）；provider 旧 `provision()/provision_with_progress()/finish_provision()`
+> 因外部无调用方而删除（编排已由 orchestration::provision 流水线承担）。
 
 provider 内混入的**引擎执行逻辑**（应迁到 `engine`）：
 
@@ -55,7 +71,14 @@ provider 内混入的**引擎执行逻辑**（应迁到 `engine`）：
 
 provider 内对 `engine::remote` 的 SSH 调用（`ssh_exec` / `SshTarget` / `default_identity_key` 等）应下沉到 `platform::ssh`，provider 与 engine 都改为依赖 platform。
 
-### 2.2 `crates/orchestration/src/`（第三层直接调用了 provider 的引擎函数，25 处）
+### 2.2 `crates/orchestration/src/`（第三层直接调用了 provider 的引擎函数，25 处）——✅ 已重构完成（2026-12-07）
+
+> **重构落地**：新增编排接缝模块 `orchestration::engine_ops`
+> （`stop_service_on_port` / `engine_ports_busy` / `is_service_running` /
+> `start_service` / `engine_pre_download_hook`）——实例状态快速通道与
+> `service_target` 走 provider，引擎执行走 `engine::node`；lifecycle 25 处
+> 与 provision 的 `configure_node` / `download_model_node_inner` /
+> `start_node_engine` 调用改指向 `mangosteen_engine::node`。
 
 | 文件 | 行号 | 调用 |
 |------|------|------|
@@ -72,7 +95,11 @@ provider 内对 `engine::remote` 的 SSH 调用（`ssh_exec` / `SshTarget` / `de
 
 这些调用在重构后应指向 `engine`（引擎生命周期）而非 `provider`；orchestration 只负责“先让 provider 建好节点，再让 engine 在节点上拉起引擎”的串联。
 
-### 2.3 守护测试需同步
+### 2.3 守护测试需同步——✅ 已完成（2026-12-07）
+
+> C5 白名单重写：`provider → core+platform+base`（去 engine）；C7 加固为
+> 「provider 源码不得出现 `mangosteen_engine::`」（钩子注入合法）；全量门禁绿
+> （fmt / clippy -D warnings / cargo test 全绿 / layering 24 项）。
 
 - `c5_dependency_direction_is_top_down`：白名单改为 `provider → core + platform`（去掉 engine）。
 - `c7_provider_does_not_run_models`：目前只拦函数名，需加强为“provider 源码不得出现 `mangosteen_engine::`”。
@@ -97,9 +124,17 @@ provider 内对 `engine::remote` 的 SSH 调用（`ssh_exec` / `SshTarget` / `de
 - `layering.rs::no_unwrap_in_production_paths` 仅做密度阈值守护（< 3/kloc），当前通过；但部分热点文件密度接近阈值，重构时建议顺手替换为 `MnError` 传播，避免 `panic` 兜底破坏“错误契约”。
 - 结论：不列为阻断性违规，登记为重构优化项。
 
-### 2.6 core / base 分层语义倒置（军规六，架构性违规）
+### 2.6 core / base 分层语义倒置（军规六，架构性违规）——✅ 已重构完成（2026-12-07）
 
-**问题**：当前 `core` 被定义为“最底层领域层、零 IO”，`base` 依赖 `core`。但按“base = 单个基础功能能力（与业务无关）、core = 单个业务逻辑功能”的语义，`core` 应依赖 `base`，现状正好反了。
+> **重构落地**：依赖方向已反转为 `platform → base → core`；error/time/privacy/
+> transport/gguf/identity 自 core 迁入 base，fs/paths/docconv 自 platform 下沉 base
+> （cfg 白名单同步扩展），state/models/quantize/download/ConfigStore 自 base 迁入
+> core；`guard` 去 StorageConfig 耦合；守护新增 `c8_base_is_below_core`（24 项全绿）。
+> 与预测文档的偏差：`ConfigStore`/`download` 因与业务 `Config`/`ModelSource` 深度
+> 耦合，随业务一并落 core（未做 base 泛型化），见
+> `docs/REFACTOR-CORE-BASE-TARGET-COMPOSITION.md` 实现注记。
+
+**原问题**：重构前 `core` 被定义为“最底层领域层、零 IO”，`base` 依赖 `core`。但按“base = 单个基础功能能力（与业务无关）、core = 单个业务逻辑功能”的语义，`core` 应依赖 `base`，现状正好反了。
 
 **证据**：
 
@@ -174,9 +209,9 @@ platform（OS 适配）
 
 ## 三、重构步骤（建议分三次提交，每步跑 `cargo test --workspace`）
 
-1. **SSH 底座下沉**：`engine::remote` 的 `SshTarget` / `ssh_exec` / `ssh_exec_with_sudo` / `default_identity_key` / `ssh_key_auth_ok` 迁到 `platform::ssh`；engine、provider 改依赖 platform。
-2. **引擎执行逻辑上移**：把 §2.1 表中的函数从 provider 迁到 `engine`（`configure_node` / `download_model_node` / `start_node_engine` / `stop_service*` / `is_service_running*` / `engine_ports_busy` / `start_service` 等）。
-3. **编排接线 + 守护**：orchestration 的 25 处调用改指向 engine；更新 `layering.rs` C5/C7；provider 的 `Cargo.toml` 删除 `mangosteen-engine` 依赖。
+1. ✅ **SSH 底座下沉（2026-12-07 完成）**：`engine::remote` 的 `SshTarget` / `ssh_exec` / `ssh_exec_with_sudo` / `default_identity_key` / `ssh_key_auth_ok` 迁到 `platform::ssh`；engine、provider 改依赖 platform。
+2. ✅ **引擎执行逻辑上移（2026-12-07 完成）**：把 §2.1 表中的函数从 provider 迁到 `engine`（`configure_node` / `download_model_node` / `start_node_engine` / `stop_service*` / `is_service_running*` / `engine_ports_busy` / `start_service` 等）。
+3. ✅ **编排接线 + 守护（2026-12-07 完成）**：orchestration 的 25 处调用改指向 engine；更新 `layering.rs` C5/C7；provider 的 `Cargo.toml` 删除 `mangosteen-engine` 依赖。
 4. **core / base 语义归位**（§2.6，独立里程碑）：base 保留纯基础能力（json_store/guard/download/extract/webfetch/ConfigStore + 从 core 迁入 error/time/privacy/transport/gguf/fs）；core 承载业务基础逻辑（model/estimate/policy/plan/cloud/net/source/template/config 业务 + 从 base 迁入 state/models/quantize）；反转依赖方向（core→base）、platform 改依赖 base、重写 C5 白名单。
 
 ---

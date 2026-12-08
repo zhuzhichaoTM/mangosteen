@@ -359,6 +359,13 @@ pub struct CloudPlan {
     /// 用户选定的规格 ID（`None` 表示自动选点）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_spec_id: Option<String>,
+    /// 用户/模板选定的镜像 ID（`None` = 走驱动默认镜像链）。
+    ///
+    /// 优先级：CLI `--image` > 模板 `image_id` > 配置 options.image_id >
+    /// 驱动按 GPU 型号的默认镜像。vLLM FP8 模板声明专属镜像
+    /// （CUDA + 预装 vLLM），创建实例时必须用它，不能用通用 CUDA 镜像。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_image_id: Option<String>,
     /// 部署引擎名称（如 `llama.cpp` / `Strata`），部署时下载/启动对应引擎。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_name: Option<String>,
@@ -537,6 +544,7 @@ mod tests {
             download_url: None,
             download_bytes: None,
             remote_model: None,
+            requested_image_id: None,
             node_ip: None,
             requested_spec_id: None,
             requested_gpu_model: None,
@@ -596,6 +604,7 @@ mod tests {
             download_url: None,
             download_bytes: None,
             remote_model: None,
+            requested_image_id: None,
             node_ip: None,
             requested_spec_id: None,
             requested_gpu_model: None,
@@ -666,6 +675,7 @@ mod tests {
                 download_bytes: None,
                 remote_model: None,
                 node_ip: None,
+                requested_image_id: None,
                 requested_spec_id: None,
                 requested_gpu_model: None,
                 node_ssh_port: None,

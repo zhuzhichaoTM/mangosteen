@@ -198,7 +198,7 @@ fn show(args: Args) -> MnResult<i32> {
 
 /// `config init`
 fn init(args: Args) -> MnResult<i32> {
-    let store = mangosteen_base::ConfigStore::platform_default(
+    let store = mangosteen_core::config::ConfigStore::platform_default(
         args.get("config").map(std::path::PathBuf::from),
     );
     let target = store.default_write_path();
@@ -295,7 +295,7 @@ fn generate_gateway_token() -> String {
 
 /// `config path`
 fn path(args: Args) -> MnResult<i32> {
-    let store = mangosteen_base::ConfigStore::platform_default(
+    let store = mangosteen_core::config::ConfigStore::platform_default(
         args.get("config").map(std::path::PathBuf::from),
     );
     let env = &mangosteen_platform::paths::real_env as &dyn Fn(&str) -> Option<String>;

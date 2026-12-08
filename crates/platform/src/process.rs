@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use mangosteen_core::{MnError, MnResult};
+use mangosteen_base::{MnError, MnResult};
 
 /// 在 `PATH` 中查找可执行文件。
 ///
@@ -676,7 +676,7 @@ pub fn is_gateway_running(port: u16) -> bool {
 
 /// 读取 pidfile（`gateway.pid`），不存在或不可读返回 `None`。
 fn read_gateway_pid() -> Option<u32> {
-    let path = crate::paths::gateway_pid_file(&crate::paths::real_env);
+    let path = mangosteen_base::paths::gateway_pid_file(&mangosteen_base::paths::real_env);
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 

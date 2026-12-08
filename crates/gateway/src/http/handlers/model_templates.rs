@@ -279,7 +279,7 @@ fn template_summary(model: &str, text: &str) -> serde_json::Value {
 fn persist_config(
     server: &GatewayServer,
     cfg: mangosteen_core::config::Config,
-    store: &mangosteen_base::config::ConfigStore,
+    store: &mangosteen_core::config::ConfigStore,
 ) -> mangosteen_core::MnResult<()> {
     store.save(&cfg)?;
     server.gateway.replace_config(cfg);

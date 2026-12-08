@@ -40,14 +40,11 @@ fn fetch_upstream_models(info: &UpstreamInfo) -> Option<Vec<String>> {
     let scheme = if info.tls { "https" } else { "http" };
     let url = format!("{}://{}:{}/v1/models", scheme, info.host, info.port);
     let mut cmd = std::process::Command::new("curl");
-    cmd.arg("--silent")
-        .arg("--show-error")
-        .arg("--noproxy")
-        .arg("*")
-        .arg("--max-time")
-        .arg("10")
-        .arg("-H")
-        .arg("Content-Type: application/json");
+    // 统一安全参数（禁重定向，防 Bearer 头随 30x 泄露）。
+    for arg in mangosteen_platform::curl::args(10) {
+        cmd.arg(arg);
+    }
+    cmd.arg("-H").arg("Content-Type: application/json");
     if let Some(key) = &info.api_key {
         cmd.arg("-H").arg(format!("Authorization: Bearer {key}"));
     }

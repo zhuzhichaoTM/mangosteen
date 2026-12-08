@@ -16,9 +16,12 @@
 //!    `profile` 段（端点点位、字段映射、状态映射），无需改代码、无需重编译。
 //! 2. **代码路径（特殊场景）**：厂商需要签名算法、
 //!    分页聚合、异步任务轮询等复杂逻辑时，新写一个 `impl ProviderDriver`，
-//!    在 [`crate::registry`] 注册。
+//!    导出 `pub static REGISTRATION`（见 [`crate::compshare::REGISTRATION`]），
+//!    再在 [`crate::registry::BUILTIN_PROVIDER_REGISTRATIONS`] 清单加一行。
+//!    注册表构建逻辑与上层代码不动。
 //!
-//! 两条路径对上层完全等价——网关只认 [`mangosteen_core::cloud::ProviderDriver`]。
+//! 两条路径对上层完全等价——网关只认 [`mangosteen_core::cloud::ProviderDriver`]，
+//! 按配置的 `driver` 名从静态清单选择实现。
 
 pub mod curl;
 pub mod profiles;

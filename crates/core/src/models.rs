@@ -1,6 +1,7 @@
 //! 模型管理模块：模型台账、GGUF 解析、哈希校验、删除。
 //!
-//! 归属：**基础能力层**。
+//! 归属：**业务基础逻辑层（core）**。2026-12-07 自 base 迁入：
+//! 模型台账引用 `ModelSpec` 等业务领域类型。
 //!
 //! ## 职责边界
 //!
@@ -19,12 +20,12 @@
 
 use std::path::{Path, PathBuf};
 
-use mangosteen_core::gguf::{self, GgufInfo};
-use mangosteen_core::model::{ModelEntry, ModelLocation, ModelSpec};
-use mangosteen_core::{MnError, MnResult};
+use crate::model::{ModelEntry, ModelLocation, ModelSpec};
+use mangosteen_base::gguf::{self, GgufInfo};
+use mangosteen_base::{MnError, MnResult};
 use serde::{Deserialize, Serialize};
 
-use crate::guard::AccessGuard;
+use mangosteen_base::guard::AccessGuard;
 
 /// 台账文件格式。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,7 +88,7 @@ impl ModelStore {
 
     /// 读取台账。文件不存在时返回空台账。
     pub fn load_index(&self) -> MnResult<ModelIndex> {
-        match mangosteen_platform::fs::read_to_string_opt(&self.index_path)? {
+        match mangosteen_base::fs::read_to_string_opt(&self.index_path)? {
             None => Ok(ModelIndex::default()),
             Some(text) if text.trim().is_empty() => Ok(ModelIndex::default()),
             Some(text) => serde_json::from_str(&text).map_err(|e| MnError::ConfigIo {
@@ -101,7 +102,7 @@ impl ModelStore {
     pub fn save_index(&self, index: &ModelIndex) -> MnResult<()> {
         let text = serde_json::to_string_pretty(index)
             .map_err(|e| MnError::config("models_index", format!("序列化失败：{e}")))?;
-        mangosteen_platform::fs::atomic_write_str(&self.index_path, &text)
+        mangosteen_base::fs::atomic_write_str(&self.index_path, &text)
     }
 
     /// 列出全部模型。
@@ -141,7 +142,7 @@ impl ModelStore {
         let info = gguf::parse_file(&real)?;
 
         // 3. 构造规格
-        let spec = info.to_model_spec();
+        let spec = crate::model::model_spec_from_gguf(&info);
         spec.validate().map_err(|reason| MnError::GgufFormat {
             path: real.clone(),
             reason,
@@ -155,7 +156,7 @@ impl ModelStore {
         };
 
         let id = ModelEntry::derive_id(&spec.name, spec.quant, spec.alias.as_deref());
-        let now = mangosteen_core::time::now_unix();
+        let now = mangosteen_base::time::now_unix();
         let entry = ModelEntry {
             id: id.clone(),
             spec,
@@ -224,7 +225,7 @@ impl ModelStore {
             remote_url: None,
             sha256: None,
             version: None,
-            verified_at: Some(mangosteen_core::time::now_unix()),
+            verified_at: Some(mangosteen_base::time::now_unix()),
         };
         let mut index = self.load_index()?;
         if let Some(slot) = index.models.iter_mut().find(|m| m.id == id) {
@@ -261,7 +262,7 @@ impl ModelStore {
         match &entry.sha256 {
             Some(expected) => {
                 if expected == &actual {
-                    entry.verified_at = Some(mangosteen_core::time::now_unix());
+                    entry.verified_at = Some(mangosteen_base::time::now_unix());
                     self.save_index(&index)?;
                     Ok(true)
                 } else {
@@ -275,7 +276,7 @@ impl ModelStore {
             None => {
                 // 首次校验：记录哈希
                 entry.sha256 = Some(actual);
-                entry.verified_at = Some(mangosteen_core::time::now_unix());
+                entry.verified_at = Some(mangosteen_base::time::now_unix());
                 self.save_index(&index)?;
                 Ok(false)
             }
@@ -321,7 +322,7 @@ impl ModelStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mangosteen_core::model::Quantization;
+    use crate::model::Quantization;
 
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("mn-models-{tag}-{}", std::process::id()));

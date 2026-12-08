@@ -28,7 +28,7 @@
 
 use std::process::Command;
 
-use mangosteen_core::{MnError, MnResult};
+use crate::error::{MnError, MnResult};
 
 /// 抓取结果。
 #[derive(Debug, Clone, PartialEq)]

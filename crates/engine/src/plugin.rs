@@ -29,17 +29,17 @@
 //!
 //! 这个差异由各自的插件实现吸收，网关不需要知道。
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mangosteen_core::config::{EngineCapabilities, InferenceEngine};
+use mangosteen_core::config::{Config, EngineCapabilities, InferenceEngine};
 use mangosteen_core::estimate::ResourceEstimate;
 use mangosteen_core::plan::{EngineLaunchConfig, LocalPlan};
 use mangosteen_core::MnResult;
 
-use crate::llama_cpp::LlamaCppEngine;
 use crate::remote::{self, SshTarget};
-use crate::strata::StrataEngine;
 
 /// 一个推理引擎插件。
 ///
@@ -74,6 +74,24 @@ pub struct ReadyProbe {
     pub ready_budget_secs: u64,
     /// 是否需要 Bearer Token（API Key 鉴权）。
     pub needs_api_key: bool,
+}
+
+/// 模型下载所有权（多态，2026-12-07 新增框架能力）。
+///
+/// 编排框架默认按模板 manifest 下载权重；少数引擎（Strata 特定家族）
+/// 由引擎自己按名下载并做预处理，此时框架必须**完全跳过**下载阶段，
+/// 否则会重复拉取几十 GB 并挤爆远端磁盘。
+///
+/// 这是一个**通用能力**，不是某个引擎的专属开关：任何引擎都可通过
+/// `EnginePlugin::model_provisioning` 表达所有权，编排层只问插件、
+/// 不写引擎判定分支（军规二）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelProvisioning {
+    /// 框架按 manifest 下载（默认，保持所有现有引擎行为）。
+    Framework,
+    /// 引擎自管下载 + 预处理；框架跳过下载阶段，仅调用
+    /// [`EnginePlugin::prepare_engine_managed_model`] 让引擎做自己的准备。
+    EngineManaged,
 }
 
 pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
@@ -169,6 +187,34 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
     ) -> MnResult<Option<String>> {
         let _ = (target, workdir, plan);
         Ok(None)
+    }
+
+    /// 模型下载所有权（多态）。
+    ///
+    /// 默认 [`ModelProvisioning::Framework`]：框架按 manifest 下载，现有
+    /// 引擎（llama.cpp / vLLM）行为不变。仅当引擎明确声明
+    /// [`ModelProvisioning::EngineManaged`] 时，编排层才跳过下载阶段——
+    /// 编排层通过该插件方法获知，**不出现任何引擎名/家族名判定**。
+    fn model_provisioning(&self, _extra_args: &[String]) -> ModelProvisioning {
+        ModelProvisioning::Framework
+    }
+
+    /// 引擎自管模型时的准备动作（多态）：仅在
+    /// [`Self::model_provisioning`] 返回 `EngineManaged` 时由框架调用一次。
+    ///
+    /// 典型用途：清理历史遗留的旧量化子目录 / 残片，避免磁盘被重复占用
+    /// 或被引擎误识别。编排层不知道也不关心清理了什么；清理策略属于
+    /// 引擎自己的存储布局知识，必须实现在插件里。
+    ///
+    /// 默认空实现（无遗留布局需要清理的引擎无需覆写）。
+    fn prepare_engine_managed_model(
+        &self,
+        target: &crate::remote::SshTarget,
+        workdir: &str,
+        extra_args: &[String],
+    ) -> MnResult<()> {
+        let _ = (target, workdir, extra_args);
+        Ok(())
     }
 
     /// 在远端节点拉起引擎进程。
@@ -297,6 +343,26 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
         }
     }
 
+    /// 就绪轮询切片（秒，多态；0 = 不切片）。
+    ///
+    /// 框架的就绪检查本质是轮询 `wait_http_ready_full`。预算很大时
+    /// （如大模型校验 + 预处理 + 加载），一次性给足预算会让界面长时间
+    /// 静默。引擎可声明切片秒数，框架按片轮询并在每片后向进度通道
+    /// 报一次 [`Self::health_poll_hint`]——累计不超过 `ready_budget_secs`。
+    ///
+    /// 默认 0：保持所有现有引擎的单次调用行为（无进度噪音）。
+    fn health_poll_slice_secs(&self, _model_size_bytes: u64) -> u64 {
+        0
+    }
+
+    /// 就绪轮询时的进度提示（多态；仅切片 >0 时由框架展示）。
+    ///
+    /// 文案由引擎提供，因为「正在做什么」是引擎自己的生命周期知识
+    ///（如全量校验 / 预处理 / 分层加载）；框架不拼装引擎专属描述。
+    fn health_poll_hint(&self, _model_size_bytes: u64) -> String {
+        "引擎启动 / 模型加载中".to_string()
+    }
+
     /// 就绪探测方案（多态）：由推理引擎根据自身能力与模型规模给出。
     /// 上层编排层只负责循环调度，不再拼 curl 参数。
     ///
@@ -317,13 +383,16 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
         let scheme = if effective_tls { "https" } else { "http" };
         let url = format!("{}://{}:{}{}", scheme, bind_host, port, caps.health_path);
         // 构造完整的 curl 探测命令模板
-        let insecure_flag = if effective_tls { " --insecure" } else { "" };
+        let insecure_flag = if effective_tls { "--insecure" } else { "" };
         let bearer_flag = api_key
-            .map(|k| format!(" -H 'Authorization: Bearer {}'", k))
+            .map(|k| format!("-H 'Authorization: Bearer {}'", k))
             .unwrap_or_default();
+        // 命令模板统一由 platform 拼装：其中必然含 --max-redirs 0，
+        // 防止 Bearer 头被 30x 跳转带到别的域（军规十）。
         let command_template = format!(
-            "curl -fsS --max-time 3{}{} {} >/dev/null 2>&1 && echo ready || echo not_ready",
-            insecure_flag, bearer_flag, url
+            "{} {} >/dev/null 2>&1 && echo ready || echo not_ready",
+            mangosteen_platform::curl::shell_prefix(&[insecure_flag, bearer_flag.as_str()], 3),
+            url
         );
         // 本地隧道健康检查 URL：固定回环 127.0.0.1（隧道入口），
         // scheme 按 TLS 协商结果（与远端命令同一判定）。
@@ -426,11 +495,79 @@ pub fn model_name_for_ollama(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
+// ============================================================ 静态注册
+
+/// 引擎构造上下文：框架传给插件的通用参数，插件自行解释。
+///
+/// 这样上层只装配「配置值」，不认识任何具体引擎类型——新增框架
+/// 不必改网关/编排器的构造签名（军规二/十一）。
+#[derive(Debug, Clone)]
+pub struct EngineBuildContext {
+    /// 可执行文件显式路径（对应 `local.engine_path`）。
+    pub engine_path: Option<PathBuf>,
+    /// 引擎日志目录。
+    pub log_dir: Option<PathBuf>,
+    /// 用户显式指定的额外环境变量。
+    pub engine_env: BTreeMap<String, String>,
+    /// 是否自动探测并注入动态库搜索路径。
+    pub auto_library_path: bool,
+}
+
+impl Default for EngineBuildContext {
+    fn default() -> Self {
+        Self {
+            engine_path: None,
+            log_dir: None,
+            engine_env: BTreeMap::new(),
+            auto_library_path: true,
+        }
+    }
+}
+
+impl EngineBuildContext {
+    /// 从框架配置构造，`engine_path_override` 优先于配置值。
+    pub fn from_config(
+        config: &Config,
+        engine_path_override: Option<PathBuf>,
+        log_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            engine_path: engine_path_override.or_else(|| config.local.engine_path.clone()),
+            log_dir,
+            engine_env: config.local.engine_env.clone(),
+            auto_library_path: config.local.auto_library_path,
+        }
+    }
+}
+
+/// 引擎静态注册项。
+///
+/// 每个插件模块导出一个 `pub static REGISTRATION`，声明自己的引擎名与
+/// 工厂函数；框架只遍历清单，不 `match` 具体类型。新增引擎 =
+/// 实现 `EnginePlugin` + 导出 `REGISTRATION` + 在清单加一行引用。
+#[derive(Debug, Clone, Copy)]
+pub struct EngineRegistration {
+    /// 稳定引擎标识（配置值 / 部署请求里的推理名称）。
+    pub engine: InferenceEngine,
+    /// 从通用上下文构造插件实例。
+    pub factory: fn(&EngineBuildContext) -> Box<dyn EnginePlugin>,
+}
+
+/// 内置引擎清单（唯一来源，进程级静态）。
+///
+/// 未实现的引擎刻意不在此处出现——按名称查询返回 `None`，
+/// 部署时明确拒绝，而不是假装能跑然后超时。
+pub static BUILTIN_REGISTRATIONS: &[&EngineRegistration] = &[
+    &crate::llama_cpp::REGISTRATION,
+    &crate::strata::REGISTRATION,
+    &crate::vllm::REGISTRATION,
+];
+
 // ============================================================ 注册表
 
 /// 引擎插件注册表。
 ///
-/// 只登记**已实现**的插件。未实现的引擎（vLLM / SGLang / TensorRT-LLM）
+/// 只登记**已实现**的插件。未实现的引擎（SGLang / TensorRT-LLM）
 /// 刻意不在此处出现——查询会得到 `None`，网关据此给出「尚未适配」的
 /// 明确拒绝，而不是假装能跑然后超时。
 #[derive(Debug, Default)]
@@ -453,18 +590,33 @@ impl EngineRegistry {
         self
     }
 
-    /// 用内置插件构造（llama.cpp + Ollama + Strata）。
+    /// 用默认上下文构造内置注册表（llama.cpp + Strata + vLLM）。
     ///
-    /// 这是**唯一**的内置登记点：新增引擎只改这里，网关不动。
-    pub fn with_builtin(llama: LlamaCppEngine, strata: StrataEngine) -> Self {
-        Self::empty()
-            .register(Arc::new(llama))
-            .register(Arc::new(strata))
+    /// 内置清单只在 [`BUILTIN_REGISTRATIONS`] 定义一次；这里只是实例化。
+    pub fn with_builtin() -> Self {
+        Self::builtin(&EngineBuildContext::default())
+    }
+
+    /// 按上下文构造内置注册表：各插件的静态注册项自行解释上下文。
+    pub fn builtin(ctx: &EngineBuildContext) -> Self {
+        BUILTIN_REGISTRATIONS
+            .iter()
+            .fold(Self::empty(), |registry, registration| {
+                registry.register(Arc::<dyn EnginePlugin>::from((registration.factory)(ctx)))
+            })
     }
 
     /// 取指定引擎的插件。
     pub fn get(&self, engine: InferenceEngine) -> Option<&Arc<dyn EnginePlugin>> {
         self.plugins.iter().find(|p| p.engine() == engine)
+    }
+
+    /// 按推理名称取插件（部署链路的唯一选择入口）。
+    ///
+    /// `name` 与 `InferenceEngine::id()` / 设置页下发值一致；
+    /// 未识别或未注册的名字返回 `None`，由调用方明确拒绝。
+    pub fn by_name(&self, name: &str) -> Option<&Arc<dyn EnginePlugin>> {
+        InferenceEngine::parse(name).and_then(|engine| self.get(engine))
     }
 
     /// 已登记的引擎列表。
@@ -511,10 +663,10 @@ pub fn probe_https_local(
         None => (format!("https://{host}:{port}{path}"), None),
     };
     let mut cmd = std::process::Command::new("curl");
-    cmd.arg("--silent")
-        .arg("--show-error")
-        .arg("--noproxy")
-        .arg("*");
+    // 统一安全参数（禁重定向 + 绕代理 + 超时），避免 Bearer 头随跳转泄露。
+    for arg in mangosteen_platform::curl::args(timeout.as_secs()) {
+        cmd.arg(arg);
+    }
     match cacert {
         Some(cert) => {
             cmd.arg("--cacert").arg(cert);
@@ -529,9 +681,7 @@ pub fn probe_https_local(
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         cmd.arg("-H").arg(format!("Authorization: Bearer {key}"));
     }
-    cmd.arg("--max-time")
-        .arg(timeout.as_secs().to_string())
-        .arg("--output")
+    cmd.arg("--output")
         .arg("/dev/null")
         .arg("--write-out")
         .arg("%{http_code}")
@@ -550,19 +700,37 @@ pub fn plugin_for(engine: InferenceEngine) -> Option<&'static dyn EnginePlugin> 
     // 内置插件静态注册（进程级单例，无锁）
     use std::sync::OnceLock;
     static REGISTRY: OnceLock<EngineRegistry> = OnceLock::new();
-    let reg = REGISTRY.get_or_init(|| {
-        EngineRegistry::with_builtin(LlamaCppEngine::default(), StrataEngine::new())
-    });
+    let reg = REGISTRY.get_or_init(EngineRegistry::with_builtin);
     // 借用静态注册表里的插件：生命周期与静态变量绑定
     reg.get(engine).map(|arc| arc.as_ref() as &dyn EnginePlugin)
+}
+
+/// 按推理名称取静态插件（无注册表上下文的调用方）。
+pub fn plugin_for_name(name: &str) -> Option<&'static dyn EnginePlugin> {
+    InferenceEngine::parse(name).and_then(plugin_for)
+}
+
+/// 按引擎标识取一次性插件实例（无注册表上下文的调用方）。
+pub fn builtin_plugin(engine: InferenceEngine) -> Option<Box<dyn EnginePlugin>> {
+    BUILTIN_REGISTRATIONS
+        .iter()
+        .find(|registration| registration.engine == engine)
+        .map(|registration| (registration.factory)(&EngineBuildContext::default()))
+}
+
+/// 按推理名称取一次性插件实例（部署链路的名称入口）。
+pub fn builtin_plugin_by_name(name: &str) -> Option<Box<dyn EnginePlugin>> {
+    InferenceEngine::parse(name).and_then(builtin_plugin)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llama_cpp::LlamaCppEngine;
+    use crate::strata::StrataEngine;
 
     fn registry() -> EngineRegistry {
-        EngineRegistry::with_builtin(LlamaCppEngine::default(), StrataEngine::new())
+        EngineRegistry::with_builtin()
     }
 
     /// 已实现的引擎都能查到插件。
@@ -571,9 +739,26 @@ mod tests {
         let r = registry();
         assert!(r.has(InferenceEngine::LlamaCpp));
         assert!(r.has(InferenceEngine::Strata));
+        assert!(r.has(InferenceEngine::Vllm));
         // Ollama 已移除（2026-11-23 用户裁决）
         assert!(!r.has(InferenceEngine::Ollama));
-        assert_eq!(r.registered().len(), 2);
+        assert_eq!(r.registered().len(), 3);
+    }
+
+    /// 部署链路按推理名称选择插件；未知名字明确返回 None。
+    #[test]
+    fn registry_selects_engine_by_name() {
+        let r = registry();
+        assert_eq!(
+            r.by_name(InferenceEngine::LlamaCpp.id()).unwrap().engine(),
+            InferenceEngine::LlamaCpp
+        );
+        assert_eq!(
+            r.by_name("strata").unwrap().engine(),
+            InferenceEngine::Strata
+        );
+        assert!(r.by_name("not_an_engine").is_none());
+        assert!(builtin_plugin_by_name("vllm").is_some());
     }
 
     /// `probe_local` 经本地隧道探活：引擎监听 → true；没人监听 → false。
@@ -617,11 +802,8 @@ mod tests {
     #[test]
     fn unimplemented_engines_are_absent() {
         let r = registry();
-        for e in [
-            InferenceEngine::Vllm,
-            InferenceEngine::Sglang,
-            InferenceEngine::TensorrtLlm,
-        ] {
+        // vLLM 已实现（2026-12-07，FP8 整仓库路径），不再缺席
+        for e in [InferenceEngine::Sglang, InferenceEngine::TensorrtLlm] {
             assert!(!r.has(e), "{} 尚未适配，不应有插件", e.display_name());
             assert!(r.get(e).is_none());
         }

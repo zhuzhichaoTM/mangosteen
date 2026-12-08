@@ -182,7 +182,7 @@ impl GatewayServer {
                 Ok(id)
             });
 
-        let mut opts = mangosteen_base::DownloadOptions::new(
+        let mut opts = mangosteen_core::DownloadOptions::new(
             mangosteen_platform::paths::models_dir(&mangosteen_platform::paths::real_env),
             cfg.storage.max_model_bytes,
         );
@@ -191,7 +191,7 @@ impl GatewayServer {
         // 这一步在网络上是几百毫秒，放在请求里可接受——它能让用户在
         // 提交前就知道文件不对，而不是等任务跑起来才失败。
         let target = model.local_file_name();
-        match mangosteen_base::download::fetch_remote_files(&source, &model.repo, &opts) {
+        match mangosteen_core::download::fetch_remote_files(&source, &model.repo, &opts) {
             Ok(files) => match files
                 .iter()
                 .find(|f| f.name == target || f.name.ends_with(&format!("/{target}")))
@@ -465,7 +465,7 @@ impl GatewayServer {
                 };
                 snapshot.clear();
                 for record in records {
-                    if record.status != mangosteen_base::state::DeploymentStatus::Ready {
+                    if record.status != mangosteen_core::state::DeploymentStatus::Ready {
                         continue;
                     }
                     let Some(port) = record.plan.local_access_port() else {
