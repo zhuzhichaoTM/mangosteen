@@ -42,7 +42,7 @@
 
 - 集群、多租户、分布式推理
 - Agent 框架
-- 本地模型推理部署（`target=local` 被调度器明确拒绝，本地推理交由 Ollama 承担）
+- 本地模型推理部署（`target=local` 被调度器明确拒绝；本地推理需用户自行启动 Ollama 等外部服务，Mangosteen 不拉起本地引擎进程）
 - 远端节点非 Linux 系统（镜像选择强制 Linux，见 §6.6）
 
 理由：这些能力会显著增加复杂度，却不服务于「个人开发者把大模型部署到云端 GPU」这个单一场景。
@@ -52,7 +52,7 @@
 | 原边界 | 现基线 | 调整原因 |
 |--------|--------|----------|
 | 不内置对话界面 | UI 提供完整对话窗口 | 部署 + 使用一体：部署完就在同一个客户端里对话 |
-| 推理引擎唯一 llama.cpp | 引擎插件化（llama.cpp + Ollama 已实现） | 用户已有不同栈；差异收敛在 `EnginePlugin`，新增引擎不改调度主链路 |
+| 推理引擎唯一 llama.cpp | 引擎插件化（llama.cpp + Strata + vLLM 已实现） | 用户已有不同栈；差异收敛在 `EnginePlugin`，新增引擎不改调度主链路 |
 | 模型格式只用 GGUF | 下载不限格式，只标识类型 | 非 GGUF 是别的引擎要用的；替他决定「只能下 GGUF」是错的 |
 
 ---
@@ -107,20 +107,20 @@
 
 ### 2.2 crate 与层的对应关系
 
-层是**逻辑划分**，crate 是**编译单元**。共 10 个 crate，约 6.3 万行（src）。
+层是**逻辑划分**，crate 是**编译单元**。共 10 个 crate，约 8.1 万行（src .rs，2026-12-09 实测）。
 
 | 层 | crate | 规模 | 说明 |
 |----|-------|------|------|
-| 一 | `mangosteen-session` | ~560 行 | 会话领域模型 + 持久化 |
-| 一 | `mangosteen-cli` | ~5,300 行 | 命令行入口（含 layering 架构守护测试 1,031 行） |
+| 一 | `mangosteen-session` | ~551 行 | 会话领域模型 + 持久化 |
+| 一 | `mangosteen-cli` | ~7,006 行 | 命令行入口（含 layering 架构守护测试，tests/ 另计） |
 | 一 | `mangosteen-webui` | 单文件 | 内嵌 Web 控制台（index.html ~2,600 行，无 CDN） |
-| 二 | `mangosteen-gateway` | ~8,100 行 | HTTP 服务、路由、协议、唯一收口 |
-| 三 | `mangosteen-orchestration` | ~8,500 行 | 评估、决策、部署编排、生命周期 |
-| 四 | `mangosteen-engine` | ~3,700 行 | 引擎插件、进程运行时、远端执行 |
-| 四 | `mangosteen-provider` | ~17,500 行 | 云驱动（compshare 专用 + REST 通用）、隧道 |
-| 五 | `mangosteen-core` | ~12,000 行 | 领域契约、GGUF/模型规格、台账、下载/量化、纯算法（不感知具体模型模板） |
-| 五 | `mangosteen-models` | ~2,500 行 | 内置大模型模板库（与 core 平级）：声明式模板文件 + 自动发现 + 部署规格解析 |
-| 五 | `mangosteen-platform` | ~5,000 行 | 唯一最底层；OS 差异以 cfg 分支内联在各功能文件内 |
+| 二 | `mangosteen-gateway` | ~11,621 行 | HTTP 服务、路由、协议、唯一收口 |
+| 三 | `mangosteen-orchestration` | ~11,473 行 | 评估、决策、部署编排、生命周期 |
+| 四 | `mangosteen-engine` | ~5,258 行 | 引擎插件、进程运行时、远端执行 |
+| 四 | `mangosteen-provider` | ~18,539 行 | 云驱动（compshare 专用 + REST 通用）、隧道 |
+| 五 | `mangosteen-core` | ~12,966 行 | 领域契约、GGUF/模型规格、台账、下载/量化、纯算法（不感知具体模型模板） |
+| 五 | `mangosteen-models` | ~3,006 行 | 内置大模型模板库（与 core 平级）：声明式模板文件 + 自动发现 + 部署规格解析 |
+| 五 | `mangosteen-platform` | ~10,626 行 | 唯一最底层；OS 差异以 cfg 分支内联在各功能文件内 |
 
 `Gateway` 是 `Orchestrator` 的类型别名（gateway.rs），网关不持有执行状态——编排实体在第三层，网关只做转发与收口。
 
@@ -314,7 +314,7 @@ pub struct Instance {
                    云端候选打分 / 价格序 → provision
 ```
 
-**产品的定位是「只部署到远端 GPU 节点」**：`target=local` 必须被**明确拒绝**（I3），绝不静默上云产生计费实例；本地推理交由 Ollama 承担。本地失败后的降级路径已废弃（仅保留错误消息生成）。
+**产品的定位是「只部署到远端 GPU 节点」**：`target=local` 必须被**明确拒绝**（I3），绝不静默上云产生计费实例；本地推理需用户自行启动 Ollama 等外部服务（Mangosteen 不拉起本地引擎进程）。本地失败后的降级路径已废弃（仅保留错误消息生成）。
 
 ### 5.2 四条不变量
 
@@ -839,13 +839,13 @@ DESIGN.md 必须覆盖 7 个核心 crate 名与 7 个主题词（资源评估引
 
 ## 18. 架构约束的自动化守护
 
-`cli/tests/layering.rs`（约 1,450 行、29 个用例）把架构铁律变成可执行断言，扫描前用 `strip_comments_and_strings()` 剥离注释与字符串（本仓库大量注释在解释「为什么不用某技术栈」，直接扫原文会误伤），并有元测试验证剥离器可靠。
+`cli/tests/layering.rs`（约 1,585 行、32 个用例）把架构铁律变成可执行断言，扫描前用 `strip_comments_and_strings()` 剥离注释与字符串（本仓库大量注释在解释「为什么不用某技术栈」，直接扫原文会误伤），并有元测试验证剥离器可靠。
 
 | 编号 | 约束 | 校验方式 |
 |------|------|---------|
 | C1 | 网关唯一收口 | CLI 的 Cargo.toml 不得依赖 engine/provider；源码不得 `use mangosteen_engine::/mangosteen_provider::`；不得出现厂商 API 地址；不得自建 TCP 连接 |
 | C2 | 平台无关 | core/gateway/session 源码不得出现 `cfg(target_os)`；platform 各功能文件内以 cfg 分支适配 OS（禁止 os/ 目录）；release 矩阵覆盖五大 target |
-| C3 | 推理引擎插件化 | orchestration/gateway 源码不得出现 `InferenceEngine::`（settings handler 例外）；必须出现 `engines_registry.get(`；注册表恰好 2 个内置插件（llama.cpp + Ollama），未实现引擎刻意缺席 |
+| C3 | 推理引擎插件化 | orchestration/gateway 源码不得出现 `InferenceEngine::`（settings handler 例外）；按 `EngineRegistry::by_name` 分发；注册表恰好 3 个内置插件（llama.cpp + Strata + vLLM），Ollama/Sglang/TensorrtLlm 未注册（Ollama 枚举仅作台账/配置兼容） |
 | C4 | 本地优先配置 | `decide()` 中本地拒绝判定必须早于云端方案构造；默认配置必须含 `local_first: true` |
 | C5 | 依赖方向自上而下 | 逐 crate 比对 Cargo.toml 白名单；零 `mangosteen-base` 残留 |
 | C6 | 五层架构完整性 | session/cli/webui、gateway http/*、engine/plugin + orchestration 7 个执行文件 + provider/registry、core 下载/量化/GGUF、platform 全部在位；session 不感知算力 |
@@ -859,9 +859,9 @@ DESIGN.md 必须覆盖 7 个核心 crate 名与 7 个主题词（资源评估引
 
 | 决策 | 选择 | 理由 |
 |------|------|------|
-| 推理引擎 | 插件化（llama.cpp + Ollama） | 本地/云端参数语义一致；新增引擎不改调度主链路 |
+| 推理引擎 | 插件化（llama.cpp + Strata + vLLM 三个内置插件） | 本地/云端参数语义一致；新增引擎不改调度主链路；Ollama 枚举仅作配置兼容，插件已移除 |
 | 模型格式 | 下载不限格式，只标识 | 非 GGUF 是别的引擎要用的 |
-| 本地推理部署 | 不支持（target=local 拒绝） | 本地推理交由 Ollama；静默上云会产生计费实例 |
+| 本地推理部署 | 不支持（target=local 拒绝） | 本地推理需用户自行启动外部服务；静默上云会产生计费实例 |
 | 云端 HTTP 客户端 | 系统 curl | 低频操作；无新增供应链；自带 TLS |
 | 网关 HTTP 服务 | 标准库手写（8 worker 线程池） | 回环监听；HTTP/2 与 TLS 不必要；每连接一线程会被轮询拖垮 |
 | 台账存储 | JSON + 原子写 | 几十条记录；用户可手改排障 |

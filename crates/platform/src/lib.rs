@@ -51,6 +51,7 @@ pub mod process;
 pub mod remote;
 pub mod resmon;
 pub mod ssh;
+pub mod terminal;
 pub mod time;
 pub mod transport;
 pub mod webfetch;

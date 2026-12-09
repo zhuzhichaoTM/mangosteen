@@ -32,12 +32,15 @@
 //! 传给 strata。Strata 侧在其数据目录发现同量化文件时直接复用，
 //! 未命中则由它自行下载（此时下载阶段已把网络与磁盘准备好）。
 
-use mangosteen_core::config::{ApiKeyMode, InferenceEngine};
+use crate::capabilities::ApiKeyMode;
+use mangosteen_core::config::InferenceEngine;
 use mangosteen_core::plan::{EngineLaunchConfig, LocalPlan};
 use mangosteen_core::privacy::{redact_ip, redact_node};
 use mangosteen_core::{MnError, MnResult};
 
-use crate::plugin::{EngineBuildContext, EnginePlugin, EngineRegistration, ModelProvisioning};
+use crate::plugin::{
+    EngineBuildContext, EngineDownloadParams, EnginePlugin, EngineRegistration, ModelProvisioning,
+};
 use crate::remote::{self, SshTarget};
 
 /// Strata 引擎插件。
@@ -242,15 +245,13 @@ impl EnginePlugin for StrataEngine {
     /// `url` 为官方 install.sh 地址（国内节点可换成镜像地址）。
     /// `feed` 为发布目录（`STRATA_FEED`，国内节点可换成 GitHub 镜像代理）。
     /// 两者都为空时回落官方 GitHub。
-    fn download_engine(
-        &self,
-        target: &SshTarget,
-        workdir: &str,
-        url: Option<&str>,
-        _github_proxy: &str,
-        _sha256: &str,
-        _gpu_model: Option<&str>,
-    ) -> MnResult<Option<String>> {
+    fn download_engine(&self, p: EngineDownloadParams<'_>) -> MnResult<Option<String>> {
+        let target = p.target;
+        let workdir = p.workdir;
+        let url = p.url;
+        let _github_proxy = p.github_proxy;
+        let _sha256 = p.sha256;
+        let _gpu_model = p.gpu_model;
         let wd = workdir.trim_end_matches('/');
         // 以 deploy 用户完全控制的新目录存放 strata 二进制，避开 root 在
         // 引导链（root 下载 llama-server）创建的 {workdir}/bin/（deploy 用户

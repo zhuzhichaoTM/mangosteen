@@ -58,14 +58,14 @@ pub(crate) fn validate_model_session(
 
     let mut last_err: Option<String> = None;
     for attempt in 0..3 {
-        match http_with_key_full(
-            "POST",
-            &url,
-            Some(&body),
-            60,
+        match http_with_key_full(mangosteen_platform::remote::HttpFullParams {
+            method: "POST",
+            url: &url,
+            json_body: Some(&body),
+            timeout_secs: 60,
             api_key,
-            tls_cert_path.map(std::path::Path::new),
-        ) {
+            cacert: tls_cert_path.map(std::path::Path::new),
+        }) {
             Ok(reply) => {
                 let status = reply.status;
                 let body = reply.body;
@@ -110,9 +110,13 @@ pub(crate) fn validate_model_session(
         status_code: None,
         content_len: 0,
         has_reasoning: false,
+        // 军规八：不留「未知错误」兜底。三次循环里每次失败都会写 last_err，
+        // 若仍为空只能说明探测链路本身异常，如实说明而非笼统报「未知错误」。
         detail: format!(
             "会话测试失败（重试 3 次均未通过）：{}",
-            last_err.unwrap_or_else(|| "未知错误".to_string())
+            last_err.unwrap_or_else(|| {
+                "三次请求均未返回可记录的错误信息，请检查上游服务是否可达".to_string()
+            })
         ),
     })
 }

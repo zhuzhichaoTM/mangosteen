@@ -410,25 +410,36 @@ cargo test -p mangosteen-cli --test layering   # 只跑架构约束
 
 ```
 crates/
-├── core                  领域层：类型 + 纯算法 + 跨层契约
+├── platform              第五层·唯一最底层：OS 差异 + 通用基础（不依赖任何自家 crate）
+│   ├── fs.rs             原子写 + 权限 + 磁盘空间（文件内 #[cfg(unix/windows)]）
+│   ├── paths.rs          XDG / Library / AppData
+│   ├── process.rs        子进程 + 信号 + 僵尸回收
+│   ├── docconv.rs        富文档转换工具选择
+│   ├── hardware.rs       nvidia-smi / system_profiler / /proc / WMI
+│   ├── resmon.rs         资源采样
+│   ├── ssh.rs            SSH / askpass
+│   ├── remote.rs         SSH 远端执行底座（engine 与 provider 共用）
+│   ├── curl.rs           curl 参数统一构造（禁重定向 / 跟随重定向两套）
+│   ├── error.rs          跨层统一错误 MnError
+│   ├── json_store.rs     JSON 台账原子落盘
+│   └── time.rs / privacy.rs / identity.rs / guard.rs / extract.rs / transport.rs
+├── core                  第五层·业务基础：领域类型 + 纯算法 + 跨层契约
 │   ├── model.rs          GGUF 规格、量化格式
-│   ├── hardware.rs       硬件画像
+│   ├── gguf.rs           GGUF 解析
+│   ├── hardware.rs       硬件画像（转发 platform）
 │   ├── estimate.rs       资源估算（纯函数）
 │   ├── plan.rs           部署方案（本地/云端 + EngineLaunchConfig）
 │   ├── cloud.rs          多云统一抽象 + ProviderDriver 接口
 │   ├── policy.rs         四维打分
-│   ├── config.rs         配置模型
-│   ├── gguf.rs           GGUF 解析
+│   ├── config.rs         配置模型 + InferenceEngine 枚举（引擎知识）
 │   ├── openai.rs         OpenAI 协议结构
-│   ├── transport.rs      HttpRequest / HttpResponse / Transport
+│   ├── state.rs          部署台账
+│   ├── download.rs       模型下载 / 校验 / 多格式识别
+│   ├── quantize.rs       量化
 │   └── net.rs            隧道/端口映射模型
-├── platform              平台适配层：所有 cfg(target_os) 都在这里
-│   ├── hardware.rs       nvidia-smi / system_profiler / /proc / WMI
-│   ├── paths.rs          XDG / Library / AppData
-│   ├── process.rs        子进程 + 信号 + 僵尸回收
-│   ├── docconv.rs        富文档转换工具选择
-│   └── fs.rs             原子写 + 权限 + 符号链接防护
-├── session               第一层：会话持久化
+├── models                第五层·内置模型模板库（与 core 平级）
+│   └── src/              声明式模板 + 自动发现 + ModelDeploySpec 解析
+├── session               第一层：会话持久化（不感知算力来源）
 ├── cli                   第一层：CLI + TUI（只调用 gateway）
 ├── webui                 第一层：单文件 Web 控制台资源
 ├── gateway               第二层：HTTP 服务、路由、OpenAI 协议（唯一收口）
@@ -438,39 +449,32 @@ crates/
 ├── orchestration         第三层：评估 / 决策 / 节点配置 / 部署编排 / 生命周期
 │   ├── assess.rs         资源评估
 │   ├── scheduler.rs      云端候选打分
-│   ├── runtime.rs         编排核心状态、Orchestrator 类型与子模块组装
-│   ├── deploy.rs          部署准备与阶段编排
-│   ├── evaluate.rs        本地 / 远端 / 粗估评估入口
-│   ├── launch.rs          本地引擎提交与失败降级
-│   ├── provision.rs       云端启动配置与实例创建
-│   ├── lifecycle.rs       停止 / 恢复 / 中止 / 关停
-│   ├── query.rs           状态、活跃后端与监控查询
-│   ├── preview.rs         无副作用部署预览
-│   ├── engine.rs          引擎版本探测与缓存
-│   └── cloud.rs           云端规格、选点与裸实例操作
-│   ├── deployment.rs     部署产物与预览契约
-│   ├── progress.rs       部署阶段进度契约
-│   └── backend.rs        后端目标（BackendTarget）
-├── device                第四层：云端执行语义
-│   ├── engine.rs         llama.cpp 引擎实现
-│   ├── plugin.rs         引擎插件注册表
-│   ├── llama_args.rs     引擎参数生成（插件侧）
-│   └── remote.rs         远端 SSH 执行、模型下载、引擎启停（DeviceRuntime）
-├── provider              第四层：GPU 节点供应（不运行模型）
-│   ├── registry.rs       驱动注册表（配置驱动）
-│   ├── drivers/          通用 REST 驱动 + profile 模板
-│   ├── net.rs            SSH 隧道 / 端口映射
-│   ├── orchestrator.rs   实例生命周期与收尾
-│   └── compshare/        优云智算（UCloud RPC 形态）专用驱动
-└── base                  基础能力：模型/部署台账、配置、访问控制、资产工具
-    ├── models.rs         模型台账
-    ├── state.rs          部署台账
-    ├── config.rs         配置发现与持久化
-    ├── guard.rs          文件访问控制
-    └── download.rs       模型下载 / 校验 / 缓存
+│   ├── runtime.rs        编排核心状态、Orchestrator 类型与子模块组装
+│   ├── deploy.rs         部署准备与阶段编排（按 EngineRegistry::by_name 选插件）
+│   ├── evaluate.rs       本地 / 远端 / 粗估评估入口
+│   ├── provision.rs      云端启动配置与实例创建
+│   ├── lifecycle.rs      停止 / 恢复 / 中止 / 关停
+│   ├── query.rs          状态、活跃后端与监控查询
+│   ├── preview.rs        无副作用部署预览
+│   ├── validate.rs       会话验证
+│   └── cloud.rs          云端规格、选点与裸实例操作
+├── engine                第四层·执行：引擎插件 + 节点级引擎生命周期
+│   ├── plugin.rs         EnginePlugin trait + 静态注册（BUILTIN_REGISTRATIONS）
+│   ├── llama_cpp.rs      llama.cpp 插件
+│   ├── strata.rs         Strata 插件
+│   ├── vllm.rs           vLLM 插件
+│   ├── node.rs           节点级引擎生命周期（configure/download/start/stop/探活）
+│   └── remote.rs         远端引擎执行 re-export
+└── provider              第四层·供应：GPU 节点供给（不运行模型，与 engine 平级）
+    ├── registry.rs       驱动注册表（ProviderRegistration 静态清单）
+    ├── drivers/          通用 REST 驱动 + curl 传输 + profile 模板
+    ├── orchestrator.rs   实例生命周期与收尾
+    └── compshare/        优云智算（UCloud RPC 形态）专用驱动
 ```
 
-### 设计文档
+> 引擎插件注册表内置 **3 个**：llama.cpp + Strata + vLLM。`InferenceEngine` 枚举中的
+> Ollama / SGLang / TensorRT-LLM 仅作配置与台账兼容（Ollama 插件已移除，本地推理
+> 需用户自行启动外部服务；SGLang/TensorRT-LLM 未适配，选中会被明确拒绝）。
 
 * [`docs/DESIGN.md`](docs/DESIGN.md) —— 系统架构、模块接口、数据结构、决策流程
 * [`docs/VERSUS-OLLAMA.md`](docs/VERSUS-OLLAMA.md) —— 与 Ollama 的差异化分析

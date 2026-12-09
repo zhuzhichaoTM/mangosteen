@@ -7,7 +7,7 @@ use crate::openai::{ChatRequest, ErrorResponse};
 use mangosteen_core::{MnError, MnResult};
 
 use crate::http::server::*;
-use crate::http::upstream::http_post_json_with_key_tls;
+use crate::http::upstream::{http_post_json_with_key_tls, PostJsonTlsParams};
 use crate::protocol::{self, BackendTarget};
 
 impl GatewayServer {
@@ -227,14 +227,14 @@ impl GatewayServer {
 
         let mut attempt = 0u32;
         loop {
-            let r = http_post_json_with_key_tls(
-                &url,
-                &body,
-                self.upstream_timeout,
-                target.api_key.as_deref(),
-                target.tls,
-                target.tls_cert_path.as_deref().map(std::path::Path::new),
-            );
+            let r = http_post_json_with_key_tls(PostJsonTlsParams {
+                url: &url,
+                body: &body,
+                timeout: self.upstream_timeout,
+                api_key: target.api_key.as_deref(),
+                tls: target.tls,
+                cacert: target.tls_cert_path.as_deref().map(std::path::Path::new),
+            });
             match r {
                 // 503（模型加载期）/429（限流）：退避重试，最多 2 次
                 Ok((status, resp_body)) if status == 503 || status == 429 => {

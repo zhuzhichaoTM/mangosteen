@@ -842,15 +842,27 @@ pub fn hex_lower(bytes: &[u8]) -> String {
     s
 }
 
+/// `build_test_gguf` 的参数对象（军规十一 C12：函数入参 ≤ 5）。
+#[derive(Clone, Copy)]
+pub struct TestGgufParams<'a> {
+    pub architecture: &'a str,
+    pub n_layers: u32,
+    pub n_heads: u32,
+    pub n_kv_heads: u32,
+    pub embedding: u32,
+    pub ctx: u32,
+}
+
 /// 构造最小合法 GGUF 字节序列（测试与自检用，`mangosteen doctor` 会用它验证解析器）。
-pub fn build_test_gguf(
-    architecture: &str,
-    n_layers: u32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    embedding: u32,
-    ctx: u32,
-) -> Vec<u8> {
+pub fn build_test_gguf(p: TestGgufParams<'_>) -> Vec<u8> {
+    let TestGgufParams {
+        architecture,
+        n_layers,
+        n_heads,
+        n_kv_heads,
+        embedding,
+        ctx,
+    } = p;
     fn push_str(out: &mut Vec<u8>, s: &str) {
         out.extend_from_slice(&(s.len() as u64).to_le_bytes());
         out.extend_from_slice(s.as_bytes());
@@ -921,7 +933,14 @@ mod tests {
     use std::io::Cursor;
 
     fn qwen_like() -> Vec<u8> {
-        build_test_gguf("qwen2", 28, 28, 4, 3584, 32768)
+        build_test_gguf(TestGgufParams {
+            architecture: "qwen2",
+            n_layers: 28,
+            n_heads: 28,
+            n_kv_heads: 4,
+            embedding: 3584,
+            ctx: 32768,
+        })
     }
 
     #[test]
@@ -973,7 +992,14 @@ mod tests {
     #[test]
     fn extract_info_validates_divisibility() {
         // embedding 3585 不能被 28 整除
-        let bytes = build_test_gguf("llama", 28, 28, 4, 3585, 4096);
+        let bytes = build_test_gguf(TestGgufParams {
+            architecture: "llama",
+            n_layers: 28,
+            n_heads: 28,
+            n_kv_heads: 4,
+            embedding: 3585,
+            ctx: 4096,
+        });
         let (_v, _t, meta) = parse_reader(Cursor::new(&bytes), bytes.len() as u64).unwrap();
         let e = extract_info(Path::new("/t.gguf"), 3, 0, meta, bytes.len() as u64).unwrap_err();
         assert!(e.to_string().contains("整除"));
@@ -981,7 +1007,14 @@ mod tests {
 
     #[test]
     fn extract_info_rejects_kv_heads_gt_heads() {
-        let bytes = build_test_gguf("llama", 32, 32, 64, 4096, 8192);
+        let bytes = build_test_gguf(TestGgufParams {
+            architecture: "llama",
+            n_layers: 32,
+            n_heads: 32,
+            n_kv_heads: 64,
+            embedding: 4096,
+            ctx: 8192,
+        });
         let (_v, _t, meta) = parse_reader(Cursor::new(&bytes), bytes.len() as u64).unwrap();
         let e = extract_info(Path::new("/t.gguf"), 3, 0, meta, bytes.len() as u64).unwrap_err();
         assert!(e.to_string().contains("head_count_kv"));
@@ -1084,7 +1117,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mn-gguf-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("q.gguf");
-        let mut bytes = build_test_gguf("qwen2", 28, 28, 4, 3584, 32768);
+        let mut bytes = build_test_gguf(TestGgufParams {
+            architecture: "qwen2",
+            n_layers: 28,
+            n_heads: 28,
+            n_kv_heads: 4,
+            embedding: 3584,
+            ctx: 32768,
+        });
         // 补足文件体积，模拟真实权重区
         bytes.extend(std::iter::repeat(0u8).take(4096));
         std::fs::write(&p, &bytes).unwrap();
@@ -1134,7 +1174,18 @@ mod gguf_type_tests {
         let dir = std::env::temp_dir().join(format!("mn-gguf-model-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("qwen.gguf");
-        std::fs::write(&path, build_test_gguf("qwen2", 24, 14, 2, 896, 32768)).unwrap();
+        std::fs::write(
+            &path,
+            build_test_gguf(TestGgufParams {
+                architecture: "qwen2",
+                n_layers: 24,
+                n_heads: 14,
+                n_kv_heads: 2,
+                embedding: 896,
+                ctx: 32768,
+            }),
+        )
+        .unwrap();
 
         let info = parse_file(&path).expect("正常模型应解析成功");
         assert_eq!(info.architecture, "qwen2");

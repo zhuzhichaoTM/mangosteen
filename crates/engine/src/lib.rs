@@ -41,6 +41,8 @@
 //!
 //! [`LocalPlan`]: mangosteen_core::plan::LocalPlan
 
+pub mod capabilities;
+pub use node::EngineInstallParams;
 pub mod llama_cpp;
 pub mod node;
 pub mod plugin;
@@ -48,10 +50,14 @@ pub mod remote;
 pub mod strata;
 pub mod vllm;
 
-pub use llama_cpp::{llama_cpp_args, EngineStatus, LlamaCppEngine};
+pub use capabilities::{
+    binary_name, engine_capabilities, recommended_format, ApiKeyMode, EngineCapabilities,
+};
+pub use llama_cpp::{llama_cpp_args, EngineStatus, EnsureLlamaParams, LlamaCppEngine};
 pub use plugin::{
     builtin_plugin, builtin_plugin_by_name, plugin_for, plugin_for_name, EngineBuildContext,
-    EnginePlugin, EngineRegistration, EngineRegistry, BUILTIN_REGISTRATIONS,
+    EngineDownloadParams, EnginePlugin, EngineRegistration, EngineRegistry, HttpsProbeParams,
+    BUILTIN_REGISTRATIONS,
 };
 pub use strata::StrataEngine;
 pub use vllm::VllmEngine;

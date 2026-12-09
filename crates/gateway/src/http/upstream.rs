@@ -49,20 +49,38 @@ pub fn http_post_json_with_key(
     timeout: Duration,
     api_key: Option<&str>,
 ) -> MnResult<(u16, String)> {
-    http_post_json_with_key_tls(url, body, timeout, api_key, false, None)
+    http_post_json_with_key_tls(PostJsonTlsParams {
+        url,
+        body,
+        timeout,
+        api_key,
+        tls: false,
+        cacert: None,
+    })
 }
 
 /// 带 TLS 标志的版本（P1 传输加密）：tls=true 时 URL 是 https（自签
 /// 证书），裸 TcpStream 无法完成 TLS 握手——改走系统 curl（`-k` 跳过
 /// 证书链校验，证书是引导链自签的）。tls=false 时保持裸 TCP 快路径。
-pub fn http_post_json_with_key_tls(
-    url: &str,
-    body: &[u8],
-    timeout: Duration,
-    api_key: Option<&str>,
-    tls: bool,
-    cacert: Option<&std::path::Path>,
-) -> MnResult<(u16, String)> {
+/// 带密钥/TLS 的 JSON POST 参数（军规十一：函数入参 ≤5）。
+pub struct PostJsonTlsParams<'a> {
+    pub url: &'a str,
+    pub body: &'a [u8],
+    pub timeout: Duration,
+    pub api_key: Option<&'a str>,
+    pub tls: bool,
+    pub cacert: Option<&'a std::path::Path>,
+}
+
+pub fn http_post_json_with_key_tls(p: PostJsonTlsParams<'_>) -> MnResult<(u16, String)> {
+    let PostJsonTlsParams {
+        url,
+        body,
+        timeout,
+        api_key,
+        tls,
+        cacert,
+    } = p;
     if tls {
         // curl 快路径：--silent 拿状态码+体（-w 分隔）。
         // P0 证书钉扎：有本地钉扎证书时 --cacert 强校验，无则 --insecure 降级。

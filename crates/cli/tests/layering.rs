@@ -59,6 +59,16 @@ fn crate_sources(crate_name: &str) -> Vec<(PathBuf, String)> {
         .join("src");
     let mut out = Vec::new();
     collect_rs(&dir, &mut out);
+    // C11（单文件 ≤1500 行）治理把测试模块外挂为 `*_tests.rs`，由 hub 中
+    // `#[cfg(test)] #[path = "..."] mod ...;` 引入——它们只在测试编译中
+    // 可见，绝非生产代码。若混入生产扫描，测试夹具里的 `cfg(unix)`、
+    // 模型家族名、大量 `unwrap()` 会被误判为架构违规（2026-12-09 踩过）。
+    out.retain(|(p, _)| {
+        !p.file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.ends_with("_tests.rs"))
+            .unwrap_or(false)
+    });
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
@@ -1086,6 +1096,83 @@ fn c8_platform_is_the_only_foundation() {
         !file_exists("crates/platform/src/gguf.rs"),
         "C8 违反：platform 不应保留 GGUF 解析实现"
     );
+}
+
+/// C3：设置页的引擎可选性必须以引擎静态注册表为唯一真相源（军规二 2026-12-09）。
+///
+/// 背景：`InferenceEngine` 枚举含 6 个变体，但注册表只有 3 个插件。若设置页
+/// 按 `is_supported()`（声明支持）放行，用户能选到 Ollama（插件已删）或
+/// SGLang/TensorRT（从未适配）——配置写得进去但部署必然失败。守护要求
+/// settings handler 走 `plugin_for_name` 查询注册表，且 writes 侧拒绝未注册。
+#[test]
+fn c3_settings_engine_availability_uses_registry() {
+    let src = crate_sources("mangosteen-gateway")
+        .into_iter()
+        .find(|(p, _)| p.file_name().map(|f| f == "settings.rs").unwrap_or(false))
+        .map(|(_, s)| s)
+        .expect("settings.rs 必须存在");
+    let code = strip_comments_and_strings(&strip_test_modules(&src));
+    let code_keep_strings = strip_comments_keep_strings(&strip_test_modules(&src));
+
+    assert!(
+        code.contains("plugin_for_name"),
+        "C3 违反：settings.rs 必须通过 mangosteen_engine::plugin_for_name 查询注册状态"
+    );
+    assert!(
+        code_keep_strings.contains("\"registered\""),
+        "C3 违反：settings 列表必须返回 registered 字段供 UI 区分可部署引擎"
+    );
+}
+
+/// C10：所有 curl 调用的参数必须由 `platform::curl` 统一构造（军规十）。
+///
+/// 背景（2026-12-09）：`core/download`、`provider/drivers/curl`、`platform/webfetch`
+/// 曾各自拼 curl 参数，出现「同样禁重定向、有人写有人漏」的分裂。现在统一：
+/// - 带认证头场景（云 API / 探活 / 转发）→ `curl::args()` / `shell_prefix()`（0 跳）；
+/// - 无认证头场景（模型下载 / 网页抓取）→ `curl::args_follow()`（有限跳）。
+///
+/// 守护点：这几个文件必须出现统一模块调用，且不得再自行 `.arg("--location")` /
+/// `.arg("--max-redirs")`（重定向策略只能由 platform 模块决定）。
+#[test]
+fn c10_all_curl_calls_use_platform_curl_module() {
+    let targets = [
+        (
+            "mangosteen-core",
+            "download.rs",
+            "mangosteen_platform::curl::args_follow",
+        ),
+        (
+            "mangosteen-platform",
+            "webfetch.rs",
+            "crate::curl::args_follow",
+        ),
+        (
+            "mangosteen-provider",
+            "curl.rs",
+            "mangosteen_platform::curl::args",
+        ),
+    ];
+    for (crate_name, file_name, required_call) in targets {
+        let src = crate_sources(crate_name)
+            .into_iter()
+            .find(|(p, _)| p.file_name().map(|f| f == file_name).unwrap_or(false))
+            .map(|(_, s)| s)
+            .unwrap_or_else(|| panic!("C10：{crate_name}/{file_name} 必须存在"));
+        let code = strip_comments_keep_strings(&strip_test_modules(&src));
+
+        assert!(
+            code.contains(required_call),
+            "C10 违反：{crate_name}/{file_name} 必须通过 `{required_call}` 构造 curl 参数"
+        );
+        // 重定向策略只能由 platform::curl 决定，调用方不得自行拼装
+        for forbidden in [".arg(\"--location\")", ".arg(\"--max-redirs\")"] {
+            assert!(
+                !code.contains(forbidden),
+                "C10 违反：{crate_name}/{file_name} 不得自行拼装 `{forbidden}`，\
+                 请使用 platform::curl 的 args / args_follow"
+            );
+        }
+    }
 }
 
 /// C5：内置大模型模板必须是独立 crate，core 不得再持有模板实现。

@@ -441,7 +441,14 @@ mod tests {
     }
     #[test]
     fn to_model_spec_derives_params_from_size() {
-        let bytes = crate::gguf::build_test_gguf("qwen2", 28, 28, 4, 3584, 32768);
+        let bytes = crate::gguf::build_test_gguf(crate::gguf::TestGgufParams {
+            architecture: "qwen2",
+            n_layers: 28,
+            n_heads: 28,
+            n_kv_heads: 4,
+            embedding: 3584,
+            ctx: 32768,
+        });
         let (_v, _t, meta) =
             crate::gguf::parse_reader(Cursor::new(&bytes), bytes.len() as u64).unwrap();
         // 假设真实文件 4.68GB

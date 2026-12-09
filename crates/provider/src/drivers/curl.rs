@@ -74,25 +74,18 @@ impl CurlTransport {
 
     /// 构建 curl 命令行参数（不含 `--config`）。
     pub fn build_args(&self, req: &HttpRequest) -> Vec<String> {
-        let mut args: Vec<String> = vec![
-            "--silent".into(),
-            "--show-error".into(),
-            "--max-time".into(),
-            self.timeout_secs.to_string(),
+        // 军规十：安全基础参数统一由 platform::curl 构造（禁重定向防认证头
+        // 泄露 + 绕代理 + 静默 + 超时）。这里追加云 API 专属参数。
+        let mut args = mangosteen_platform::curl::args(self.timeout_secs);
+        args.extend([
             "--request".into(),
             req.method.clone(),
-            // 不跟随重定向：云 API 不该重定向，跟随可能把认证头带到别的域
-            "--location".into(),
-            "--max-redirs".into(),
-            "0".into(),
-            // 云厂商 API 直连可达，必须显式禁用环境代理：
-            // 守护进程可能从携带临时代理的会话中启动，代理随会话结束
-            // 而消亡，继承它会让所有云端调用集体失败（curl 退出码 7）。
-            "--noproxy".into(),
-            "*".into(),
+            // 云厂商 API 直连可达，platform::curl::args 已注入 --noproxy *
+            // （守护进程可能从携带临时代理的会话启动，继承失效代理会导致
+            //  所有云端调用集体失败，curl 退出码 7）。
             "--write-out".into(),
             "\n%{http_code}".into(),
-        ];
+        ]);
         if let Some(body) = &req.body {
             args.push("--data-binary".into());
             if self.body_via_stdin {

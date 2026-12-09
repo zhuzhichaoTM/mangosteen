@@ -34,7 +34,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mangosteen_core::config::{Config, EngineCapabilities, InferenceEngine};
+use crate::capabilities::EngineCapabilities;
+use mangosteen_core::config::{Config, InferenceEngine};
 use mangosteen_core::estimate::ResourceEstimate;
 use mangosteen_core::plan::{EngineLaunchConfig, LocalPlan};
 use mangosteen_core::MnResult;
@@ -94,13 +95,27 @@ pub enum ModelProvisioning {
     EngineManaged,
 }
 
+/// 引擎二进制下载参数（军规十一：函数入参 ≤5）。
+///
+/// 把 `download_engine` 的 6 个参数收敛为一个对象；各引擎插件按需取用。
+/// 字段保持与旧签名一一对应，语义不变。
+#[derive(Debug, Clone, Copy)]
+pub struct EngineDownloadParams<'a> {
+    pub target: &'a crate::remote::SshTarget,
+    pub workdir: &'a str,
+    pub url: Option<&'a str>,
+    pub github_proxy: &'a str,
+    pub sha256: &'a str,
+    pub gpu_model: Option<&'a str>,
+}
+
 pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
     /// 对应的引擎标识。
     fn engine(&self) -> InferenceEngine;
 
     /// 引擎能力表（健康检查路径 / 端口 / TLS / 密钥方式等）。
     fn capabilities(&self) -> EngineCapabilities {
-        self.engine().capabilities()
+        crate::capabilities::engine_capabilities(self.engine())
     }
 
     /// 为目标节点生成标准化进程启动配置。
@@ -132,7 +147,14 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
         const PATH: &str = "/v1/models";
         const TIMEOUT: Duration = Duration::from_secs(3);
         if self.tls_enabled(tls) {
-            probe_https_local(host, local_port, PATH, api_key, tls_cert_path, TIMEOUT)
+            probe_https_local(HttpsProbeParams {
+                host,
+                port: local_port,
+                path: PATH,
+                api_key,
+                cacert: tls_cert_path,
+                timeout: TIMEOUT,
+            })
         } else {
             match api_key.filter(|k| !k.trim().is_empty()) {
                 Some(key) => mangosteen_platform::process::probe_http_ok_with_auth(
@@ -161,16 +183,8 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
     /// * `sha256` —— 引擎包 SHA256 校验值，下载后强校验。
     /// * `gpu_model` —— GPU 型号，用于 P40/V100S 等老卡回落旧包。
     /// * 实现必须幂等：已存在且可执行时直接返回。
-    fn download_engine(
-        &self,
-        target: &crate::remote::SshTarget,
-        workdir: &str,
-        url: Option<&str>,
-        github_proxy: &str,
-        sha256: &str,
-        gpu_model: Option<&str>,
-    ) -> MnResult<Option<String>> {
-        let _ = (target, workdir, url, github_proxy, sha256, gpu_model);
+    fn download_engine(&self, p: EngineDownloadParams<'_>) -> MnResult<Option<String>> {
+        let _ = p;
         Ok(None)
     }
 
@@ -647,14 +661,25 @@ impl EngineRegistry {
 ///
 /// `api_key` 非空时带 `Authorization: Bearer`（llama-server 以
 /// `--api-key-file` 启动后，不带 key 的 /v1/models 返回 401）。
-pub fn probe_https_local(
-    host: &str,
-    port: u16,
-    path: &str,
-    api_key: Option<&str>,
-    cacert: Option<&std::path::Path>,
-    timeout: Duration,
-) -> bool {
+/// 本地 HTTPS 探活参数（军规十一：函数入参 ≤5）。
+pub struct HttpsProbeParams<'a> {
+    pub host: &'a str,
+    pub port: u16,
+    pub path: &'a str,
+    pub api_key: Option<&'a str>,
+    pub cacert: Option<&'a std::path::Path>,
+    pub timeout: Duration,
+}
+
+pub fn probe_https_local(p: HttpsProbeParams<'_>) -> bool {
+    let HttpsProbeParams {
+        host,
+        port,
+        path,
+        api_key,
+        cacert,
+        timeout,
+    } = p;
     let (url, resolve) = match cacert {
         Some(_) => (
             format!("https://llama-server:{port}{path}"),

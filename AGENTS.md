@@ -22,6 +22,6 @@ cargo test --workspace
 - `docs/REFACTOR-RESPONSIBILITY-AND-DEPENDENCY.md` —— provider/engine/orchestration 职责越界与重构方案
 - `cli/tests/layering.rs` —— 架构约束的可执行断言（C1–C8）
 
-## 分层速记（2026-12-07 core/base 语义归位后）
+## 分层速记（2026-12-08 base/platform 融合为单层 platform 后）
 
-依赖方向：`base`（纯基础能力，最底层）→ `platform`（OS 适配 + SSH/远端执行底座 `platform::remote`）→ `core`（业务基础逻辑：模型规格/评估/方案/云抽象/配置/台账/下载/量化）→ `engine` ⟂ `provider` → `orchestration` → `gateway` → `cli`。base 禁止依赖任何自家 crate；业务类型不进 base。engine 与 provider 平级互不依赖（C7 守护 provider 源码不得出现 `mangosteen_engine::`）：engine 承载引擎插件 + 节点级引擎生命周期（`engine::node`：configure/download/start/stop/探活/诊断）；provider 只做云实例供给与 SSH 引导（引擎预下载走 `OrchestratorConfig::engine_pre_download` 钩子）；两者的串联在 orchestration（`engine_ops` 编排接缝 + provision/lifecycle 流水线）。
+依赖方向：`platform`（唯一最底层；OS 差异以 cfg 分支内联在各功能文件内 + SSH/远端执行底座 `platform::remote` + 通用基础能力：错误契约/时间/脱敏/JSON 落盘）→ `core`（业务基础逻辑：GGUF/模型规格/评估/方案/云抽象/配置/台账/下载/量化）与 `models`（内置模型模板库，与 core 平级）→ `session` → `engine` ⟂ `provider` → `orchestration` → `gateway` → `cli`。`mangosteen-base` 已删除：platform 不依赖任何自家 crate（C5 守护零 base 残留）。engine 与 provider 平级互不依赖（C7 守护 provider 源码不得出现 `mangosteen_engine::`）：engine 承载引擎插件 + 节点级引擎生命周期（`engine::node`：configure/download/start/stop/探活/诊断）；provider 只做云实例供给与 SSH 引导（引擎预下载走 `OrchestratorConfig::engine_pre_download` 钩子）；两者的串联在 orchestration（`engine_ops` 编排接缝 + provision/lifecycle 流水线）。

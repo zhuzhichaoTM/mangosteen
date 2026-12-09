@@ -542,16 +542,16 @@ impl GatewayServer {
                 // 阶段状态只能由 worker 在完成真实校验后上报。这里不能提前
                 // 下载阶段只由真实 worker/prepare 流程上报，不能在 HTTP 受理时提前
                 // 后续阶段已经“完成”，掩盖 auxiliary_models 尚未校验的问题。
-                crate::pulljobs::spawn(
-                    self.pull_jobs.clone(),
-                    job_id.clone(),
+                crate::pulljobs::spawn(crate::pulljobs::PullSpawnParams {
+                    jobs: self.pull_jobs.clone(),
+                    job_id: job_id.clone(),
                     source,
                     model,
                     opts,
                     register,
-                    dep,
+                    deploy: dep,
                     reuse_id,
-                );
+                });
                 if resumed {
                     self.pull_jobs
                         .set_note(&job_id, "检测到未完成的下载，将从断点继续并重新校验");
@@ -579,16 +579,16 @@ impl GatewayServer {
                 mangosteen_platform::paths::models_dir(&mangosteen_platform::paths::real_env)
                     .join(format!("{file_name}.part"))
                     .is_file();
-            crate::pulljobs::spawn(
-                self.pull_jobs.clone(),
-                job_id.clone(),
+            crate::pulljobs::spawn(crate::pulljobs::PullSpawnParams {
+                jobs: self.pull_jobs.clone(),
+                job_id: job_id.clone(),
                 source,
                 model,
                 opts,
                 register,
-                dep,
+                deploy: dep,
                 reuse_id,
-            );
+            });
             if resumed {
                 // 续传是磁盘上 .part 的能力，这里只补一句让用户安心
                 self.pull_jobs

@@ -291,12 +291,17 @@ impl GatewayServer {
                     "engine": cfg.local.engine.id(),
                     "engine_display": cfg.local.engine.display_name(),
                     "engine_supported": cfg.local.engine.is_supported(),
+                    "engine_registered": mangosteen_engine::plugin_for_name(cfg.local.engine.id()).is_some(),
+                    // registered 来自引擎静态注册表（唯一真相源）：core 的
+                    // is_supported 只表示「声明支持」，插件是否真注册要看注册表。
+                    // UI 只应允许选中 registered=true 的引擎，其余标灰。
                     "engines": mangosteen_core::config::InferenceEngine::all()
                         .iter()
                         .map(|e| serde_json::json!({
                             "id": e.id(),
                             "name": e.display_name(),
                             "supported": e.is_supported(),
+                            "registered": mangosteen_engine::plugin_for_name(e.id()).is_some(),
                             "format": e.recommended_format(),
                             "binary": e.binary_name(),
                         }))
@@ -400,9 +405,32 @@ impl GatewayServer {
             // 推理引擎切换
             if let Some(v) = l.get("engine").and_then(|v| v.as_str()) {
                 match mangosteen_core::config::InferenceEngine::parse(v) {
-                    Some(e) => {
+                    // 军规二：以引擎静态注册表为唯一真相源，未注册插件的引擎
+                    // 一律拒绝写入配置，避免用户选到「设置成功但部署必然失败」
+                    // 的死路。core 的 is_supported 只是声明，不代表插件存在。
+                    Some(e) if mangosteen_engine::plugin_for_name(e.id()).is_some() => {
                         cfg.local.engine = e;
                         applied.push("local.engine".into());
+                    }
+                    Some(e) => {
+                        let available = mangosteen_core::config::InferenceEngine::all()
+                            .iter()
+                            .filter(|candidate| {
+                                mangosteen_engine::plugin_for_name(candidate.id()).is_some()
+                            })
+                            .map(|candidate| candidate.id())
+                            .collect::<Vec<_>>()
+                            .join(" / ");
+                        return Response::json(
+                            400,
+                            &ErrorResponse::bad_request(
+                                format!(
+                                    "推理引擎 `{}` 已声明但插件未注册（未适配），无法选用。当前可用：{available}",
+                                    e.display_name()
+                                ),
+                                Some("local.engine"),
+                            ),
+                        );
                     }
                     None => {
                         return Response::json(

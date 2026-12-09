@@ -496,14 +496,25 @@ pub fn probe_http_ok_with_auth(
 /// ## 安全边界
 /// 仅用于探测 `127.0.0.1` 回环地址上的本地服务，不接受外部传入的 host，
 /// 因此不会被滥用为 SSRF 向量。
-pub fn http_get_local(
-    host: &str,
-    port: u16,
-    path: &str,
-    token: &str,
-    per_op: Duration,
-    max_bytes: usize,
-) -> Option<(u16, String)> {
+/// 本地 HTTP GET 参数（军规十一：函数入参 ≤5）。
+pub struct HttpGetLocalParams<'a> {
+    pub host: &'a str,
+    pub port: u16,
+    pub path: &'a str,
+    pub token: &'a str,
+    pub per_op: Duration,
+    pub max_bytes: usize,
+}
+
+pub fn http_get_local(p: HttpGetLocalParams<'_>) -> Option<(u16, String)> {
+    let HttpGetLocalParams {
+        host,
+        port,
+        path,
+        token,
+        per_op,
+        max_bytes,
+    } = p;
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
@@ -1217,14 +1228,14 @@ mod tests {
             let _ = s.write_all(resp.as_bytes());
         });
 
-        let got = http_get_local(
-            "127.0.0.1",
+        let got = http_get_local(HttpGetLocalParams {
+            host: "127.0.0.1",
             port,
-            "/v1/models",
-            "sk-test-123",
-            Duration::from_secs(2),
-            4 * 1024 * 1024,
-        );
+            path: "/v1/models",
+            token: "sk-test-123",
+            per_op: Duration::from_secs(2),
+            max_bytes: 4 * 1024 * 1024,
+        });
         assert_eq!(got, Some((200, body.to_string())));
         drop(handle);
     }
@@ -1245,14 +1256,14 @@ mod tests {
             let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
         });
 
-        let got = http_get_local(
-            "127.0.0.1",
+        let got = http_get_local(HttpGetLocalParams {
+            host: "127.0.0.1",
             port,
-            "/v1/models",
-            "bad-key",
-            Duration::from_secs(2),
-            4096,
-        );
+            path: "/v1/models",
+            token: "bad-key",
+            per_op: Duration::from_secs(2),
+            max_bytes: 4096,
+        });
         assert_eq!(got.map(|(s, _)| s), Some(401));
         drop(handle);
     }
@@ -1260,28 +1271,28 @@ mod tests {
     /// http_get_local 对不可达地址返回 None（不 panic）。
     #[test]
     fn http_get_local_unreachable_returns_none() {
-        let got = http_get_local(
-            "127.0.0.1",
-            1, // 端口 1 几乎不可能有服务监听
-            "/v1/models",
-            "k",
-            Duration::from_millis(200),
-            4096,
-        );
+        let got = http_get_local(HttpGetLocalParams {
+            host: "127.0.0.1",
+            port: 1, // 端口 1 几乎不可能有服务监听
+            path: "/v1/models",
+            token: "k",
+            per_op: Duration::from_millis(200),
+            max_bytes: 4096,
+        });
         assert!(got.is_none());
     }
 
     /// http_get_local 拒绝非回环地址（防 SSRF 误用）。
     #[test]
     fn http_get_local_rejects_non_loopback() {
-        let got = http_get_local(
-            "example.com",
-            80,
-            "/v1/models",
-            "k",
-            Duration::from_millis(200),
-            4096,
-        );
+        let got = http_get_local(HttpGetLocalParams {
+            host: "example.com",
+            port: 80,
+            path: "/v1/models",
+            token: "k",
+            per_op: Duration::from_millis(200),
+            max_bytes: 4096,
+        });
         assert!(got.is_none());
     }
 }

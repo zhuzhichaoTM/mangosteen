@@ -37,7 +37,7 @@ use mangosteen_core::plan::{EngineLaunchConfig, LocalPlan};
 use mangosteen_core::privacy::{redact_ip, redact_node};
 use mangosteen_core::{MnError, MnResult};
 
-use crate::plugin::{EngineBuildContext, EnginePlugin, EngineRegistration};
+use crate::plugin::{EngineBuildContext, EngineDownloadParams, EnginePlugin, EngineRegistration};
 use crate::remote::{self, SshTarget};
 
 /// vLLM 最低版本要求（Day-0 支持 Qwen4）。
@@ -244,15 +244,13 @@ impl EnginePlugin for VllmEngine {
     ///
     /// 返回 `Some(path)`（`command -v vllm` 的结果，供编排层 `test -x`）；
     /// 探测失败但已装时返回 `None`（按「引擎已就绪」处理）。
-    fn download_engine(
-        &self,
-        target: &SshTarget,
-        _workdir: &str,
-        url: Option<&str>,
-        _github_proxy: &str,
-        _sha256: &str,
-        _gpu_model: Option<&str>,
-    ) -> MnResult<Option<String>> {
+    fn download_engine(&self, p: EngineDownloadParams<'_>) -> MnResult<Option<String>> {
+        let target = p.target;
+        let _workdir = p.workdir;
+        let url = p.url;
+        let _github_proxy = p.github_proxy;
+        let _sha256 = p.sha256;
+        let _gpu_model = p.gpu_model;
         // Triton/torch.compile JIT 需要 Python.h——很多 GPU 镜像无 python-dev
         // 且无 root，用户级解包 + sysconfig 覆盖（2080 节点实测必需）。
         // 必须在幂等短路**之前**：已装 vLLM 但缺头文件的节点同样会 JIT 失败。

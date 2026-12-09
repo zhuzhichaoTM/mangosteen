@@ -31,15 +31,31 @@ use mangosteen_platform::{MnError, MnResult};
 /// **引擎无关**（2026-11-21 插件化）：准备动作按 `engine` 分发给
 /// `mangosteen-engine` 的引擎插件（llama.cpp / Strata / …）。
 /// 新增引擎无需改本函数。
-pub fn install_engine(
-    target: &mangosteen_platform::remote::SshTarget,
-    workdir: &str,
-    engine: mangosteen_core::config::InferenceEngine,
-    engine_url: Option<&str>,
-    github_proxy: &str,
-    sha256: Option<&str>,
-    gpu_model: Option<&str>,
-) -> MnResult<()> {
+/// 引擎安装参数（军规十一：函数入参 ≤5）。
+///
+/// 供 `install_engine` / `ensure_engine_binary` 共用；字段与旧签名一一对应。
+#[derive(Debug, Clone, Copy)]
+pub struct EngineInstallParams<'a> {
+    pub target: &'a mangosteen_platform::remote::SshTarget,
+    pub workdir: &'a str,
+    pub engine: Option<mangosteen_core::config::InferenceEngine>,
+    pub engine_url: Option<&'a str>,
+    pub github_proxy: &'a str,
+    pub sha256: Option<&'a str>,
+    pub gpu_model: Option<&'a str>,
+}
+
+pub fn install_engine(p: EngineInstallParams<'_>) -> MnResult<()> {
+    let EngineInstallParams {
+        target,
+        workdir,
+        engine,
+        engine_url,
+        github_proxy,
+        sha256,
+        gpu_model,
+    } = p;
+    let engine = engine.unwrap_or(mangosteen_core::config::InferenceEngine::LlamaCpp);
     // 引擎准备：统一走 EnginePlugin 多态方法（2026-11-23 用户裁决：
     // 「整个完整部署大模型过程涉及后端推理引擎差异的需要做抽象」）。
     // download_engine 各引擎自行实现：llama.cpp 发行包下载（插件内部走
@@ -47,14 +63,14 @@ pub fn install_engine(
     // 未配置 URL 的引擎由插件内逻辑要求节点/镜像预装。
     let plugin = crate::builtin_plugin(engine);
     let engine_path = match plugin {
-        Some(p) => p.download_engine(
+        Some(p) => p.download_engine(crate::plugin::EngineDownloadParams {
             target,
             workdir,
-            engine_url,
+            url: engine_url,
             github_proxy,
-            sha256.unwrap_or(""),
+            sha256: sha256.unwrap_or(""),
             gpu_model,
-        )?,
+        })?,
         None => {
             // 未插件化的引擎（vLLM/SGLang 等）：保守返回错误，
             // 由调用方决定是否回退
@@ -210,19 +226,29 @@ pub fn engine_running_on_port(
 ///
 /// 2026-12-07 provider/engine 职责归位：自 provider 引导链迁入，
 /// provider 经编排层注入的钩子调用（provider 不依赖 engine crate）。
-pub fn ensure_engine_binary(
-    target: &mangosteen_platform::remote::SshTarget,
-    workdir: &str,
-    engine: Option<mangosteen_core::config::InferenceEngine>,
-    engine_url: Option<&str>,
-    github_proxy: &str,
-    sha256: &str,
-    gpu_model: Option<&str>,
-) -> MnResult<()> {
+pub fn ensure_engine_binary(p: EngineInstallParams<'_>) -> MnResult<()> {
+    let EngineInstallParams {
+        target,
+        workdir,
+        engine,
+        engine_url,
+        github_proxy,
+        sha256,
+        gpu_model,
+    } = p;
     let engine = engine.unwrap_or(mangosteen_core::config::InferenceEngine::LlamaCpp);
     let plugin = crate::builtin_plugin(engine);
     match plugin
-        .map(|p| p.download_engine(target, workdir, engine_url, github_proxy, sha256, gpu_model))
+        .map(|p| {
+            p.download_engine(crate::plugin::EngineDownloadParams {
+                target,
+                workdir,
+                url: engine_url,
+                github_proxy,
+                sha256: sha256.unwrap_or(""),
+                gpu_model,
+            })
+        })
         .unwrap_or_else(|| Ok(None))
     {
         Ok(Some(path)) => {

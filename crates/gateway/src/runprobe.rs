@@ -282,12 +282,14 @@ pub fn spawn_runtime_probe(
                             // 未注册的引擎（旧台账）回落到通用探测
                             if t.tls {
                                 mangosteen_engine::plugin::probe_https_local(
-                                    "127.0.0.1",
-                                    t.port.expect("checked is_some above"),
-                                    "/v1/models",
-                                    t.api_key.as_deref(),
-                                    t.tls_cert_path.as_deref(),
-                                    PROBE_TIMEOUT,
+                                    mangosteen_engine::HttpsProbeParams {
+                                        host: "127.0.0.1",
+                                        port: t.port.expect("checked is_some above"),
+                                        path: "/v1/models",
+                                        api_key: t.api_key.as_deref(),
+                                        cacert: t.tls_cert_path.as_deref(),
+                                        timeout: PROBE_TIMEOUT,
+                                    },
                                 )
                             } else if let Some(key) = &t.api_key {
                                 mangosteen_platform::process::probe_http_ok_with_auth(

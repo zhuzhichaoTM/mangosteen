@@ -2210,6 +2210,32 @@ fn e2e_engine_selection_defaults_to_llama_cpp_and_rejects_unsupported() {
         );
     }
 
+    // 军规二（2026-12-09）：is_supported 是「声明支持」，真实可部署要看
+    // 引擎静态注册表。设置页以注册表为唯一真相源，避免用户选到死路。
+    for e in [
+        InferenceEngine::LlamaCpp,
+        InferenceEngine::Strata,
+        InferenceEngine::Vllm,
+    ] {
+        assert!(
+            mangosteen_engine::plugin_for_name(e.id()).is_some(),
+            "{} 应有已注册插件",
+            e.display_name()
+        );
+    }
+    // Ollama 声明支持（复用外部服务）但插件已移除；SGLang/TensorRT 未适配
+    for e in [
+        InferenceEngine::Ollama,
+        InferenceEngine::Sglang,
+        InferenceEngine::TensorrtLlm,
+    ] {
+        assert!(
+            mangosteen_engine::plugin_for_name(e.id()).is_none(),
+            "{} 插件不应在注册表内（设置页据此拒绝写入）",
+            e.display_name()
+        );
+    }
+
     // 解析容错
     assert_eq!(
         InferenceEngine::parse("llama.cpp"),
@@ -2223,9 +2249,18 @@ fn e2e_engine_selection_defaults_to_llama_cpp_and_rejects_unsupported() {
     assert_eq!(InferenceEngine::parse("不存在"), None);
 
     // 推荐格式（参考信息，不作强约束）
-    assert_eq!(InferenceEngine::LlamaCpp.recommended_format(), "gguf");
-    assert_eq!(InferenceEngine::Vllm.recommended_format(), "safetensors");
-    assert_eq!(InferenceEngine::Strata.recommended_format(), "gguf");
+    assert_eq!(
+        mangosteen_engine::recommended_format(InferenceEngine::LlamaCpp),
+        "gguf"
+    );
+    assert_eq!(
+        mangosteen_engine::recommended_format(InferenceEngine::Vllm),
+        "safetensors"
+    );
+    assert_eq!(
+        mangosteen_engine::recommended_format(InferenceEngine::Strata),
+        "gguf"
+    );
 }
 
 /// 选中未适配引擎时，部署必须给出可读的拒绝原因。

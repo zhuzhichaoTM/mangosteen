@@ -153,16 +153,30 @@ pub struct Orchestrator {
         std::sync::Mutex<std::collections::BTreeMap<String, (std::time::Instant, InstanceSshInfo)>>,
 }
 
+/// [`Orchestrator::new`] 的参数对象（军规十一 C12：函数入参 ≤ 5）。
+///
+/// 六个构造依赖都是「装配一台编排器」必需的，改成具名字段后，
+/// 网关与测试侧的调用点不会因为新增依赖而被迫改顺序。
+pub struct OrchestratorNewParams {
+    pub config: Config,
+    pub assessor: Assessor,
+    pub engine_ctx: EngineBuildContext,
+    pub cloud: Option<CloudOrchestrator>,
+    pub state: StateStore,
+    pub models: ModelStore,
+}
+
 impl Orchestrator {
     /// 构造。
-    pub fn new(
-        config: Config,
-        assessor: Assessor,
-        engine_ctx: EngineBuildContext,
-        cloud: Option<CloudOrchestrator>,
-        state: StateStore,
-        models: ModelStore,
-    ) -> MnResult<Self> {
+    pub fn new(p: OrchestratorNewParams) -> MnResult<Self> {
+        let OrchestratorNewParams {
+            config,
+            assessor,
+            engine_ctx,
+            cloud,
+            state,
+            models,
+        } = p;
         let scheduler = Scheduler::new(assessor.clone_for_scheduler(), config.scheduler.clone());
         scheduler.set_port_range(config.local.port_range_start, config.local.port_range_end)?;
         // 远端工作目录注入（模型/引擎路径拼接跟随 [cloud] remote_workdir）

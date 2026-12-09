@@ -504,7 +504,14 @@ mod tests {
     }
 
     fn write_gguf(dir: &Path) -> PathBuf {
-        let mut bytes = gguf::build_test_gguf("qwen2", 28, 28, 4, 3584, 32768);
+        let mut bytes = gguf::build_test_gguf(gguf::TestGgufParams {
+            architecture: "qwen2",
+            n_layers: 28,
+            n_heads: 28,
+            n_kv_heads: 4,
+            embedding: 3584,
+            ctx: 32768,
+        });
         bytes.extend(std::iter::repeat(0u8).take(4096));
         let p = dir.join("q.gguf");
         std::fs::write(&p, &bytes).unwrap();

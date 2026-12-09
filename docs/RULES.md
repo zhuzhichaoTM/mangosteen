@@ -1,4 +1,4 @@
-# Mangosteen 项目军规（架构看护 10 条）
+# Mangosteen 项目军规（架构看护 11 条）
 
 > 军规是红线，不是建议。违反军规的实现，无论功能是否“跑通”，一律回滚重写。
 > 军规由项目维护者制定，任何成员（含 AI 助手）不得绕过。
@@ -46,6 +46,7 @@
 3. 框架用 `EngineRegistry::builtin(&EngineBuildContext)` 从清单实例化；上层只装配通用上下文；
 4. 部署时按推理名称选插件：`EngineRegistry::by_name(name)` / `plugin_for_name(name)`，未知名称明确拒绝；
 5. 上层（orchestration / gateway / provider / cli）禁止出现具体引擎 struct 名，`c3_no_concrete_engine_types_outside_engine` 守护该约束。
+6. **引擎可选性以注册表为唯一真相源**（2026-12-09）：`InferenceEngine::is_supported()` 只表示「声明支持」，不代表插件已注册。设置页（`/api/settings`）列表必须返回 `registered` 字段（由 `plugin_for_name(name).is_some()` 得出），写入时拒绝未注册引擎；UI 只放行 `registered=true`。禁止把「声明支持」当作「可部署」——否则用户能选到 Ollama（插件已删）或 SGLang/TensorRT（从未适配）这类必死配置。
 
 > 同一模式已推广到云厂商：`ProviderRegistration` / `BUILTIN_PROVIDER_REGISTRATIONS` / `ProviderBuildContext` 与引擎一一对应；`registry.rs` 只按 `driver` 名从清单选工厂，compshare 与通用 REST 均为清单项。新增云厂商 = 实现 + 导出 `REGISTRATION` + 清单加一行，`registry.rs` 构建逻辑与上层零感知。
 
@@ -60,6 +61,7 @@ qwen4 的四类差异均下沉插件：下载所有权（`model_provisioning` �
 - `c3_unimplemented_engines_are_absent_from_registry`
 - `c3_orchestration_has_no_engine_family_specialization`（禁直接引用引擎模块、禁家族/量化名字面量、确认通用钩子存在）
 - `c3_no_concrete_engine_types_outside_engine`（上层零具体引擎类型引用）
+- `c3_settings_engine_availability_uses_registry`（设置页以注册表为引擎可选性真相源）
 - `c7_provider_registry_is_vendor_agnostic` / `c7_provider_drivers_export_static_registration`（云厂商静态注册守护）
 - 新增适配的 code review：钩子不足时先扩展 trait 并给默认实现，禁止直接改编排主链路
 - 回归门禁：其它引擎的默认能力测试必须通过（证明扩展没有改变已有模型行为）
@@ -225,16 +227,56 @@ cargo test --workspace
 
 密钥绝不回显原文、绝不写入群聊/公开网页/Git，只存用户本机配置（文件权限 `0600`）；`config show` 脱敏；HTTP 认证头不进进程参数列表，curl 使用 `--max-redirs 0` 防重定向泄露。**测试严禁写真实配置**，种子写入必须用注入的 `ConfigStore`。
 
+**curl 参数按场景分两类，一律由 `mangosteen_platform::curl` 统一构造**（2026-12-09 补齐下载/抓取场景，禁止调用方自行拼 `--location` / `--max-redirs`）：
+
+| 场景 | 构造函数 | 重定向策略 | 是否带认证头 |
+|------|----------|-----------|--------------|
+| 云 API / 引擎探活 / 网关转发 | `args()` / `shell_prefix()` | `--max-redirs 0`（禁跟随） | 可能带 Bearer（必须 0 跳） |
+| 模型下载 / 网页抓取 | `args_follow()` | `--location` + `--max-redirs 5`（有限跳，防循环） | **禁止**带认证头 |
+
+> 为什么下载/抓取不是 0 跳：模型源站（ModelScope/HF）会跳 CDN、网页有短链，0 跳会让功能直接不可用。这两类请求不携带 `Authorization`，30x 跳转不会泄露密钥；`--max-redirs 5` 设上限防循环。带认证头的场景仍强制 0 跳。
+
 **检查方式**
 
 - `COMMANDS.md` 第五章安全红线
 - MEMORY.md 测试约束
-- 所有 curl 调用统一由 `mangosteen_platform::curl::{args, shell_prefix}` 构造，其中强制注入 `--max-redirs 0`（2026-12-07 加固，覆盖 engine 探活、vLLM 脚本、orchestration 兜底模板与网关转发）
+- `c10_all_curl_calls_use_platform_curl_module`：扫描 `core/download`、`platform/webfetch`、`provider/drivers/curl`，断言走统一模块且无裸 `--location` / `--max-redirs`
+- 所有 curl 调用统一由 `mangosteen_platform::curl::{args, args_follow, shell_prefix}` 构造（2026-12-07 建立、2026-12-09 补齐 follow 变体，覆盖 engine 探活、vLLM 脚本、orchestration 兜底模板、网关转发、模型下载与网页抓取）
+
+---
+
+## 军规十一：代码规模受控，禁止腐化
+
+**条文**
+
+1. 单文件物理行数分级上限：生产源码（`crates/*/src/**/*.rs`，不含 `*_tests.rs`）≤ 1500 行；测试夹具（`*_tests.rs`、`crates/*/tests/**/*.rs`）与构建脚本（`build.rs`）≤ 3000 行。均为不可绕过的客观指标，CI 硬门禁。
+2. 单个函数入参不得超过 5 个（self 接收者不计）；超出必须用参数对象（XxxParams 结构体）封装，禁止用 `HashMap<String, Value>` 等变相绕过。
+3. 新增文件/函数在建库时即受门禁约束，存量违规须清零，不得新增例外。
+4. 由 `code_quality.rs` 的 C11/C12/C13 守护，与 C1-C10 同为 CI 硬门禁。
+
+**检查方式**
+
+- `c11_file_size_within_limit`：遍历 `crates/*/src/**/*.rs` + `crates/*/tests/**/*.rs` + `crates/*/build.rs`，按分级上限断言（生产 ≤1500，测试/构建 ≤3000）
+- `c11_tiered_limit_self_check`：自检分级判定与扫描覆盖——证明 `tests/`、`build.rs` 确实纳入扫描，防止把超长代码塞进 `tests/` 绕过军规
+- `c12_function_param_count_within_limit`：掩码字符串/注释后定位 fn 签名，按括号深度切分参数，排除 self 接收者、泛型、闭包内逗号，断言 ≤ 5；作用于 `src/**/*.rs` 全部文件（含 `*_tests.rs` 同层外挂）
+- `c13_guard_self_check`：用**合成函数签名**（6 参数、含 `&self` 接收者、嵌套泛型闭包等）自检 C12 的计数逻辑，不依赖真实代码的 ground truth——存量违规清零后 ground truth 会消失，守护不能因此失效
+
+**案例（2026-12-09）**
+
+ARCH-REVIEW §3.7 识别 8 个巨型文件（生产代码 > 1500 行），内聚性下降；20 处函数入参 > 5。建立 C11/C12/C13 守护后，通过测试外挂、扁平前缀子模块、`include!` 同作用域嵌入完成拆分，并通过 `XxxParams` 参数对象治理全部超标函数；**存量违规已清零**（C11/C12/C13 全绿），后续 AI 自动生成代码受门禁约束，防止架构腐化。
+
+配套守护的源码扫描口径：
+
+- C11（规模）：`crates/*/src/**/*.rs` + `crates/*/tests/**/*.rs` + `crates/*/build.rs`，分级上限生产 1500 / 测试与构建 3000。
+- C12（入参）：`crates/*/src/**/*.rs`，**含** `*_tests.rs` 同层外挂——函数入参约束对测试代码同样生效，不因 `#[cfg(test)]` 豁免。
+- C1-C10（架构分层）：`crates/*/src/**/*.rs`，**过滤** `*_tests.rs` ——测试夹具里的 `cfg(unix)`、模型家族名、`unwrap()` 不是生产架构违规（layering.rs 的 `crate_sources` 统一过滤）。
+
+三层口径刻意不同：规模约束看物理文件（防绕过），入参约束看所有函数（代码质量），架构约束看生产代码（避免测试夹具误判）。
 
 ---
 
 ## 附：军规维护
 
-- 新增军规需项目维护者确认，追加到本文档并注明日期与案例；军规二（2026-12-07，qwen4 适配绕过 C3 检查案例，原军规十一）；军规四/五/六（2026-12-08，base 与 platform 融合为单层 platform、OS 差异改回功能文件内 cfg 分支、GGUF 上移 core）；
+- 新增军规需项目维护者确认，追加到本文档并注明日期与案例；军规二（2026-12-07，qwen4 适配绕过 C3 检查案例，原军规十一；2026-12-09 增加第 6 项「注册表为引擎可选性真相源」）；军规四/五/六（2026-12-08，base 与 platform 融合为单层 platform、OS 差异改回功能文件内 cfg 分支、GGUF 上移 core）；军规八/十（2026-12-09，消除「未知错误」兜底、curl 参数统一构造补齐 follow 变体）；军规十一（2026-12-09，代码规模受控：物理行数 ≤ 1500、函数入参 ≤ 5，C11/C12/C13 守护）；
 - 每次违规复盘后，若教训具有普适性，应沉淀为新的军规条目；
 - 本文档与 `docs/COMMANDS.md`（指令）、`docs/DESIGN.md`（设计）、`docs/REFACTOR-RESPONSIBILITY-AND-DEPENDENCY.md`（重构依据）并列，均为强制约束。

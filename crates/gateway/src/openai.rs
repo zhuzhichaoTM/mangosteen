@@ -418,26 +418,37 @@ pub struct ChatResponse {
     pub usage: Usage,
 }
 
+/// 单条 ChatCompletion 构造参数（军规十一：函数入参 ≤5）。
+pub struct SingleResponseParams {
+    pub id: String,
+    pub model: String,
+    pub created: i64,
+    pub content: String,
+    pub finish_reason: FinishReason,
+    pub usage: Usage,
+}
+
 impl ChatResponse {
     /// 构造单选项响应。
-    pub fn single(
-        id: impl Into<String>,
-        model: impl Into<String>,
-        created: i64,
-        content: impl Into<String>,
-        finish_reason: FinishReason,
-        usage: Usage,
-    ) -> Self {
+    pub fn single(p: SingleResponseParams) -> Self {
+        let SingleResponseParams {
+            id,
+            model,
+            created,
+            content,
+            finish_reason,
+            usage,
+        } = p;
         Self {
-            id: id.into(),
+            id,
             object: "chat.completion".to_string(),
             created,
-            model: model.into(),
+            model,
             choices: vec![ChatChoice {
                 index: 0,
                 message: ChatMessage {
                     role: Role::Assistant,
-                    content: serde_json::Value::String(content.into()),
+                    content: serde_json::Value::String(content),
                     tool_call_id: None,
                     tool_calls: None,
                 },
@@ -818,14 +829,14 @@ mod tests {
 
     #[test]
     fn chat_response_serializes_with_openai_shape() {
-        let r = ChatResponse::single(
-            "chatcmpl-1",
-            "qwen2.5-7b",
-            1_700_000_000,
-            "hello",
-            FinishReason::Stop,
-            Usage::new(5, 1),
-        );
+        let r = ChatResponse::single(SingleResponseParams {
+            id: "chatcmpl-1".to_string(),
+            model: "qwen2.5-7b".to_string(),
+            created: 1_700_000_000,
+            content: "hello".to_string(),
+            finish_reason: FinishReason::Stop,
+            usage: Usage::new(5, 1),
+        });
         let v: serde_json::Value = serde_json::to_value(&r).unwrap();
         assert_eq!(v["object"], "chat.completion");
         assert_eq!(v["choices"][0]["message"]["role"], "assistant");

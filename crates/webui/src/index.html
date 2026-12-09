@@ -1525,9 +1525,13 @@ async function loadEngines() {
     const engines = (st.local && st.local.engines) || [];
     sel.innerHTML = "";
     engines.forEach((e) => {
-      const label = e.name + (e.supported ? "" : "（未适配）");
+      // registered 来自引擎插件注册表（唯一真相源）：Ollama 虽声明 supported
+      // 但插件已移除，SGLang/TensorRT 从未适配——都不可选，避免「设置成功但
+      // 部署必然失败」的死路。老版本网关没返回 registered 时回退 supported。
+      const canSelect = (e.registered === undefined) ? e.supported : e.registered;
+      const label = e.name + (canSelect ? "" : "（未适配）");
       const opt = new Option(label, e.id);
-      if (!e.supported) opt.disabled = true;
+      if (!canSelect) opt.disabled = true;
       sel.appendChild(opt);
     });
     if (st.local && st.local.engine) sel.value = st.local.engine;

@@ -761,38 +761,10 @@ impl InferenceEngine {
         matches!(self, Self::Ollama)
     }
 
-    /// 该引擎推荐的模型格式（供下载/部署时参考）。
-    ///
-    /// **不再作为强约束**：GGUF 由 llama.cpp / Strata 消费，
-    /// vLLM / SGLang / TensorRT-LLM 消费 safetensors。实际能否部署
-    /// 由模板 schema 与引擎插件判定，不由本枚举硬编码。
-    pub fn recommended_format(self) -> &'static str {
-        match self {
-            Self::LlamaCpp | Self::Ollama | Self::Strata => "gguf",
-            Self::Vllm | Self::Sglang | Self::TensorrtLlm => "safetensors",
-        }
-    }
-
-    /// 可执行文件名（用于探测是否已安装）。
-    pub fn binary_name(self) -> &'static str {
-        match self {
-            Self::LlamaCpp => "llama-server",
-            Self::Ollama => "ollama",
-            Self::Strata => "strata",
-            Self::Vllm => "vllm",
-            Self::Sglang => "sglang",
-            Self::TensorrtLlm => "trtllm-serve",
-        }
-    }
-
     /// 引擎能力表（形态差异的单一收敛点）。
-    ///
-    /// 新增引擎 = 枚举变体 + 这里一行能力 + device 层一个插件实现。
-    /// 下游（provider / orchestration / gateway）只读能力表，不写引擎分支。
     pub fn capabilities(self) -> EngineCapabilities {
         match self {
             Self::LlamaCpp => EngineCapabilities {
-                // OpenAI 兼容健康检查：/v1/models（2026-11-27 用户裁决统一）
                 health_path: "/v1/models",
                 default_port: 8080,
                 supports_tls: true,
@@ -811,12 +783,9 @@ impl InferenceEngine {
                 supports_model_path: false,
             },
             Self::Strata => EngineCapabilities {
-                // Strata 自带 OpenAI 兼容 API，健康检查用 /v1/models（带 Bearer 时 200）
                 health_path: "/v1/models",
                 default_port: 8080,
-                // Strata 不识别 --ssl-* 参数；传输加密由 SSH 隧道承担
                 supports_tls: false,
-                // 密钥经 API_KEY 环境变量注入（不进 argv、不进日志）
                 api_key_mode: ApiKeyMode::Env,
                 model_path_flags: &["--model"],
                 pid_name: "strata",
@@ -825,9 +794,6 @@ impl InferenceEngine {
             Self::Vllm => EngineCapabilities {
                 health_path: "/health",
                 default_port: 8000,
-                // vLLM 原生不支持 TLS（无 --ssl-* 参数）；传输加密由 SSH
-                // 隧道承担，同 Strata。写 true 会让健康检查用 https 探测
-                // 纯 http 服务 → TLS 协商失败（2080 节点实测 tlsv1 alert）。
                 supports_tls: false,
                 api_key_mode: ApiKeyMode::File,
                 model_path_flags: &["--model"],
@@ -854,50 +820,61 @@ impl InferenceEngine {
             },
         }
     }
+
+    /// 该引擎推荐的模型格式（供下载/部署时参考）。
+    pub fn recommended_format(self) -> &'static str {
+        match self {
+            Self::LlamaCpp | Self::Ollama | Self::Strata => "gguf",
+            Self::Vllm | Self::Sglang | Self::TensorrtLlm => "safetensors",
+        }
+    }
+
+    /// 可执行文件名（用于探测是否已安装）。
+    pub fn binary_name(self) -> &'static str {
+        match self {
+            Self::LlamaCpp => "llama-server",
+            Self::Ollama => "ollama",
+            Self::Strata => "strata",
+            Self::Vllm => "vllm",
+            Self::Sglang => "sglang",
+            Self::TensorrtLlm => "trtllm-serve",
+        }
+    }
+
+    /// 是否为 core 侧静态声明的「已登记插件」引擎（便利判断）。
+    ///
+    /// 与 `is_supported()` 区分：`is_supported` 表示「声明支持」（含 Ollama
+    /// 外部服务模式），`is_registered` 表示有对应插件实现。
+    ///
+    /// **注意：真相源是 engine crate 的 `BUILTIN_REGISTRATIONS` 注册表。**
+    /// 本方法只是 core 侧无需依赖 engine 时用的静态清单，供日志/校验等场景
+    /// 快速判断。设置页等涉及「可部署性」的判定必须走
+    /// `mangosteen_engine::plugin_for_name(name).is_some()`（军规二第 6 项，
+    /// 守护 `c3_settings_engine_availability_uses_registry`）。新增/删除插件时
+    /// 必须同步此清单与注册表。
+    pub fn is_registered(self) -> bool {
+        matches!(self, Self::LlamaCpp | Self::Strata | Self::Vllm)
+    }
 }
 
 /// 引擎密钥注入方式。
-///
-/// 不同推理框架对 API Key 的接受形态不同：llama.cpp 走
-/// `--api-key-file`（文件），Strata 走 `API_KEY` 环境变量。
-/// 差异收敛在这里，由 device 层插件按能力实现。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiKeyMode {
-    /// 写远端 600 权限文件 + 启动参数引用（llama.cpp / vLLM / SGLang）
     File,
-    /// 进程环境变量注入（Strata）
     Env,
-    /// 引擎不提供鉴权（Ollama）
     None,
 }
 
 /// 引擎形态能力（单一收敛点）。
-///
-/// ## 为什么集中成一张表
-///
-/// 引擎差异曾散落在 provider / device / lifecycle 各处：`llama-server`
-/// 二进制路径、pid 文件命名、`/health` 路径、`--ssl-*` 参数、
-/// `--api-key-file` 机制全部是硬编码分支。新增一个引擎就要在
-/// 七八个文件里各改一遍，漏一处就表现为「部署成功但探活失败」。
-/// 能力表把这些差异显式化，下游只按能力分发。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineCapabilities {
-    /// 健康检查路径（探活与就绪判定用）。
     pub health_path: &'static str,
-    /// 默认监听端口（分配器起始段）。
     pub default_port: u16,
-    /// 是否支持启动参数级 TLS（`--ssl-*` 族）。false 时依赖 SSH 隧道加密。
     pub supports_tls: bool,
-    /// API Key 注入方式。
     pub api_key_mode: ApiKeyMode,
-    /// 启动参数中「模型路径」类参数的旗标（`.enc` 解密识别用）。
     pub model_path_flags: &'static [&'static str],
-    /// 远端进程/pid 命名锚点。
     pub pid_name: &'static str,
-    /// 引擎是否接受「模型文件路径」作为启动输入。
-    /// false 表示引擎自管模型存储（如 Ollama 的 name:tag、Strata 的
-    /// family/model 名），远端下载的 GGUF 路径不参与启动参数。
     pub supports_model_path: bool,
 }
 
@@ -1504,229 +1481,9 @@ pub use crate::config_store::{ConfigSource, ConfigStore, LoadedConfig};
 pub use mangosteen_platform::paths::ConfigPaths;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::Quantization;
-
-    fn base_config() -> Config {
-        Config::sample()
-    }
-
-    #[test]
-    fn sample_config_is_valid() {
-        assert!(base_config().validate().is_ok());
-    }
-
-    #[test]
-    fn sample_roundtrips_through_toml() {
-        let c = base_config();
-        let text = c.to_toml().unwrap();
-        let back = Config::from_toml(&text).unwrap();
-        assert_eq!(back, c);
-    }
-
-    #[test]
-    fn tomllib_defaults_fill_missing_sections() {
-        // 只给最小必填（storage），其余取默认
-        let text = r#"
-[storage]
-models_dir = "/m"
-cache_dir = "/c"
-"#;
-        let c = Config::from_toml(text).unwrap();
-        assert_eq!(c.gateway.port, crate::DEFAULT_GATEWAY_PORT);
-        assert!(c.scheduler.local_first, "local_first 必须默认 true");
-        assert_eq!(c.local.default_context, default_ctx());
-        assert!(c.providers.is_empty());
-        assert!(!c.has_cloud_capability());
-    }
-
-    #[test]
-    fn disabled_providers_not_counted() {
-        // 内置服务商只剩 compshare（启用）；占位服务商已移除，
-        // 其余厂商由用户在 config.toml 按需添加
-        let c = base_config();
-        let enabled = c.enabled_providers();
-        assert!(enabled.contains(&"compshare"));
-        assert_eq!(enabled.len(), 1);
-    }
-
-    #[test]
-    fn secret_inline_and_env() {
-        let s = SecretRef::Inline("abc".into());
-        assert_eq!(s.resolve(|_| None).unwrap(), "abc");
-        assert_eq!(s.redacted(), "<inline:***redacted***>");
-
-        let s = SecretRef::Env("MY_KEY".into());
-        assert_eq!(
-            s.resolve(|k| if k == "MY_KEY" {
-                Some("v".into())
-            } else {
-                None
-            })
-            .unwrap(),
-            "v"
-        );
-        assert!(s.resolve(|_| None).is_err());
-        assert_eq!(s.redacted(), "${MY_KEY}");
-    }
-
-    #[test]
-    fn secret_none_resolves_empty() {
-        assert_eq!(SecretRef::None.resolve(|_| None).unwrap(), "");
-        assert!(SecretRef::None.is_none());
-    }
-
-    #[test]
-    fn secret_empty_inline_rejected() {
-        assert!(SecretRef::Inline(String::new()).resolve(|_| None).is_err());
-    }
-
-    #[test]
-    fn storage_access_control_blocks_escape() {
-        let s = StorageConfig {
-            allowed_read_roots: vec![PathBuf::from("/data/gguf")],
-            verify_hash: false,
-            max_model_bytes: 1 << 30,
-            default_source: default_model_source(),
-        };
-        assert!(s.is_read_allowed(Path::new("/data/gguf/q.gguf")));
-        assert!(s.is_read_allowed(Path::new("/data/gguf/other.gguf")));
-        assert!(!s.is_read_allowed(Path::new("/etc/passwd")));
-        // 路径穿越必须被拦住
-        assert!(!s.is_read_allowed(Path::new("/opt/mangosteen/models/../../etc/passwd")));
-        // 前缀相同但不是子目录，也不应放行
-        assert!(!s.is_read_allowed(Path::new("/opt/mangosteen/models-evil/x.gguf")));
-    }
-
-    #[test]
-    fn local_config_validation() {
-        let mut l = LocalConfig::default();
-        assert!(l.validate().is_ok());
-
-        l.default_context = 1024;
-        l.min_context = 2048;
-        assert!(l.validate().is_err());
-
-        let l = LocalConfig {
-            port_range_start: 80,
-            ..Default::default()
-        };
-        assert!(l.validate().is_err());
-
-        let l = LocalConfig {
-            batch_size: 0,
-            ..Default::default()
-        };
-        assert!(l.validate().is_err());
-    }
-
-    #[test]
-    fn port_allocation_wraps() {
-        let l = LocalConfig {
-            port_range_start: 11_435,
-            port_range_end: 11_437,
-            ..Default::default()
-        };
-        assert_eq!(l.port_at_offset(0), 11_435);
-        assert_eq!(l.port_at_offset(2), 11_437);
-        assert_eq!(l.port_at_offset(3), 11_435); // 回绕
-        assert_eq!(l.port_at_offset(100), 11_436);
-    }
-
-    #[test]
-    fn scheduler_rejects_excessive_retries() {
-        let mut s = SchedulerConfig::default();
-        assert!(s.validate().is_ok());
-        s.max_fallbacks = 100;
-        assert!(s.validate().is_err());
-    }
-
-    #[test]
-    fn gateway_requires_key_when_enabled() {
-        let mut g = GatewayConfig::default();
-        assert!(g.validate().is_ok());
-        g.require_api_key = true;
-        assert!(g.validate().is_err(), "开启鉴权但无密钥必须报错");
-        g.api_key = SecretRef::Env("GATEWAY_KEY".into());
-        assert!(g.validate().is_ok());
-    }
-
-    #[test]
-    fn config_paths_priority_order() {
-        let p = ConfigPaths {
-            explicit: Some(PathBuf::from("/explicit/config.toml")),
-            user_config_dir: PathBuf::from("/home/u/.config/mangosteen"),
-            system_config_dir: Some(PathBuf::from("/etc/mangosteen")),
-        };
-        let c = p.candidates();
-        assert_eq!(c.len(), 3);
-        assert_eq!(c[0], PathBuf::from("/explicit/config.toml"));
-        assert_eq!(
-            c[1],
-            PathBuf::from("/home/u/.config/mangosteen/config.toml")
-        );
-        assert_eq!(c[2], PathBuf::from("/etc/mangosteen/config.toml"));
-    }
-
-    #[test]
-    fn invalid_toml_reports_field() {
-        let text = "[storage]\nmax_model_bytes = 0\n";
-        let e = Config::from_toml(text).unwrap_err();
-        let msg = e.to_string();
-        assert!(msg.contains("storage.max_model_bytes"), "got: {msg}");
-    }
-
-    #[test]
-    fn quant_and_kv_parse_from_config_text() {
-        let text = r#"
-[local]
-kv_cache = "q8_0"
-"#;
-        let c = Config::from_toml(text).unwrap();
-        assert_eq!(c.local.kv_cache, KvCacheType::Q8_0);
-        // 确保 Quantization 的 serde 表达与文本形式一致
-        let q: Quantization = "Q4_K_M".parse().unwrap();
-        assert_eq!(q, Quantization::Q4KM);
-    }
-}
+#[path = "config_tests.rs"]
+mod tests;
 
 #[cfg(test)]
-mod registry_consistency_tests {
-    use super::*;
-
-    /// 默认配置下，注册表必须包含全部内置源。
-    ///
-    /// 这条守的是一个真实踩过的坑：`model_source_registry()` 曾手写
-    /// `vec![modelscope, huggingface]`，与 `ModelSourceRegistry::builtin()`
-    /// 形成两份清单。新增 hf-mirror 时只改了后者，导致配置路径上
-    /// 永远报「未知模型源 hf-mirror」，而 UI 的默认源正是它。
-    #[test]
-    fn default_config_exposes_all_builtin_sources() {
-        let cfg = Config::sample();
-        let reg = cfg.model_source_registry().unwrap();
-
-        for expected in ["modelscope", "hf", "hf-mirror"] {
-            assert!(
-                reg.get(expected).is_some(),
-                "内置源 `{expected}` 不在注册表里——内置清单又分叉了"
-            );
-        }
-    }
-
-    /// 只有 hf-mirror / hf 支持关键字搜索；modelscope 必须明确不支持。
-    #[test]
-    fn search_capability_matches_reality() {
-        let reg = crate::source::ModelSourceRegistry::builtin();
-        assert!(reg
-            .get("hf-mirror")
-            .and_then(|s| s.search_url_template.as_ref())
-            .is_some());
-        assert!(
-            reg.get("modelscope")
-                .and_then(|s| s.search_url_template.as_ref())
-                .is_none(),
-            "ModelScope 没有公开检索接口，不应声明支持搜索"
-        );
-    }
-}
+#[path = "config_registry_tests.rs"]
+mod registry_consistency_tests;

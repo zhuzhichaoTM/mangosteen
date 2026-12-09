@@ -406,7 +406,7 @@ impl Scheduler {
         // 端口按引擎能力表：llama.cpp 用 8080（LLAMA_CPP_PORT），
         // Strata 同样 8080 但语义不同；未来 vLLM(8000)/SGLang(30000)
         // 自动取各自 default_port。隧道必须转发到服务真正监听的端口。
-        let engine_port = plan_engine.capabilities().default_port;
+        let engine_port = mangosteen_engine::engine_capabilities(plan_engine).default_port;
 
         // 引擎参数：与本地同一套语义，仅端口/绑定不同
         let engine = LocalPlan::from_assessment(

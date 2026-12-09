@@ -570,15 +570,28 @@ pub fn to_instance(provider: &str, uhost: &UHost, fallback_image: &str) -> Insta
 /// * 机型售罄；
 /// * 缺少显存信息（无法参与显存约束判定，宁可跳过也不猜）；
 /// * 没有可用的 CPU/内存组合。
-pub fn to_available_spec(
-    item: &AvailableInstanceType,
-    gpu: u32,
-    cpu: u32,
-    memory_gb: u64,
-    price: Option<&PriceDetail>,
-    default_image: &str,
-    stock: Option<u32>,
-) -> Option<AvailableSpec> {
+///
+/// 可用规格转换参数（军规十一：函数入参 ≤5）。
+pub struct AvailableSpecParams<'a> {
+    pub item: &'a AvailableInstanceType,
+    pub gpu: u32,
+    pub cpu: u32,
+    pub memory_gb: u64,
+    pub price: Option<&'a PriceDetail>,
+    pub default_image: &'a str,
+    pub stock: Option<u32>,
+}
+
+pub fn to_available_spec(p: AvailableSpecParams<'_>) -> Option<AvailableSpec> {
+    let AvailableSpecParams {
+        item,
+        gpu,
+        cpu,
+        memory_gb,
+        price,
+        default_image,
+        stock,
+    } = p;
     if !item.is_on_sale() {
         return None;
     }
@@ -1225,8 +1238,16 @@ mod tests {
             instance: Some(2.5),
             ..Default::default()
         };
-        let s =
-            to_available_spec(&item, 1, 16, 64, Some(&price), "img", Some(3)).expect("应生成候选");
+        let s = to_available_spec(AvailableSpecParams {
+            item: &item,
+            gpu: 1,
+            cpu: 16,
+            memory_gb: 64,
+            price: Some(&price),
+            default_image: "img",
+            stock: Some(3),
+        })
+        .expect("应生成候选");
         assert_eq!(s.spec_id, "4090/1x16c/64g");
         assert_eq!(s.spec.gpu.vram_bytes, 24 << 30);
         assert_eq!(s.spec.memory_bytes, 64 << 30);
@@ -1238,13 +1259,31 @@ mod tests {
         // 售罄 → 无候选
         let mut sold = item.clone();
         sold.status = "SoldOut".into();
-        assert!(to_available_spec(&sold, 1, 16, 64, Some(&price), "img", Some(0)).is_none());
+        assert!(to_available_spec(AvailableSpecParams {
+            item: &sold,
+            gpu: 1,
+            cpu: 16,
+            memory_gb: 64,
+            price: Some(&price),
+            default_image: "img",
+            stock: Some(0),
+        })
+        .is_none());
 
         // 无显存信息 → 无候选
         let mut no_vram = item;
         no_vram.graphics_memory = None;
         no_vram.name = "UnknownCard".into();
-        assert!(to_available_spec(&no_vram, 1, 16, 64, Some(&price), "img", None).is_none());
+        assert!(to_available_spec(AvailableSpecParams {
+            item: &no_vram,
+            gpu: 1,
+            cpu: 16,
+            memory_gb: 64,
+            price: Some(&price),
+            default_image: "img",
+            stock: None,
+        })
+        .is_none());
     }
 
     #[test]
@@ -1258,7 +1297,16 @@ mod tests {
             }),
             ..Default::default()
         };
-        let s = to_available_spec(&item, 1, 16, 64, None, "img", None).unwrap();
+        let s = to_available_spec(AvailableSpecParams {
+            item: &item,
+            gpu: 1,
+            cpu: 16,
+            memory_gb: 64,
+            price: None,
+            default_image: "img",
+            stock: None,
+        })
+        .unwrap();
         // 价格未知时用 MAX 让节点选择器把它排在最后，而不是当成免费
         assert_float_eq(s.price.per_hour_cny, f64::MAX);
         assert!(s.price.note.is_none());

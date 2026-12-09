@@ -458,6 +458,7 @@ mod tests {
                 auxiliary_downloads: Vec::new(),
                 local_port: 0,
                 engine,
+                context_explicit: false,
                 max_price_per_hour: None,
                 download_url: Some("https://example.com/qwen.gguf".to_string()),
                 download_bytes: Some(491_400_032),

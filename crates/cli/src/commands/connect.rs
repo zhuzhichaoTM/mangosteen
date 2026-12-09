@@ -101,8 +101,14 @@ fn connect_workbuddy(args: Args) -> MnResult<i32> {
     let path =
         mangosteen_platform::paths::workbuddy_models_file(&mangosteen_platform::paths::real_env);
 
-    let outcome =
-        write_workbuddy_config(&path, &model_ids, &key, port, args.has("force"), dry_run)?;
+    let outcome = write_workbuddy_config(WriteWorkbuddyParams {
+        path: &path,
+        model_ids: &model_ids,
+        key: &key,
+        port,
+        force: args.has("force"),
+        dry_run,
+    })?;
 
     if dry_run {
         println!("{}", outcome.text);
@@ -178,7 +184,14 @@ fn connect_claude(args: Args) -> MnResult<i32> {
     let path =
         mangosteen_platform::paths::claude_settings_file(&mangosteen_platform::paths::real_env);
 
-    let outcome = write_claude_config(&path, &model, &key, port, args.has("force"), dry_run)?;
+    let outcome = write_claude_config(WriteClaudeParams {
+        path: &path,
+        model: &model,
+        key: &key,
+        port,
+        force: args.has("force"),
+        dry_run,
+    })?;
 
     if dry_run {
         println!("{}", outcome.text);
@@ -292,14 +305,35 @@ struct WriteOutcome {
 /// `id / name / vendor / url / apiKey / supportsToolCall / supportsImages /
 /// supportsReasoning / useCustomProtocol`。解析成功但顶层不是数组时，
 /// 与解析失败同等对待（默认报错，`--force` 备份后重建）。
-fn write_workbuddy_config(
-    path: &Path,
-    model_ids: &[String],
-    key: &str,
+/// WorkBuddy 配置写入参数（军规十一：函数入参 ≤5）。
+struct WriteWorkbuddyParams<'a> {
+    path: &'a Path,
+    model_ids: &'a [String],
+    key: &'a str,
     port: u16,
     force: bool,
     dry_run: bool,
-) -> MnResult<WriteOutcome> {
+}
+
+/// Claude 配置写入参数（军规十一：函数入参 ≤5）。
+struct WriteClaudeParams<'a> {
+    path: &'a Path,
+    model: &'a str,
+    key: &'a str,
+    port: u16,
+    force: bool,
+    dry_run: bool,
+}
+
+fn write_workbuddy_config(p: WriteWorkbuddyParams<'_>) -> MnResult<WriteOutcome> {
+    let WriteWorkbuddyParams {
+        path,
+        model_ids,
+        key,
+        port,
+        force,
+        dry_run,
+    } = p;
     // 1. 读现有文件：不存在 → None；解析失败/结构不符 → 报错（--force 时置 None 走重建）
     let existing: Option<Vec<serde_json::Value>> = match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
@@ -410,14 +444,15 @@ fn build_document(
 /// 与 WorkBuddy 版不同：目标是 **JSON 对象**，只改 `env` 块里的 4 个键，
 /// 其余顶层键（`permissions` / `apiKeyHelper` 等）与其它 `env` 键原样保留。
 /// 解析失败或顶层非对象时默认报错，`--force` 备份后重建。
-fn write_claude_config(
-    path: &Path,
-    model: &str,
-    key: &str,
-    port: u16,
-    force: bool,
-    dry_run: bool,
-) -> MnResult<WriteOutcome> {
+fn write_claude_config(p: WriteClaudeParams<'_>) -> MnResult<WriteOutcome> {
+    let WriteClaudeParams {
+        path,
+        model,
+        key,
+        port,
+        force,
+        dry_run,
+    } = p;
     // 1. 读现有文件
     let existing: Option<serde_json::Value> = match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
@@ -646,15 +681,29 @@ mod tests {
         let path = dir.join("models.json");
 
         // 第一次：新建，无备份
-        let out =
-            write_workbuddy_config(&path, &["m1".to_string()], "k", 11516, false, false).unwrap();
+        let out = write_workbuddy_config(WriteWorkbuddyParams {
+            path: &path,
+            model_ids: &["m1".to_string()],
+            key: "k",
+            port: 11516,
+            force: false,
+            dry_run: false,
+        })
+        .unwrap();
         assert!(out.backup.is_none());
         assert!(path.is_file());
         let first = std::fs::read_to_string(&path).unwrap();
 
         // 第二次：备份 + upsert
-        let out =
-            write_workbuddy_config(&path, &["m2".to_string()], "k2", 11516, false, false).unwrap();
+        let out = write_workbuddy_config(WriteWorkbuddyParams {
+            path: &path,
+            model_ids: &["m2".to_string()],
+            key: "k2",
+            port: 11516,
+            force: false,
+            dry_run: false,
+        })
+        .unwrap();
         let bak = out.backup.expect("第二次写入应产生备份");
         assert!(bak.is_file());
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), first);
@@ -669,8 +718,15 @@ mod tests {
         let dir = tmp_dir("dry");
         let path = dir.join("models.json");
 
-        let out =
-            write_workbuddy_config(&path, &["m".to_string()], "k", 11516, false, true).unwrap();
+        let out = write_workbuddy_config(WriteWorkbuddyParams {
+            path: &path,
+            model_ids: &["m".to_string()],
+            key: "k",
+            port: 11516,
+            force: false,
+            dry_run: true,
+        })
+        .unwrap();
         assert!(!path.exists(), "--print 不应落盘");
         assert!(out.text.contains("\"vendor\""));
 
@@ -684,13 +740,27 @@ mod tests {
         std::fs::write(&path, "not json {[}").unwrap();
 
         // 默认：报错并提示 --force
-        let e =
-            write_workbuddy_config(&path, &["m".to_string()], "k", 11516, false, true).unwrap_err();
+        let e = write_workbuddy_config(WriteWorkbuddyParams {
+            path: &path,
+            model_ids: &["m".to_string()],
+            key: "k",
+            port: 11516,
+            force: false,
+            dry_run: true,
+        })
+        .unwrap_err();
         assert!(e.to_string().contains("--force"), "got {e}");
 
         // --force：备份后重建
-        let out =
-            write_workbuddy_config(&path, &["m".to_string()], "k", 11516, true, true).unwrap();
+        let out = write_workbuddy_config(WriteWorkbuddyParams {
+            path: &path,
+            model_ids: &["m".to_string()],
+            key: "k",
+            port: 11516,
+            force: true,
+            dry_run: true,
+        })
+        .unwrap();
         assert!(out.backup.is_some(), "--force 重建也应先备份");
         assert!(out.text.contains("\"vendor\""));
 
@@ -704,13 +774,27 @@ mod tests {
         let path = dir.join("models.json");
         std::fs::write(&path, r#"{"models": []}"#).unwrap();
 
-        let e =
-            write_workbuddy_config(&path, &["m".to_string()], "k", 11516, false, true).unwrap_err();
+        let e = write_workbuddy_config(WriteWorkbuddyParams {
+            path: &path,
+            model_ids: &["m".to_string()],
+            key: "k",
+            port: 11516,
+            force: false,
+            dry_run: true,
+        })
+        .unwrap_err();
         assert!(e.to_string().contains("数组"), "got {e}");
 
         // --force：备份后重建为数组
-        let out =
-            write_workbuddy_config(&path, &["m".to_string()], "k", 11516, true, true).unwrap();
+        let out = write_workbuddy_config(WriteWorkbuddyParams {
+            path: &path,
+            model_ids: &["m".to_string()],
+            key: "k",
+            port: 11516,
+            force: true,
+            dry_run: true,
+        })
+        .unwrap();
         assert!(out.backup.is_some());
         let doc: serde_json::Value = serde_json::from_str(&out.text).unwrap();
         assert!(doc.is_array());
@@ -747,12 +831,28 @@ mod tests {
         let dir = tmp_dir("claude-write");
         let path = dir.join("settings.json");
 
-        let out = write_claude_config(&path, "m1", "k", 11516, false, false).unwrap();
+        let out = write_claude_config(WriteClaudeParams {
+            path: &path,
+            model: "m1",
+            key: "k",
+            port: 11516,
+            force: false,
+            dry_run: false,
+        })
+        .unwrap();
         assert!(out.backup.is_none());
         assert!(path.is_file());
         let first = std::fs::read_to_string(&path).unwrap();
 
-        let out = write_claude_config(&path, "m2", "k2", 11516, false, false).unwrap();
+        let out = write_claude_config(WriteClaudeParams {
+            path: &path,
+            model: "m2",
+            key: "k2",
+            port: 11516,
+            force: false,
+            dry_run: false,
+        })
+        .unwrap();
         let bak = out.backup.expect("第二次写入应产生备份");
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), first);
         assert!(std::fs::read_to_string(&path).unwrap().contains("m2"));
@@ -764,7 +864,15 @@ mod tests {
     fn claude_dry_run_no_file() {
         let dir = tmp_dir("claude-dry");
         let path = dir.join("settings.json");
-        let out = write_claude_config(&path, "m", "k", 11516, false, true).unwrap();
+        let out = write_claude_config(WriteClaudeParams {
+            path: &path,
+            model: "m",
+            key: "k",
+            port: 11516,
+            force: false,
+            dry_run: true,
+        })
+        .unwrap();
         assert!(!path.exists(), "--print 不应落盘");
         assert!(out.text.contains("ANTHROPIC_BASE_URL"));
 
@@ -777,10 +885,26 @@ mod tests {
         let path = dir.join("settings.json");
         std::fs::write(&path, "not json {[}").unwrap();
 
-        let e = write_claude_config(&path, "m", "k", 11516, false, true).unwrap_err();
+        let e = write_claude_config(WriteClaudeParams {
+            path: &path,
+            model: "m",
+            key: "k",
+            port: 11516,
+            force: false,
+            dry_run: true,
+        })
+        .unwrap_err();
         assert!(e.to_string().contains("--force"), "got {e}");
 
-        let out = write_claude_config(&path, "m", "k", 11516, true, true).unwrap();
+        let out = write_claude_config(WriteClaudeParams {
+            path: &path,
+            model: "m",
+            key: "k",
+            port: 11516,
+            force: true,
+            dry_run: true,
+        })
+        .unwrap();
         assert!(out.backup.is_some());
         assert!(out.text.contains("ANTHROPIC_BASE_URL"));
 
@@ -793,7 +917,15 @@ mod tests {
         let path = dir.join("settings.json");
         std::fs::write(&path, r#"["a"]"#).unwrap();
 
-        let e = write_claude_config(&path, "m", "k", 11516, false, true).unwrap_err();
+        let e = write_claude_config(WriteClaudeParams {
+            path: &path,
+            model: "m",
+            key: "k",
+            port: 11516,
+            force: false,
+            dry_run: true,
+        })
+        .unwrap_err();
         assert!(e.to_string().contains("对象"), "got {e}");
 
         std::fs::remove_dir_all(&dir).ok();

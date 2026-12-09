@@ -523,7 +523,7 @@ impl PullJobs {
 /// 兼容已有 gateway 调用方。
 pub use crate::pull_worker::{
     spawn, AbortHook, CancelHook, CommitCloudHook, DeployHooks, InvalidateHook, PrepareHook,
-    RefreshRoutesHook, RegisterHook, ResumeHook,
+    PullSpawnParams, RefreshRoutesHook, RegisterHook, ResumeHook,
 };
 
 #[cfg(test)]

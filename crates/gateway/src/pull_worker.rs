@@ -93,28 +93,43 @@ pub type InvalidateHook = Arc<dyn Fn(&str, &str) -> MnResult<()> + Send + Sync>;
 /// 刷新业务路由快照钩子。
 pub type RefreshRoutesHook = Arc<dyn Fn() + Send + Sync>;
 
-/// 启动一个下载任务（在独立线程执行）。
-///
-/// 返回 `job_id`。函数本身立即返回。
-///
-/// ## 参数为什么这么多
+/// 启动下载任务的参数对象（军规十一 C12：函数入参 ≤ 5）。
 ///
 /// 下载需要的东西（源、模型引用、选项、登记回调）都已由调用方在
 /// 持锁期间取好快照——**下载线程绝不持网关锁**，否则几 GB 的下载
 /// 期间所有 API 都会被阻塞（这个坑在引擎版本预热上已经踩过一次）。
-#[allow(clippy::too_many_arguments)] // 参数已按职责分组，便于审计
-pub fn spawn(
-    jobs: PullJobs,
-    job_id: String,
-    source: ModelSource,
-    model: ModelRef,
-    mut opts: mangosteen_core::DownloadOptions,
-    register: RegisterHook,
-    // 下载并登记成功后自动部署。`None` 表示只下载不部署（CLI 行为）。
-    deploy: Option<DeployHooks>,
-    // 要复用的已有部署 ID。`Some` 表示跳过创建与下载，直接开机重启。
-    reuse_id: Option<String>,
-) -> std::thread::JoinHandle<()> {
+pub struct PullSpawnParams {
+    pub jobs: PullJobs,
+    pub job_id: String,
+    pub source: ModelSource,
+    pub model: ModelRef,
+    pub opts: mangosteen_core::DownloadOptions,
+    pub register: RegisterHook,
+    /// 下载并登记成功后自动部署。`None` 表示只下载不部署（CLI 行为）。
+    pub deploy: Option<DeployHooks>,
+    /// 要复用的已有部署 ID。`Some` 表示跳过创建与下载，直接开机重启。
+    pub reuse_id: Option<String>,
+}
+
+/// 启动一个下载任务（在独立线程执行）。
+///
+/// 返回 `job_id`。函数本身立即返回。
+///
+/// 参数以 [`PullSpawnParams`] 聚合：这些字段都是调用方在持锁期间
+/// 取好的快照，缺一不可，但逐项罗列既违反军规十一 C12，也不便于
+/// 后续新增字段时保持调用点稳定。
+pub fn spawn(p: PullSpawnParams) -> std::thread::JoinHandle<()> {
+    let PullSpawnParams {
+        jobs,
+        job_id,
+        source,
+        model,
+        mut opts,
+        register,
+        deploy,
+        reuse_id,
+    } = p;
+
     // 进度回调把字节数写回任务表
     let jobs_for_cb = jobs.clone();
     let id_for_cb = job_id.clone();

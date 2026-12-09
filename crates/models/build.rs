@@ -23,8 +23,17 @@ fn main() {
         let mut files: Vec<_> = rd
             .flatten()
             .filter(|e| {
-                e.path().extension().is_some_and(|ext| ext == "rs")
-                    && e.path().file_name().is_some_and(|n| n != "lib.rs")
+                if !e.path().extension().is_some_and(|ext| ext == "rs")
+                    || !e.path().file_name().is_some_and(|n| n != "lib.rs")
+                {
+                    return false;
+                }
+                // 只纳入真正的模型模板文件（含 MODEL_ID 契约常量）。
+                // 子模块（model_schema.rs）与测试外挂（lib_tests.rs）不含该常量，
+                // 自动排除——避免被误当成模型导致 BUILTIN_TEMPLATES 聚合污染。
+                fs::read_to_string(e.path())
+                    .map(|c| c.contains("pub const MODEL_ID"))
+                    .unwrap_or(false)
             })
             .collect();
         // 按文件名排序，保证生成内容稳定（避免 build 不确定性）

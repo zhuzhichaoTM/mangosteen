@@ -439,9 +439,13 @@ fn poll_deploy_progress(
                         return Ok(0);
                     }
                     DeploymentStatus::Failed => {
+                        // 军规八：不留「未知错误」兜底。台账里没写错误详情本身就是
+                        // 异常，必须把 deploy_id 一起报出来，便于回查网关日志。
                         output::print_error(&mangosteen_core::MnError::bad_request(format!(
                             "部署失败：{}",
-                            record.error.unwrap_or_else(|| "未知错误".to_string())
+                            record.error.as_deref().unwrap_or(
+                                "台账未记录失败原因（状态已为 Failed），请查看网关日志定位本次部署",
+                            )
                         )));
                         return Err(mangosteen_core::MnError::bad_request("部署失败"));
                     }

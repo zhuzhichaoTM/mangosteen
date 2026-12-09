@@ -31,7 +31,7 @@
 | `cargo test --workspace --no-fail-fast` | 全量测试不快速失败（CI 等价） |
 | `cargo test -p mangosteen-cli --test layering -- --nocapture` | 架构分层约束单独跑（必须过，否则上层代码泄漏） |
 | `cargo test -p mangosteen-core -p mangosteen-cli` | 仅跑 core 与 cli 测试 |
-| `cargo test -p mangosteen-device` | 跨平台设备层测试（含 strata_*） |
+| `cargo test -p mangosteen-engine` | 引擎插件与节点级引擎生命周期测试（含 strata_*） |
 
 ---
 

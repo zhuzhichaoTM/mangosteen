@@ -40,7 +40,9 @@ use mangosteen_core::privacy::redact_ip;
 use mangosteen_core::{MnError, MnResult};
 use mangosteen_platform::process;
 
-use crate::plugin::{EngineBuildContext, EnginePlugin, EngineRegistration, ReadyProbe};
+use crate::plugin::{
+    EngineBuildContext, EngineDownloadParams, EnginePlugin, EngineRegistration, ReadyProbe,
+};
 use crate::remote::{self, SshTarget};
 
 // ============================================================ CLI 参数适配
@@ -641,14 +643,26 @@ fn finish_llama_install(out: String, workdir: &str) -> MnResult<String> {
 ///
 /// 引擎预编译包通常较小；当前回调只保证契约存在，具体下载进度由远端模型
 /// 权重下载流程上报。
-pub fn ensure_llama_server_with_progress(
-    target: &SshTarget,
-    workdir: &str,
-    download_url: &str,
-    github_proxy: &str,
-    sha256: &str,
-    _on_progress: Option<&(dyn Fn(u64, Option<u64>) + Send + Sync)>,
-) -> MnResult<String> {
+/// 带进度回调的引擎就位参数（军规十一：函数入参 ≤5）。
+/// `on_progress` 保留但当前实现不消费（下载由插件内部日志回报）。
+pub struct EnsureLlamaParams<'a> {
+    pub target: &'a SshTarget,
+    pub workdir: &'a str,
+    pub download_url: &'a str,
+    pub github_proxy: &'a str,
+    pub sha256: &'a str,
+    pub on_progress: Option<&'a (dyn Fn(u64, Option<u64>) + Send + Sync)>,
+}
+
+pub fn ensure_llama_server_with_progress(p: EnsureLlamaParams<'_>) -> MnResult<String> {
+    let EnsureLlamaParams {
+        target,
+        workdir,
+        download_url,
+        github_proxy,
+        sha256,
+        ..
+    } = p;
     ensure_llama_server(target, workdir, download_url, github_proxy, sha256)
 }
 
@@ -1023,53 +1037,8 @@ fn strip_proxy_prefix(url: &str) -> String {
 }
 
 #[cfg(test)]
-mod shell_tests {
-    use super::*;
-
-    #[test]
-    fn shell_quote_wraps_only_when_needed() {
-        assert_eq!(shell_quote("/root/a.gguf"), "/root/a.gguf");
-        assert_eq!(shell_quote("--ctx-size"), "--ctx-size");
-        assert_eq!(shell_quote("/root/a b.gguf"), "'/root/a b.gguf'");
-        // 单引号必须转义，否则会截断参数
-        assert_eq!(shell_quote("a'b"), r#"'a'\''b'"#);
-    }
-
-    /// safety 分支（改动点 2）：start_llama_server 在未带 key 时行为与
-    /// 旧版完全一致（兼容路径）；带 key 时走 with_key 分支追加
-    /// --api-key-file（密钥文件路径可推导、不进 argv 值）。
-    #[test]
-    fn start_llama_server_without_key_is_unchanged_path() {
-        // 无 key：args 原样保留（--api-key-file 不应出现）
-        let args: Vec<String> = vec![
-            "--host".into(),
-            "127.0.0.1".into(),
-            "--port".into(),
-            "8080".into(),
-        ];
-        assert!(!args
-            .iter()
-            .any(|a| a == "--api-key-file" || a == "--api-key"));
-        // 模拟 with_key 的判定逻辑：无既存 key flag → 允许追加
-        let has_key_flag = args
-            .iter()
-            .any(|a| a == "--api-key" || a == "--api-key-file");
-        assert!(!has_key_flag);
-    }
-
-    /// safety 分支（改动点 2）：密钥文件路径由 workdir 派生（不含密钥值）。
-    #[test]
-    fn api_key_file_path_derives_from_workdir() {
-        let workdir = "/root/mangosteen";
-        let api_key_file = format!("{workdir}/.llama_api_key");
-        assert_eq!(api_key_file, "/root/mangosteen/.llama_api_key");
-        // 密钥值绝不进入路径/文件名
-        assert!(!api_key_file.contains("Bearer"));
-        // pid/log 命名与旧版一致（无 key 时不影响）
-        let pid_8080 = format!("{workdir}/llama-server.pid");
-        assert_eq!(pid_8080, "/root/mangosteen/llama-server.pid");
-    }
-}
+#[path = "llama_cpp_tests.rs"]
+mod shell_tests;
 
 /// 远端 `llama-server` 是否在跑。
 pub fn llama_server_running(target: &SshTarget, workdir: &str) -> MnResult<bool> {
@@ -1360,15 +1329,13 @@ impl EnginePlugin for LlamaCppEngine {
     ///
     /// GPU 感知：P40/V100S 等老卡回落旧版 llama.cpp 包（CUDA 13.2 包不兼容）。
     /// 无 URL 或代理信息时退回「PATH / 镜像自带」探测（历史行为）。
-    fn download_engine(
-        &self,
-        target: &SshTarget,
-        workdir: &str,
-        url: Option<&str>,
-        github_proxy: &str,
-        sha256: &str,
-        gpu_model: Option<&str>,
-    ) -> MnResult<Option<String>> {
+    fn download_engine(&self, p: EngineDownloadParams<'_>) -> MnResult<Option<String>> {
+        let target = p.target;
+        let workdir = p.workdir;
+        let url = p.url;
+        let github_proxy = p.github_proxy;
+        let sha256 = p.sha256;
+        let gpu_model = p.gpu_model;
         // GPU 感知：P40/V100S 等老卡回落旧版 llama.cpp 包（CUDA 13.2 包不兼容）。
         // 编排层不再做 is_legacy_gpu 判断，由引擎插件自行决定。
         let (download_url, download_sha256) = match gpu_model
@@ -1454,459 +1421,9 @@ impl EnginePlugin for LlamaCppEngine {
 // ============================================================ 测试
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use mangosteen_core::estimate::{AssessRequest, KvCacheType};
-    use mangosteen_core::hardware::{Accelerator, AcceleratorVendor, HardwareProfile, HostProfile};
-    use mangosteen_core::model::{ModelSpec, Quantization};
-
-    fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("mn-engine-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
-    fn spec() -> ModelSpec {
-        ModelSpec {
-            name: "qwen2.5-7b-instruct".into(),
-            alias: None,
-            params_b: 7.615,
-            quant: Quantization::Q4KM,
-            n_layers: 28,
-            n_heads: 28,
-            n_kv_heads: 4,
-            embedding_dim: 3584,
-            vocab_size: 152_064,
-            native_context: 32_768,
-            file_size_bytes: 4_683_073_024,
-        }
-    }
-
-    fn hw() -> HardwareProfile {
-        HardwareProfile {
-            os: "linux".into(),
-            arch: "x86_64".into(),
-            host: HostProfile {
-                total_memory_bytes: 64 << 30,
-                available_memory_bytes: 48 << 30,
-                physical_cores: 12,
-                logical_cores: 24,
-                cpu_model: "t".into(),
-            },
-            accelerators: vec![Accelerator {
-                name: "RTX 4090".into(),
-                vendor: AcceleratorVendor::Nvidia,
-                vram_bytes: 24 << 30,
-                unified_memory_bytes: 0,
-                compute_capability: Some("sm_89".into()),
-                fp16_tflops: Some(165.0),
-                memory_bandwidth_gbps: Some(1008.0),
-            }],
-        }
-    }
-
-    fn plan_with_port(port: u16, model: &str) -> LocalPlan {
-        let a = mangosteen_core::estimate::assess(
-            &spec(),
-            &hw(),
-            &AssessRequest::default()
-                .with_context(4096)
-                .with_kv_cache(KvCacheType::F16),
-        );
-        LocalPlan::from_assessment(&spec(), model, &a, port)
-    }
-
-    #[test]
-    fn missing_explicit_path_is_actionable() {
-        let e = LlamaCppEngine::new(
-            Some(PathBuf::from("/nonexistent/llama-server")),
-            vec![],
-            None,
-        );
-        let err = e.locate().unwrap_err();
-        assert!(matches!(err, MnError::EngineLaunch { .. }));
-        assert!(err.to_string().contains("local.engine_path"));
-        assert!(err.is_retryable(), "引擎缺失应触发云端降级");
-    }
-
-    #[test]
-    fn not_installed_gives_install_hint() {
-        // 用一个必定不存在的名字
-        let e = LlamaCppEngine::new(None, vec![], None);
-        // 无法控制 PATH，这里只验证错误类型与文案结构（若本机已装则跳过）
-        if let Err(err) = e.locate() {
-            assert!(matches!(err, MnError::EngineLaunch { .. }));
-            let msg = err.to_string();
-            assert!(msg.contains("llama-server"));
-            assert!(msg.contains("llama.cpp"), "应给出安装指引：{msg}");
-        }
-    }
-
-    #[test]
-    fn explicit_path_wins_over_path_search() {
-        let d = tmpdir("explicit");
-        let fake = d.join("llama-server");
-        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let e = LlamaCppEngine::new(Some(fake.clone()), vec![], None);
-            assert_eq!(e.locate().unwrap(), fake);
-        }
-        std::fs::remove_dir_all(&d).ok();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn non_executable_explicit_path_is_rejected_with_reason() {
-        let d = tmpdir("noexec");
-        let f = d.join("llama-server");
-        std::fs::write(&f, "not executable").unwrap();
-        let e = LlamaCppEngine::new(Some(f), vec![], None);
-        let err = e.locate().unwrap_err();
-        assert!(err.to_string().contains("可执行权限"), "got {err}");
-        std::fs::remove_dir_all(&d).ok();
-    }
-
-    #[test]
-    fn extra_dirs_are_searched() {
-        let d = tmpdir("extradir");
-        let fake = d.join("llama-server");
-        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let e = LlamaCppEngine::new(None, vec![d.clone()], None);
-            assert_eq!(e.locate().unwrap(), fake);
-        }
-        std::fs::remove_dir_all(&d).ok();
-    }
-
-    #[test]
-    fn engine_status_descriptions() {
-        assert_eq!(EngineStatus::Absent.describe(), "未启动");
-        assert_eq!(EngineStatus::Serving.describe(), "服务就绪");
-        assert!(EngineStatus::Loading { elapsed_secs: 3 }
-            .describe()
-            .contains("加载中"));
-        assert!(EngineStatus::Exited { code: Some(1) }
-            .describe()
-            .contains("退出码 1"));
-        assert!(EngineStatus::Exited { code: None }
-            .describe()
-            .contains("信号"));
-        assert!(EngineStatus::Serving.is_serving());
-        assert!(EngineStatus::Absent.is_dead());
-        assert!(EngineStatus::Exited { code: Some(0) }.is_dead());
-        assert!(!EngineStatus::Loading { elapsed_secs: 1 }.is_serving());
-    }
-
-    #[test]
-    fn from_config_includes_binary_sibling_dirs() {
-        let e = LlamaCppEngine::from_config(None, None);
-        // 至少应尝试当前可执行文件目录及其 bin/
-        assert!(!e.extra_dirs.is_empty());
-    }
-
-    #[test]
-    fn port_availability_probe() {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        assert!(!LlamaCppEngine::is_port_available(port));
-        drop(listener);
-    }
-
-    // ---- CLI 参数适配测试（原 llama_args.rs，随迁移收拢至此）----
-
-    use mangosteen_core::config::InferenceEngine;
-
-    fn args_plan() -> LocalPlan {
-        let spec = ModelSpec {
-            name: "qwen2.5-7b-instruct".into(),
-            alias: None,
-            params_b: 7.0,
-            quant: Quantization::Q4KM,
-            n_layers: 28,
-            n_heads: 28,
-            n_kv_heads: 4,
-            embedding_dim: 3584,
-            vocab_size: 152064,
-            native_context: 32768,
-            file_size_bytes: 4 << 30,
-        };
-        let hw = HardwareProfile {
-            os: "linux".into(),
-            arch: "x86_64".into(),
-            host: HostProfile {
-                total_memory_bytes: 64 << 30,
-                available_memory_bytes: 48 << 30,
-                physical_cores: 16,
-                logical_cores: 24,
-                cpu_model: "test".into(),
-            },
-            accelerators: vec![Accelerator {
-                name: "RTX 4090".into(),
-                vendor: AcceleratorVendor::Nvidia,
-                vram_bytes: 24 << 30,
-                unified_memory_bytes: 0,
-                compute_capability: None,
-                fp16_tflops: None,
-                memory_bandwidth_gbps: None,
-            }],
-        };
-        let assessment = mangosteen_core::estimate::assess(
-            &spec,
-            &hw,
-            &AssessRequest::default().with_context(4096),
-        );
-        let mut plan = LocalPlan::from_assessment(&spec, "/models/q.gguf", &assessment, 11516);
-        plan.engine = InferenceEngine::LlamaCpp;
-        plan
-    }
-
-    /// 真实模板驱动：uncensored（独立 model_id）生成的命令必须包含全部
-    /// 用户在模板里声明的参数，且 **uncensored 不得引用外置草稿模型**。
-    #[test]
-    fn builtin_templates_translate_to_expected_cli() {
-        use mangosteen_models::BUILTIN_TEMPLATES;
-
-        for (model, slot, _name, text) in BUILTIN_TEMPLATES {
-            if *model != "qwen3.8-27b-uncensored" || *slot != "default" {
-                continue;
-            }
-            let spec = mangosteen_models::resolve(model, text).expect("模板可解析");
-            let mut p = args_plan();
-            p.context_size = spec.context;
-            p.batch_size = spec.batch;
-            p.gpu_layers = spec.gpu_layers;
-            p.flash_attention = spec.flash_attn;
-            p.mmproj_path = spec.mmproj.clone();
-            p.draft_model_path = spec.draft_model.clone();
-            p.spec_type = spec.spec_type.clone();
-            p.extra_args = spec.extra_args.clone();
-
-            let args = llama_cpp_args(&p, "0.0.0.0", 8080);
-            let joined = args.join(" ");
-
-            for flag in ["--ubatch-size", "--cache-reuse", "--jinja", "--metrics"] {
-                assert!(joined.contains(flag), "缺少模板声明的 {flag}：{joined}");
-            }
-            assert!(joined.contains("512"), "ubatch 的值应下发：{joined}");
-            assert!(joined.contains("--spec-draft-n-max"), "{joined}");
-            // 回归：内嵌 MTP 头（无外置草稿）必须发射 --spec-type，
-            // 否则 --spec-draft-n-max 形同虚设，MTP 不会启用。
-            assert!(
-                joined.contains("--spec-type draft-mtp"),
-                "内嵌 MTP 头必须翻译为 --spec-type draft-mtp：{joined}"
-            );
-            assert!(joined.contains("--mmproj"), "多模态投影必须下发：{joined}");
-            assert!(
-                !joined.contains("--model-draft"),
-                "uncensored 模板不应引用外置草稿模型：{joined}"
-            );
-            assert!(
-                !args.iter().any(|a| a.contains("FastMTP")),
-                "不应出现 FastMTP 侧车路径：{joined}"
-            );
-        }
-    }
-
-    /// 同一 flag 绝不允许出现两次。
-    #[test]
-    fn duplicated_flag_is_not_emitted_twice() {
-        let mut p = args_plan();
-        p.draft_model_path = Some("/models/draft.gguf".into());
-        p.extra_args = vec![
-            "--parallel".into(),
-            "1".into(),
-            "--spec-draft-n-max".into(),
-            "4".into(),
-        ];
-        let args = llama_cpp_args(&p, "0.0.0.0", 8080);
-        let n = args.iter().filter(|a| *a == "--spec-draft-n-max").count();
-        assert_eq!(n, 1, "flag 重复注入：{args:?}");
-        assert!(args.contains(&"--parallel".to_string()), "{args:?}");
-    }
-
-    /// 适配器已生成、模板未声明的 flag 也不该被模板覆盖成两份。
-    #[test]
-    fn template_flag_does_not_duplicate_adapter_flag() {
-        let mut p = args_plan();
-        p.extra_args = vec!["--ctx-size".into(), "4096".into()];
-        let args = llama_cpp_args(&p, "0.0.0.0", 8080);
-        let n = args.iter().filter(|a| *a == "--ctx-size").count();
-        assert_eq!(n, 1, "适配器已有的 flag 不应被模板重复追加：{args:?}");
-    }
-
-    #[test]
-    fn parameters_are_complete_ordered_and_bindable() {
-        let p = args_plan();
-        let args = llama_cpp_args(&p, "0.0.0.0", 8080);
-        for flag in [
-            "--model",
-            "--ctx-size",
-            "--batch-size",
-            "--n-gpu-layers",
-            "--cache-type-k",
-            "--cache-type-v",
-            "--host",
-            "--port",
-        ] {
-            let pos = args
-                .iter()
-                .position(|arg| arg == flag)
-                .expect("required flag");
-            assert!(pos + 1 < args.len());
-        }
-        // 回归：--threads 不再发射（评估线程数取自本机硬件，云端不符），
-        // 由 llama-server 使用远端默认全部 CPU 线程。
-        assert!(
-            !args.iter().any(|a| a == "--threads"),
-            "不应发射 --threads：{args:?}"
-        );
-        assert_eq!(
-            args[args.iter().position(|a| a == "--host").unwrap() + 1],
-            "0.0.0.0"
-        );
-        assert_eq!(
-            args[args.iter().position(|a| a == "--port").unwrap() + 1],
-            "8080"
-        );
-        assert!(args.contains(&"/models/q.gguf".to_string()));
-    }
-
-    /// safety 分支：bind_host 由调用方注入——回环地址产出
-    /// 回环监听参数，保证「默认安全」在适配器层原样传导。
-    #[test]
-    fn bind_host_loopback_is_passed_through() {
-        let p = args_plan();
-        let args = llama_cpp_args(&p, "127.0.0.1", 8080);
-        assert_eq!(
-            args[args.iter().position(|a| a == "--host").unwrap() + 1],
-            "127.0.0.1",
-            "回环 bind_host 必须原样出现在 --host 后"
-        );
-        let args2 = llama_cpp_args(&p, "0.0.0.0", 8080);
-        assert_eq!(
-            args2[args2.iter().position(|a| a == "--host").unwrap() + 1],
-            "0.0.0.0"
-        );
-    }
-
-    /// 内嵌 MTP 头（无外置草稿模型）：spec_type 必须翻译为 --spec-type，
-    /// 否则模板的 draft_n_max 形同虚设；无投机配置时不得凭空发射。
-    #[test]
-    fn draftless_mtp_emits_spec_type() {
-        let mut p = args_plan();
-        p.spec_type = Some("draft-mtp".into());
-        p.extra_args = vec!["--spec-draft-n-max".into(), "2".into()];
-        let args = llama_cpp_args(&p, "127.0.0.1", 8080);
-        let joined = args.join(" ");
-        assert!(joined.contains("--spec-type draft-mtp"), "{joined}");
-        assert!(!joined.contains("--model-draft"), "{joined}");
-        assert!(!joined.contains("--n-gpu-layers-draft"), "{joined}");
-        assert!(!joined.contains("--spec-draft-type-k"), "{joined}");
-
-        // 外置草稿 + 无 spec_type → 缺省 draft-mtp，草稿参数照常发射
-        let mut p2 = args_plan();
-        p2.draft_model_path = Some("/models/draft.gguf".into());
-        let args2 = llama_cpp_args(&p2, "127.0.0.1", 8080);
-        let joined2 = args2.join(" ");
-        assert!(joined2.contains("--spec-type draft-mtp"), "{joined2}");
-        assert!(
-            joined2.contains("--model-draft /models/draft.gguf"),
-            "{joined2}"
-        );
-
-        // 两者皆无 → 不发 --spec-type
-        let p3 = args_plan();
-        let args3 = llama_cpp_args(&p3, "127.0.0.1", 8080);
-        assert!(
-            !args3.iter().any(|a| a == "--spec-type"),
-            "无投机配置时不得发射 --spec-type：{args3:?}"
-        );
-    }
-
-    /// draft_gpu_layers：Some(24) → --n-gpu-layers-draft 24；None → 回落主模型 gpu_layers。
-    #[test]
-    fn draft_gpu_layers_override() {
-        let mut p = args_plan();
-        // 进入 draft 分支需要 draft_model_path
-        p.draft_model_path = Some("/models/draft.gguf".into());
-        p.gpu_layers = 99;
-        p.draft_gpu_layers = None;
-        let args = llama_cpp_args(&p, "127.0.0.1", 8080);
-        let idx = args
-            .iter()
-            .position(|a| a == "--n-gpu-layers-draft")
-            .unwrap();
-        assert_eq!(args[idx + 1], "99", "None 应回落主模型 gpu_layers");
-        // draft 指定 24 → 用 24
-        p.draft_gpu_layers = Some(24);
-        let args2 = llama_cpp_args(&p, "127.0.0.1", 8080);
-        let idx2 = args2
-            .iter()
-            .position(|a| a == "--n-gpu-layers-draft")
-            .unwrap();
-        assert_eq!(args2[idx2 + 1], "24", "Some(24) 应覆盖");
-    }
-
-    #[allow(dead_code)]
-    fn _plan_with_port_unused(port: u16) -> LocalPlan {
-        plan_with_port(port, "/m.gguf")
-    }
-}
+#[path = "llama_cpp_launch_tests.rs"]
+mod tests;
 
 #[cfg(test)]
-mod stop_script_tests {
-    use super::build_stop_script;
-
-    /// 停止脚本必须按 `--port` 匹配进程，不能只依赖 pid 文件。
-    ///
-    /// 现场：台账 engine_port=8080，远端真实进程跑在 `--port 8081`，
-    /// `llama-server.pid` 里是早已退出的旧 PID。旧判定式三项全真，
-    /// 于是删 pid 文件并报 stopped——一个进程都没杀，节点继续计费。
-    #[test]
-    fn stop_script_locates_process_by_port_flag() {
-        let script = build_stop_script("/root/mangosteen", Some(8081));
-        assert!(
-            script.contains("--port 8081"),
-            "必须按 --port 定位进程，否则端口漂移后停不掉：{script}"
-        );
-        assert!(
-            script.contains("llama-server-8081.pid"),
-            "必须引用该端口自己的 pid 文件：{script}"
-        );
-    }
-
-    /// 停止后必须校验；校验失败要能报错，不能无条件成功。
-    #[test]
-    fn stop_script_verifies_before_reporting_success() {
-        let script = build_stop_script("/root/mangosteen", Some(8081));
-        assert!(script.contains("still-running"), "缺少失败出口：{script}");
-        // cleanup 必须排在 echo stopped 之前（先确认、后删文件）
-        let stopped = script.rfind("echo stopped").unwrap_or(0);
-        let cleanup = script.rfind("rm -f").unwrap_or(0);
-        assert!(cleanup < stopped, "删 pid 文件必须在确认停止之后：{script}");
-        // 必须有 TERM → 等待 → KILL 的升级过程
-        assert!(script.contains("kill -TERM"), "{script}");
-        assert!(script.contains("kill -KILL"), "{script}");
-        assert!(script.contains("sleep 0.5"), "{script}");
-    }
-
-    /// 不带端口（单模型兼容路径）必须退化为「杀掉所有 llama-server」，
-    /// 且不能误删其它端口的 pid 文件。
-    #[test]
-    fn unscoped_stop_falls_back_to_pkill_all() {
-        let script = build_stop_script("/root/mangosteen", None);
-        assert!(script.contains("pgrep -x llama-server"), "{script}");
-        assert!(script.contains("llama-server-*.pid"), "{script}");
-        assert!(
-            !script.contains("--port"),
-            "无端口模式不应出现端口匹配：{script}"
-        );
-    }
-}
+#[path = "llama_cpp_diag_tests.rs"]
+mod stop_script_tests;

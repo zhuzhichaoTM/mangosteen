@@ -296,15 +296,15 @@ impl Orchestrator {
         // 远端模型下载和节点配置由 prepare_cloud 按严格顺序执行：
         // 先等待实例创建并完成节点配置，再在节点侧下载模型。这里不能提前
         // 下载阶段由 prepare 内部在节点确认后上报，随后直接进入启动阶段。
-        self.prepare_cloud(
-            &evaluated,
+        self.prepare_cloud(cloud::PrepareCloudParams {
+            evaluated: &evaluated,
             cloud_plan,
-            Vec::new(),
-            &why,
+            trail: Vec::new(),
+            why_cloud: &why,
             device,
-            req.config_template_text.as_deref(),
+            config_template_text: req.config_template_text.as_deref(),
             sink,
-        )
+        })
     }
 
     /// 为新部署分配 `(local_port, remote_port)` 端口对。

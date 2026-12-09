@@ -80,15 +80,13 @@ pub fn fetch(url: &str, opts: &FetchOptions) -> MnResult<FetchedPage> {
     validate_url(url)?;
 
     let mut cmd = Command::new(&opts.curl_bin);
-    cmd.arg("--fail")
-        .arg("--location")
-        .arg("--silent")
-        .arg("--show-error")
+    // 军规十：重定向/静默/超时统一由 crate::curl 构造（网页抓取无认证头，
+    // 走 allow-redirect 变体，跳数上限 5，防短链循环）。
+    cmd.args(crate::curl::args_follow(opts.timeout_secs))
+        .arg("--fail")
         .arg("--compressed")
         .arg("--connect-timeout")
         .arg("10")
-        .arg("--max-time")
-        .arg(opts.timeout_secs.to_string())
         .arg("--max-filesize")
         .arg(opts.max_bytes.to_string())
         // 声明为普通浏览器：部分站点对默认 curl UA 直接 403

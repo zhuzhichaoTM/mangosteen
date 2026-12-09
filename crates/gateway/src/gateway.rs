@@ -227,12 +227,14 @@ impl GatewayBuilder {
         }
 
         let orch = mangosteen_orchestration::Orchestrator::new(
-            self.config,
-            assessor,
-            engine_ctx,
-            cloud,
-            state,
-            models,
+            mangosteen_orchestration::OrchestratorNewParams {
+                config: self.config,
+                assessor,
+                engine_ctx,
+                cloud,
+                state,
+                models,
+            },
         )?;
         // 把同一个 store 交给编排器：设置页/模板接口的保存走它，
         // 与上面的种子写入保持同一目标文件，避免「一处写真实路径、

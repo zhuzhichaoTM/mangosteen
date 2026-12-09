@@ -185,16 +185,17 @@ impl RemoteModelDownloader<'_> {
                         });
                     }
                 }
-                match remote::download_model_remote_with_progress(
+                match remote::download_model_remote_with_progress(remote::RemoteDownloadParams {
                     target,
                     url,
-                    remote_model,
-                    want,
-                    req.expected_sha256.as_deref(),
-                    req.hf_token.as_deref(),
-                    self.on_progress,
-                    self.should_cancel,
-                ) {
+                    dest: remote_model,
+                    expected_bytes: want,
+                    expected_sha256: req.expected_sha256.as_deref(),
+                    hf_token: req.hf_token.as_deref(),
+                    on_progress: self.on_progress,
+                    should_cancel: self.should_cancel,
+                    proxy_env: "",
+                }) {
                     Ok(_) => {
                         downloaded = true;
                         break;
@@ -248,18 +249,36 @@ pub fn download_model_node(
     on_progress: Option<&(dyn Fn(u64, Option<u64>) + Send + Sync)>,
     should_cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
 ) -> MnResult<String> {
-    download_model_node_inner(target, plan, hf_token, on_progress, should_cancel, false)
+    download_model_node_inner(DownloadModelNodeParams {
+        target,
+        plan,
+        hf_token,
+        on_progress,
+        should_cancel,
+        skip_gguf_check: false,
+    })
 }
 
 /// 兼容旧 `engine::node::download_model_node_inner` 签名的包装（skip_gguf_check）。
-pub fn download_model_node_inner(
-    target: &mangosteen_platform::remote::SshTarget,
-    plan: &CloudPlan,
-    hf_token: Option<&str>,
-    on_progress: Option<&(dyn Fn(u64, Option<u64>) + Send + Sync)>,
-    should_cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
-    skip_gguf_check: bool,
-) -> MnResult<String> {
+/// 模型下载执行参数（军规十一：函数入参 ≤5）。
+pub struct DownloadModelNodeParams<'a> {
+    pub target: &'a mangosteen_platform::remote::SshTarget,
+    pub plan: &'a CloudPlan,
+    pub hf_token: Option<&'a str>,
+    pub on_progress: Option<&'a (dyn Fn(u64, Option<u64>) + Send + Sync)>,
+    pub should_cancel: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+    pub skip_gguf_check: bool,
+}
+
+pub fn download_model_node_inner(p: DownloadModelNodeParams<'_>) -> MnResult<String> {
+    let DownloadModelNodeParams {
+        target,
+        plan,
+        hf_token,
+        on_progress,
+        should_cancel,
+        skip_gguf_check,
+    } = p;
     // 候选集合：过渡期仅单 URL（来自 plan.download_url）；
     // orchestration 后续可传入多候选集合。
     let candidates = match plan.download_url.clone() {
