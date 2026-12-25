@@ -410,7 +410,7 @@ impl TunnelManager {
         let local_port = if forced_port != 0 {
             // 固定端口被占用时的「残留隧道自愈」：
             // 部署完成后 CLI 退出，若 CLI 侧隧道进程未被回收（或由旧网关
-            // 进程持有），新网关节扭重建隧道时 ssh 会因 bind 失败直接退出
+            // 进程持有），新网关进程重建隧道时 ssh 会因 bind 失败直接退出
             // （tunnel-<port>.log 里的 `Address already in use`），隧道永远
             // 建不起来、探测持续失败、run_status 卡在 unactive。
             //

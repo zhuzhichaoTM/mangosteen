@@ -672,6 +672,10 @@ pub struct EngineCapabilities {
     /// 引擎在远端必须独占的固定监听端口（None = 由调度层动态分配）。
     /// ComfyUI 复刻包、作者工作流与平台开机自启均固定 8188。
     pub fixed_port: Option<u16>,
+    /// 引擎默认专属系统镜像（None = 走驱动默认镜像链）。
+    /// vLLM 必须使用预装了 torch/vllm 依赖的 compshareImage-1t4y5aeosple，
+    /// 避免每次新建节点重复下载数 GB 依赖。优先级低于模板 image_id / CLI --image。
+    pub default_image_id: Option<&'static str>,
     pub supports_tls: bool,
     pub api_key_mode: ApiKeyMode,
     pub model_path_flags: &'static [&'static str],
@@ -687,6 +691,7 @@ impl EngineCapabilities {
             health_path: "/v1/models",
             default_port: 8080,
             fixed_port: None,
+            default_image_id: None,
             supports_tls: false,
             api_key_mode: ApiKeyMode::None,
             model_path_flags: &[],

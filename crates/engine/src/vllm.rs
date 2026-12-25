@@ -49,8 +49,26 @@ use crate::remote::{self, SshTarget};
 /// 安装要求串用该常量，pip 自动解析当前 Python 可装的最高版本。
 const VLLM_MIN_VERSION: &str = "0.31.0";
 
-/// 默认 pip 安装源（清华镜像，国内节点直连 PyPI 慢）。
+/// 默认 Python 包安装源（清华镜像，国内节点直连 PyPI 慢）。
 const PIP_INDEX_URL: &str = "https://pypi.tuna.tsinghua.edu.cn/simple";
+
+/// 探测 / 安装 / 启动共用的 PATH 前缀：优先 uv venv 内的 vllm，其次 ~/.local/bin。
+const VLLM_PATH_EXPORT: &str =
+    "export PATH=\"$HOME/.local/share/mangosteen/vllm-venv/bin:$HOME/.local/bin:$PATH\"";
+
+/// 统一 uv 引导：专属镜像 compshareImage-1t4y5aeosple 已预装 uv，秒过；
+/// 其它镜像经官方脚本安装 uv（几 MB），全程不调用 pip 下载依赖。
+/// 刻意保持单行、无尾换行，便于与其它 `; \` 拼接的脚本片段组合。
+const UV_VENV_BOOTSTRAP: &str =
+    "export PATH=\"$HOME/.local/share/mangosteen/vllm-venv/bin:$HOME/.local/bin:$PATH\"; \
+     if ! command -v uv >/dev/null 2>&1; then \
+       curl -LsSf https://astral.sh/uv/install.sh | sh; \
+       export PATH=\"$HOME/.local/bin:$PATH\"; \
+     fi; \
+     VLLM_VENV=\"$HOME/.local/share/mangosteen/vllm-venv\"; \
+     if [ ! -x \"$VLLM_VENV/bin/python\" ]; then \
+       uv venv --system-site-packages \"$VLLM_VENV\" --python \"$(command -v python3)\"; \
+     fi";
 
 /// 确保远端有 CPython 开发头文件（`Python.h`）。
 ///
@@ -210,6 +228,19 @@ impl VllmEngine {
         }
         args.push("--max-model-len".to_string());
         args.push(plan.context_size.to_string());
+        // 模型别名：vLLM serve 默认把完整模型目录路径作为 served model name，
+        // 而 Validating 阶段（validate.rs）与网关按 alias 请求
+        // /v1/chat/completions，会直接 404（2026-12-25 3080Ti 实测）。
+        // 与 llama.cpp 的 --alias 对齐：模板未显式声明时注入别名。
+        if !args.windows(2).any(|w| w[0] == "--served-model-name") {
+            if let Some(alias) = plan.model_alias.as_deref() {
+                let alias = alias.trim();
+                if !alias.is_empty() {
+                    args.push("--served-model-name".to_string());
+                    args.push(alias.to_string());
+                }
+            }
+        }
         let host = if bind_host.is_empty() {
             "0.0.0.0"
         } else {
@@ -228,6 +259,13 @@ impl EnginePlugin for VllmEngine {
         &crate::descriptors::VLLM_DESCRIPTOR
     }
 
+    /// vLLM 首次启动需 torch.compile（实测 ~42s）+ FlashInfer JIT（数分钟），
+    /// 通用小模型 60s 预算不够（3080Ti 实测 60s 未就绪被误判失败）。
+    /// 固定给 300s：热缓存时秒过，冷启动留足编译窗口。
+    fn ready_budget_secs(&self, _model_size_bytes: u64) -> u64 {
+        300
+    }
+
     fn launch_config(&self, plan: &LocalPlan, bind_host: &str, port: u16) -> EngineLaunchConfig {
         EngineLaunchConfig {
             args: Self::vllm_args(plan, bind_host, port),
@@ -238,10 +276,11 @@ impl EnginePlugin for VllmEngine {
     }
 
     /// vLLM 引擎准备：`vllm --version` 检测，缺失或低于
-    /// [`VLLM_MIN_VERSION`] 时经清华镜像 pip 安装（幂等）。
+    /// [`VLLM_MIN_VERSION`] 时经清华镜像 uv 安装（幂等）。
     ///
     /// vLLM 是 pip 包而非单文件发行包：不做 SHA256 校验（PyPI 自带
     /// 完整性机制），`url` 可覆盖安装要求串（如内网 wheel 地址），
+    ///
     /// 为空时用默认 `vllm>=<min>`。
     ///
     /// 返回 `Some(path)`（`command -v vllm` 的结果，供编排层 `test -x`）；
@@ -260,16 +299,17 @@ impl EnginePlugin for VllmEngine {
         ensure_python_dev_headers(target);
 
         // 探测：已安装且版本达标 → 直接返回（幂等）
-        // PATH 需补 ~/.local/bin：pip --user 安装的 vllm 在那里，
-        // 非交互 SSH 默认 PATH 不含（2026-12-07 2080 节点实测）。
+        // PATH 需补 uv venv 与 ~/.local/bin：非交互 SSH 默认 PATH 不含。
         // 首行回传 `command -v` 的完整路径——编排层随后 `test -x <路径>`
         // 就绪检查；裸 `vllm` 相对路径会退出码 1（2026-12-07 实测）。
         let probe = remote::ssh_exec(
             target,
-            "export PATH=\"$HOME/.local/bin:$PATH\"; \
-             p=\"$(command -v vllm 2>/dev/null)\"; \
-             if [ -n \"$p\" ]; then echo \"$p\"; vllm --version 2>/dev/null; \
-             else echo missing; fi",
+            &format!(
+                "{VLLM_PATH_EXPORT}; \
+                 p=\"$(command -v vllm 2>/dev/null)\"; \
+                 if [ -n \"$p\" ]; then echo \"$p\"; vllm --version 2>/dev/null; \
+                 else echo missing; fi"
+            ),
             60,
         )?;
         let probe = probe.trim();
@@ -290,7 +330,10 @@ impl EnginePlugin for VllmEngine {
             }
             eprintln!("[vllm] 已装版本 {version_line} 低于要求 {VLLM_MIN_VERSION}，升级中");
         }
-        // 安装/升级：pip 经清华镜像（`url` 覆盖安装要求串）。
+        // 安装/升级：全程 uv，经清华镜像（`url` 覆盖安装要求串）。
+        // `uv venv --system-site-packages` 复用镜像系统依赖与 uv 缓存，
+        // `--upgrade-package vllm` 只升级 vLLM 本体；首次冷装仍需补齐
+        // 镜像未预装的依赖，同镜像/同缓存后续节点配置秒过。进度不静默。
         // 防误配：编排层的 url 通道语义是「引擎安装地址」，llama.cpp 的
         // tar.gz 可能经通用配置漏进来——只有形如 pip 要求串或 wheel 路径
         // 的值才作为安装要求使用，其余一律忽略回落默认。
@@ -310,33 +353,28 @@ impl EnginePlugin for VllmEngine {
             }
             None => format!("vllm>={VLLM_MIN_VERSION}"),
         };
-        let install = remote::ssh_exec(
-            target,
-            &format!(
-                "export PATH=\"$HOME/.local/bin:$PATH\"; \
-                 (python3 -m pip --version >/dev/null 2>&1 || \
-                  (curl -sSL https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py && \
-                   python3 /tmp/get-pip.py --user -i {PIP_INDEX_URL} --quiet)) && \
-                 python3 -m pip install -U '{requirement}' \
-                 -i {PIP_INDEX_URL} --quiet && command -v vllm || \
-                 echo pip-install-failed",
-                requirement = requirement,
-                PIP_INDEX_URL = PIP_INDEX_URL
-            ),
-            1800,
-        )?;
-        let bin = install.trim();
-        if bin == "pip-install-failed" || bin.is_empty() {
+        let script = vllm_install_script(&requirement);
+        let install = remote::ssh_exec(target, &script, 1800)?;
+        let bin = install
+            .trim()
+            .lines()
+            .last()
+            .unwrap_or("")
+            .strip_prefix("VLLM_BIN=")
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if bin.is_empty() {
             return Err(MnError::EngineLaunch {
                 binary: "vllm".into(),
                 reason: format!(
-                    "远端 pip 安装 vLLM 失败（要求 {requirement}）。\
+                    "远端安装 vLLM 失败（要求 {requirement}）。\
                      请确认镜像已预装 vLLM >= {VLLM_MIN_VERSION}，或节点可访问 PyPI 镜像"
                 ),
             });
         }
         eprintln!("[vllm] 引擎已安装：{bin}");
-        Ok(Some(bin.to_string()))
+        Ok(Some(bin))
     }
 
     /// 整仓库预取（多态短路点）：`hf download <repo> --local-dir <dir>`。
@@ -423,25 +461,7 @@ impl EnginePlugin for VllmEngine {
         // vLLM 读软链无影响，故全链路不再传。
         let download = remote::ssh_exec(
             target,
-            &format!(
-                "export HF_ENDPOINT=https://hf-mirror.com; \
-                 if command -v hf >/dev/null 2>&1; then \
-                   hf download '{repo}' --local-dir '{model_dir}'; \
-                 elif command -v huggingface-cli >/dev/null 2>&1; then \
-                   huggingface-cli download '{repo}' --local-dir '{model_dir}'; \
-                 else \
-                   (command -v pip3 >/dev/null 2>&1 || \
-                    python3 -m pip --version >/dev/null 2>&1 || \
-                    (curl -sSL https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py && \
-                     python3 /tmp/get-pip.py --user -i {PIP_INDEX_URL} --quiet)) && \
-                   python3 -m pip install -U 'huggingface_hub[cli]<2' -i {PIP_INDEX_URL} --quiet && \
-                   export PATH=\"$HOME/.local/bin:$PATH\" && \
-                   hf download '{repo}' --local-dir '{model_dir}'; \
-                 fi",
-                repo = repo,
-                model_dir = model_dir,
-                PIP_INDEX_URL = PIP_INDEX_URL
-            ),
+            &vllm_model_download_script(&repo, &model_dir),
             14400,
         )?;
         eprintln!(
@@ -534,8 +554,8 @@ impl EnginePlugin for VllmEngine {
         let remote_script = format!(
             "#!/bin/bash\n\
              # vLLM 启动脚本（由 mangosteen 自动生成）\n\
-             # pip --user 安装的 vllm 在 ~/.local/bin，登录 shell PATH 才含\n\
-             export PATH=\"$HOME/.local/bin:$PATH\"\n\
+             # uv venv 安装的 vllm 在 ~/.local/share/mangosteen/vllm-venv/bin\n\
+             {VLLM_PATH_EXPORT}\n\
              {write_key}\
              # 密钥经环境变量注入（600 文件读取，不进 argv；见 download 上方说明）\n\
              if [ -s {key_file} ]; then export VLLM_API_KEY=\"$(cat {key_file})\"; fi\n\
@@ -559,7 +579,8 @@ impl EnginePlugin for VllmEngine {
              echo $! > \"$PID\"\n\
              sleep 3\n\
              echo started\n",
-            probe_prefix = mangosteen_platform::curl::shell_prefix(&[], 3)
+            probe_prefix = mangosteen_platform::curl::shell_prefix(&[], 3),
+            VLLM_PATH_EXPORT = VLLM_PATH_EXPORT
         );
         let script_path = format!("{wd}/start-vllm.sh");
         let write_script = format!(
@@ -640,6 +661,54 @@ impl EnginePlugin for VllmEngine {
         )?;
         Ok(out.trim() == "yes")
     }
+}
+
+/// 生成整仓库模型预取脚本（hf 缺失时经 uv 安装 `huggingface_hub[cli]`，全程无 pip）。
+fn vllm_model_download_script(repo: &str, model_dir: &str) -> String {
+    format!(
+        "export HF_ENDPOINT=https://hf-mirror.com; \
+         if command -v hf >/dev/null 2>&1; then \
+           hf download '{repo}' --local-dir '{model_dir}'; \
+         elif command -v huggingface-cli >/dev/null 2>&1; then \
+           huggingface-cli download '{repo}' --local-dir '{model_dir}'; \
+         else \
+           {UV_VENV_BOOTSTRAP} && \
+           uv pip install --python \"$VLLM_VENV/bin/python\" \
+             'huggingface_hub[cli]<2' --index-url {PIP_INDEX_URL} && \
+           hf download '{repo}' --local-dir '{model_dir}'; \
+         fi",
+        repo = repo,
+        model_dir = model_dir,
+        PIP_INDEX_URL = PIP_INDEX_URL,
+        UV_VENV_BOOTSTRAP = UV_VENV_BOOTSTRAP
+    )
+}
+
+/// 生成远端 vLLM 安装/升级脚本（全程 uv，不再调用 pip）。
+///
+/// * 专属镜像 `compshareImage-1t4y5aeosple` 已预装 uv；
+///   `uv venv --system-site-packages` 复用系统已装依赖与 uv 缓存，
+///   `uv pip install --upgrade-package vllm` 只更新 vLLM 本体；
+/// * uv 缺失时经官方脚本安装（几 MB，不经过 pip）；
+/// * 去掉 `--quiet`，保留安装进度；末行固定 `VLLM_BIN=<path>`。
+fn vllm_install_script(requirement: &str) -> String {
+    format!(
+        "{UV_VENV_BOOTSTRAP}\n\
+         if ! command -v uv >/dev/null 2>&1; then \
+           echo 'VLLM_BIN='; exit 0; \
+         fi; \
+         echo '[vllm] 使用 uv 安装/升级 vLLM（仅更新 vLLM 本体，保留已装依赖）'; \
+         if uv pip install --python \"$VLLM_VENV/bin/python\" \
+              --upgrade-package vllm '{requirement}' \
+              --index-url {PIP_INDEX_URL}; then \
+           echo \"VLLM_BIN=$(command -v vllm)\"; \
+         else \
+           echo 'VLLM_BIN='; \
+         fi",
+        requirement = requirement,
+        PIP_INDEX_URL = PIP_INDEX_URL,
+        UV_VENV_BOOTSTRAP = UV_VENV_BOOTSTRAP
+    )
 }
 
 /// `vllm_args` 对模板 `extra_args` 中每个 flag 的分类。
@@ -791,6 +860,46 @@ mod tests {
         );
     }
 
+    /// 模型别名必须成为 vLLM 的 served model name，否则直连隧道按别名请求
+    /// `/v1/chat/completions` 会 404（vLLM 默认以完整模型目录路径注册模型）。
+    #[test]
+    fn launch_config_serves_model_alias() {
+        let mut plan = test_plan(vec![]);
+        plan.model_alias = Some("qwen3-0.6b-vllm-smoke".to_string());
+        let cfg = VllmEngine::new().launch_config(&plan, "0.0.0.0", 8082);
+        assert_eq!(
+            cfg.args
+                .windows(2)
+                .filter(|w| { w[0] == "--served-model-name" && w[1] == "qwen3-0.6b-vllm-smoke" })
+                .count(),
+            1,
+            "应按别名注册模型：{:?}",
+            cfg.args
+        );
+    }
+
+    /// 模板显式声明 --served-model-name 时不得被别名覆盖或重复注入。
+    #[test]
+    fn launch_config_respects_explicit_served_model_name() {
+        let mut plan = test_plan(vec![
+            "--served-model-name".into(),
+            "custom-served-name".into(),
+        ]);
+        plan.model_alias = Some("qwen3-0.6b-vllm-smoke".to_string());
+        let cfg = VllmEngine::new().launch_config(&plan, "0.0.0.0", 8082);
+        assert_eq!(
+            cfg.args
+                .iter()
+                .filter(|a| **a == "--served-model-name")
+                .count(),
+            1
+        );
+        assert!(cfg
+            .args
+            .windows(2)
+            .any(|w| w == ["--served-model-name", "custom-served-name"]));
+    }
+
     /// 军规二/十一：GPU 档位（对所有引擎一视同仁）注入的 llama.cpp/Strata
     /// 专属 flag 必须在 vLLM 插件内被剥离，不得泄漏进 vLLM 启动命令——
     /// `--parallel 1` 会让 vLLM 0.31.0 argparse 拒绝启动（2026-12-08 实测）。
@@ -877,5 +986,87 @@ mod tests {
         assert!(!version_at_least("0.30.9", "0.31.0"));
         assert!(!version_at_least("0.25.1", "0.31.0"));
         assert!(!version_at_least("", "0.31.0"));
+    }
+
+    /// vLLM 安装脚本：全程 uv（无 pip）、仅升级 vLLM 本体、明确成功标记。
+    #[test]
+    fn vllm_install_script_uses_uv_without_reinstalling_deps() {
+        let script = vllm_install_script("vllm>=0.31.0");
+        assert!(script.contains("uv pip install"), "应使用 uv 安装");
+        assert!(
+            script.contains("--upgrade-package vllm"),
+            "只升级 vLLM 本体，避免重下已预装的 torch/triton 等大依赖"
+        );
+        assert!(
+            script.contains("uv venv --system-site-packages"),
+            "应复用镜像预装的系统依赖"
+        );
+        assert!(
+            script.contains("https://astral.sh/uv/install.sh"),
+            "uv 自身也应经官方脚本安装，不经过 pip"
+        );
+        assert!(
+            !script.contains("python3 -m pip")
+                && !script.contains("pip3")
+                && !script.contains("get-pip.py"),
+            "vLLM 依赖链路必须统一使用 uv，不得回退 pip：{script}"
+        );
+        assert!(
+            script.contains("VLLM_BIN="),
+            "末行需固定输出 VLLM_BIN=<path> 供调用方解析"
+        );
+        let out = std::process::Command::new("bash")
+            .args(["-n", "-c", &script])
+            .output()
+            .expect("bash -n 可执行");
+        assert!(
+            out.status.success(),
+            "生成脚本语法错误：{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// 模型预取脚本：hf 缺失时经 uv 安装 huggingface_hub，且 bash 语法合法。
+    #[test]
+    fn vllm_model_download_script_uses_uv_and_valid_shell() {
+        let script =
+            vllm_model_download_script("Qwen/Qwen3-0.6B", "/home/deploy/models/Qwen3-0.6B");
+        assert!(
+            script.contains("uv pip install"),
+            "应使用 uv 安装 huggingface_hub"
+        );
+        assert!(!script.contains("python3 -m pip") && !script.contains("get-pip.py"));
+        let out = std::process::Command::new("bash")
+            .args(["-n", "-c", &script])
+            .output()
+            .expect("bash -n 可执行");
+        assert!(
+            out.status.success(),
+            "生成脚本语法错误：{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// vLLM 首次 torch.compile + FlashInfer JIT 需数分钟，就绪预算不能沿用小模型 60s。
+    #[test]
+    fn vllm_ready_budget_covers_first_compile() {
+        let p = VllmEngine::new();
+        assert_eq!(p.ready_budget_secs(1_500_000_000), 300);
+    }
+
+    /// vLLM 引擎自述必须声明预装依赖的专属镜像，创建节点时差异化适配。
+    #[test]
+    fn vllm_declares_preinstalled_image() {
+        let caps = crate::engine_capabilities(InferenceEngine::Vllm);
+        assert_eq!(
+            caps.default_image_id,
+            Some("compshareImage-1t4y5aeosple"),
+            "vLLM 节点必须使用预装依赖镜像，避免重复下载 vLLM/torch 依赖"
+        );
+        assert_eq!(
+            crate::engine_capabilities(InferenceEngine::LlamaCpp).default_image_id,
+            None,
+            "llama.cpp 仍走驱动默认镜像，零影响"
+        );
     }
 }

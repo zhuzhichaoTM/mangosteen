@@ -321,7 +321,7 @@ impl Orchestrator {
     /// - 不查询云厂商实例状态（不发起厂商 API 调用，避免限流 [226619]）；
     /// - 不删除台账记录（即使实例已关机也保留，由后续操作处理）；
     /// - 只建立隧道，不启动推理进程（远端引擎已在运行）；
-    /// - 适用于「CLI 部署成功 → 通知已运行的网关节扭建立并持有隧道」
+    /// - 适用于「CLI 部署成功 → 通知已运行的网关进程建立并持有隧道」
     ///   场景——隧道由网关进程持有，CLI 退出后依然有效。
     pub fn restore_deployment_tunnel(&self, id: &str) -> Result<(), String> {
         let record = match self.state.get(id) {

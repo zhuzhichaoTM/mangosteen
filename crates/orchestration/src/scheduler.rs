@@ -514,8 +514,14 @@ impl Scheduler {
             requested_gpu_model: req.gpu_model.clone(),
             // 用户在确认弹窗里选定的规格（None = 按调度策略自动选）
             requested_spec_id: req.cloud_spec.clone(),
-            // 模板声明的专属镜像（vLLM FP8 等；None = 走驱动默认镜像链）
-            requested_image_id: deploy_spec.image_id.clone(),
+            // 专属镜像优先级：模板 image_id / CLI --image > 引擎能力表默认镜像
+            // > 驱动默认镜像链。vLLM 默认使用预装 torch/vllm 依赖的
+            // compshareImage-1t4y5aeosple，避免新建节点重复下载数 GB 依赖。
+            requested_image_id: deploy_spec.image_id.clone().or_else(|| {
+                mangosteen_engine::engine_capabilities(plan_engine)
+                    .default_image_id
+                    .map(str::to_string)
+            }),
             // 引擎名称与下载地址（2026-11-27 新增）：部署时引擎插件用
             engine_name: req.engine.as_ref().map(|e| e.id().to_string()),
             // engine_download_url: 由编排层按 GPU 型号选择（P40/V100S 用旧包）

@@ -349,7 +349,7 @@ impl GatewayServer {
                 let id = &p["/api/deployments/".len()..p.len() - "/unload".len()];
                 self.unload(id)
             }
-            // CLI 部署完成后通知网关节扭重建并持有（CLI 退出后隧道依然有效）
+            // CLI 部署完成后通知网关进程重建并持有（CLI 退出后隧道依然有效）
             ("POST", p) if p.starts_with("/api/deployments/") && p.ends_with("/restore-tunnel") => {
                 let id = &p["/api/deployments/".len()..p.len() - "/restore-tunnel".len()];
                 self.restore_tunnel(id)

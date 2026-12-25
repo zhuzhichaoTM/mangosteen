@@ -531,7 +531,7 @@ fn poll_deploy_progress(
 ///
 /// | 网关状态 | 动作 |
 /// |---|---|
-/// | 已运行 | POST `/api/deployments/{id}/restore-tunnel`，让网关节扭建立并持有 |
+/// | 已运行 | POST `/api/deployments/{id}/restore-tunnel`，让网关进程建立并持有 |
 /// | 未运行 | 拉起守护网关，其启动时的 `restore_deployment_tunnels` 会恢复全部隧道 |
 ///
 /// 幂等：网关已持有健康隧道时重建会直接复用，不会中断服务。
@@ -595,7 +595,7 @@ fn ensure_gateway_running(gw: &mangosteen_gateway::Gateway, deploy_id: &str) -> 
 /// 部署流程的最后一环：远端引擎就绪后，CLI 通知常驻网关接管本地端口映射，
 /// 这样 CLI 退出后 `http://127.0.0.1:<local_port>/` 依然可用。
 /// 必须严格检查响应状态——历史上这里把 502 也当成成功，导致 ComfyUI
-/// 部署显示「隧道已交由网关节扭持有」而本地端口实际无人监听。
+/// 部署显示「隧道已交由网关进程持有」而本地端口实际无人监听。
 /// 失败只返回错误由上层打警告，不中断已经完成的部署结果展示。
 fn notify_gateway_restore_tunnel(port: u16, deploy_id: &str) -> MnResult<()> {
     use std::io::{Read, Write};
@@ -653,7 +653,7 @@ fn notify_gateway_restore_tunnel(port: u16, deploy_id: &str) -> MnResult<()> {
     let _ = stream.read_to_string(&mut resp);
     match parse_http_status_line(&resp) {
         Some(code) if (200..300).contains(&code) => {
-            output::print_success("隧道已交由网关节扭持有（CLI 退出后依然有效）");
+            output::print_success("隧道已交由网关进程持有（CLI 退出后依然有效）");
             Ok(())
         }
         Some(code) => {

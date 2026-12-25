@@ -313,7 +313,7 @@ pub fn spawn_runtime_probe(
 
                 // 隧道自愈（二道防线）：探测连续失败达到阈值时，
                 // 主动重建 SSH 隧道。覆盖「CLI 部署后未通知网关」或
-                // 「隧道意外断开」场景，让网关节扭自行恢复。
+                // 「隧道意外断开」场景，让网关进程自行恢复。
                 if !mapped {
                     let miss = misses.entry(t.id.clone()).or_insert(0);
                     *miss += 1;
