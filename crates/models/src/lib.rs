@@ -589,19 +589,19 @@ pub fn select_gpu_profile(
 /// 把 profile 覆盖叠加到部署规格上（返回新 spec，不改入参）。
 ///
 /// 两层覆盖：
-/// 1. 字段层：`context/batch/ubatch/cache_k/cache_v/flash_attn/gpu_layers`
-///    为 `Some` 时覆盖 spec 同名字段。
+/// 1. 字段层：`batch/ubatch/cache_k/cache_v/flash_attn/gpu_layers`
+///    为 `Some` 时覆盖 spec 同名字段。**`context` 例外**：所有引擎统一以
+///    模型模板声明的 `context` 为唯一真相源，GPU 档位不得覆盖（含 Strata
+///    的 `--context` flag），避免模板顶层 `context` 与 `gpu_profiles`
+///    冲突时被静默降档（如 `qwen4_35b_a3b_fp8.rs` 的 128K 被旧档位降回 64K）。
 /// 2. extra_args 层（**按 flag 名替换**）：对每个被 profile 设置的 flag
 ///    先删旧值再追加新值；未提到的 flag（`--family`/`--model`/`--jinja`/
 ///    `--metrics`/`--spec-draft-n-max` 等）原样保留。flag 按引擎分流
-///    （`spec.parsed_engine()`）：Strata 用 `--context/--kv/--mtp/--vision/
-///    --parallel`，其余引擎用 `--parallel/--ubatch-size/--image-max-tokens/
+///    （`spec.parsed_engine()`）：Strata 用 `--kv/--mtp/--vision/--parallel`，
+///    其余引擎用 `--parallel/--ubatch-size/--image-max-tokens/
 ///    --mtmd-batch-max-tokens/--cache-reuse`，防跨引擎 flag 污染。
 pub fn apply_gpu_profile(spec: &ModelDeploySpec, profile: &GpuProfileParams) -> ModelDeploySpec {
     let mut out = spec.clone();
-    if let Some(v) = profile.context {
-        out.context = v;
-    }
     if let Some(v) = profile.batch {
         out.batch = v;
     }
@@ -626,11 +626,6 @@ pub fn apply_gpu_profile(spec: &ModelDeploySpec, profile: &GpuProfileParams) -> 
     // extra_args 按 flag 名替换
     let is_strata = spec.parsed_engine() == Some(mangosteen_core::config::InferenceEngine::Strata);
     if is_strata {
-        replace_flag(
-            &mut out.extra_args,
-            "--context",
-            profile.context.map(|v| v.to_string()),
-        );
         replace_flag(&mut out.extra_args, "--kv", profile.kv.clone());
         // --mtp：false = 删除 flag；true = --mtp on
         match profile.mtp {

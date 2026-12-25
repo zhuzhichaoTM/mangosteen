@@ -462,9 +462,9 @@ fn apply_overrides_fields_and_flags() {
         &spec.gpu_profiles,
     );
     let out = apply_gpu_profile(&spec, &p);
-    // 字段层
-    assert_eq!(out.context, 45056);
-    // extra_args 层：--context 45056 恰一次、无 65536
+    // 字段层：context 以模板为唯一真相源，档位不覆盖
+    assert_eq!(out.context, 65536);
+    // extra_args 层：--context 保持模板值 65536 恰一次
     let ctx_count = out.extra_args.iter().filter(|a| *a == "--context").count();
     assert_eq!(ctx_count, 1, "extra_args={:?}", out.extra_args);
     let idx = out
@@ -472,8 +472,8 @@ fn apply_overrides_fields_and_flags() {
         .iter()
         .position(|a| a == "--context")
         .unwrap();
-    assert_eq!(out.extra_args[idx + 1], "45056");
-    assert!(!out.extra_args.iter().any(|a| a == "65536"));
+    assert_eq!(out.extra_args[idx + 1], "65536");
+    assert!(!out.extra_args.iter().any(|a| a == "45056"));
     // --mtp 删除（12g 档 mtp=off）
     assert!(!out.extra_args.iter().any(|a| a == "--mtp"));
     // --vision off 存在
@@ -488,13 +488,13 @@ fn apply_overrides_fields_and_flags() {
 #[test]
 fn apply_keeps_unmentioned_flags() {
     let spec = resolve("qwen3.6-35b-a3b", SYNTHETIC_PROFILES).unwrap();
-    // default 档只改 context/parallel/kv/mtp/vision —— 构造只含 context 的 profile
+    // 构造只含 context 的 profile，验证 context 不被覆盖、其余 flag 原样保留
     let p = GpuProfileParams {
         context: Some(32768),
         ..Default::default()
     };
     let out = apply_gpu_profile(&spec, &p);
-    assert_eq!(out.context, 32768);
+    assert_eq!(out.context, 65536);
     // --parallel / --kv / --mtp / --vision / --family / --model 均不受影响
     assert!(out.extra_args.contains(&"--parallel".to_string()));
     assert!(out.extra_args.contains(&"--kv".to_string()));
@@ -524,7 +524,7 @@ gpu_profiles:
     let spec = resolve("qwen3.8-27b", T).unwrap();
     let p = select_gpu_profile("P40", Some(24 * 1024 * 1024 * 1024), &spec.gpu_profiles);
     let out = apply_gpu_profile(&spec, &p);
-    assert_eq!(out.context, 73728);
+    assert_eq!(out.context, 65536);
     assert_eq!(out.cache_k, "q4_0");
     assert_eq!(out.cache_v, "q4_0");
     assert!(!out.flash_attn);
@@ -548,17 +548,17 @@ gpu_profiles:
 fn builtin_qwen36_profiles_end_to_end() {
     let text = builtin_default_template("qwen3.6-35b-a3b").expect("内置模板必须存在");
     let gib = 1024 * 1024 * 1024;
-    // 逐卡 select+apply，断言 §2.1 档位表数值
+    // 逐卡 select+apply：context 统一以模板声明为准（65536），档位只调其余参数
     let cases: &[(&str, u64, u32, u32, bool, bool)] = &[
-        ("RTX 3080TI", 12 * gib, 45056, 1, false, false),
-        ("RTX 2080", 11 * gib, 45056, 1, false, false),
-        ("RTX 4090", 24 * gib, 106496, 1, true, true),
-        ("RTX 3090", 24 * gib, 106496, 1, true, true),
-        ("P40", 24 * gib, 106496, 1, false, false),
-        ("V100S", 32 * gib, 131072, 1, true, true),
-        ("RTX 5090", 32 * gib, 131072, 1, true, true),
-        ("RTX 4090-48G", 48 * gib, 131072, 1, true, true),
-        ("A800", 80 * gib, 131072, 2, true, true),
+        ("RTX 3080TI", 12 * gib, 65536, 1, false, false),
+        ("RTX 2080", 11 * gib, 65536, 1, false, false),
+        ("RTX 4090", 24 * gib, 65536, 1, true, true),
+        ("RTX 3090", 24 * gib, 65536, 1, true, true),
+        ("P40", 24 * gib, 65536, 1, false, false),
+        ("V100S", 32 * gib, 65536, 1, true, true),
+        ("RTX 5090", 32 * gib, 65536, 1, true, true),
+        ("RTX 4090-48G", 48 * gib, 65536, 1, true, true),
+        ("A800", 80 * gib, 65536, 2, true, true),
     ];
     for &(gpu, vram, ctx, par, mtp, vision) in cases {
         let spec = resolve_for_gpu("qwen3.6-35b-a3b", text, gpu, Some(vram)).unwrap();
@@ -703,13 +703,13 @@ fn builtin_qwen38_27b_profiles_end_to_end() {
     for model in ["qwen3.8-27b", "qwen3.8-27b-uncensored"] {
         let text = builtin_default_template(model).unwrap();
         let cases: &[Case] = &[
-            ("RTX 3080TI", 12 * gib, 8192, 28, 512, 128, "q8_0", true, 1),
-            ("RTX 4090", 24 * gib, 32768, 99, 1024, 256, "q8_0", true, 1),
-            ("P40", 24 * gib, 73728, 99, 512, 128, "q4_0", false, 1),
+            ("RTX 3080TI", 12 * gib, 65536, 28, 512, 128, "q8_0", true, 1),
+            ("RTX 4090", 24 * gib, 65536, 99, 1024, 256, "q8_0", true, 1),
+            ("P40", 24 * gib, 65536, 99, 512, 128, "q4_0", false, 1),
             (
                 "RTX 4090-48G",
                 48 * gib,
-                131072,
+                65536,
                 99,
                 2048,
                 512,
@@ -717,7 +717,7 @@ fn builtin_qwen38_27b_profiles_end_to_end() {
                 true,
                 1,
             ),
-            ("A800", 80 * gib, 131072, 99, 4096, 1024, "q8_0", true, 2),
+            ("A800", 80 * gib, 65536, 99, 4096, 1024, "q8_0", true, 2),
         ];
         for &(gpu, vram, ctx, layers, batch, ubatch, ck, fa, par) in cases {
             let spec = resolve_for_gpu(model, text, gpu, Some(vram)).unwrap();
@@ -758,12 +758,12 @@ fn builtin_flash_next_125b_profiles_end_to_end() {
     let gib = 1024 * 1024 * 1024;
     // (gpu, vram, context, parallel, mtp, vision)
     let cases: &[(&str, u64, u32, u32, bool, bool)] = &[
-        ("RTX 3080TI", 12 * gib, 40960, 1, false, false),
-        ("RTX 4090", 24 * gib, 98304, 1, false, false),
-        ("P40", 24 * gib, 81920, 1, false, false),
-        ("V100S", 32 * gib, 131072, 1, true, true),
-        ("RTX 4090-48G", 48 * gib, 131072, 1, true, true),
-        ("A800", 80 * gib, 131072, 2, true, true),
+        ("RTX 3080TI", 12 * gib, 65536, 1, false, false),
+        ("RTX 4090", 24 * gib, 65536, 1, false, false),
+        ("P40", 24 * gib, 65536, 1, false, false),
+        ("V100S", 32 * gib, 65536, 1, true, true),
+        ("RTX 4090-48G", 48 * gib, 65536, 1, true, true),
+        ("A800", 80 * gib, 65536, 2, true, true),
     ];
     for &(gpu, vram, ctx, par, mtp, vision) in cases {
         let spec = resolve_for_gpu("qwen3.8-flash-next-125b", text, gpu, Some(vram)).unwrap();
@@ -1006,5 +1006,33 @@ fn qwen4_35b_a3b_fp8_declares_nightly_and_fp8_kv_without_cpu_offload() {
     assert_eq!(
         spec.context, 131072,
         "4090-48G 实测 128K 可运行且 KV 利用率更高"
+    );
+}
+
+#[test]
+fn apply_gpu_profile_keeps_template_context_for_all_engines() {
+    // 所有引擎（vLLM / Strata / llama.cpp）统一以模型模板 context 为唯一真相源
+    let profile = GpuProfileParams {
+        context: Some(65536),
+        ..Default::default()
+    };
+    let (_, _, _, vllm_text) = BUILTIN_TEMPLATES
+        .iter()
+        .find(|(m, _, _, _)| *m == "qwen4-35b-a3b-fp8")
+        .expect("内置 FP8 模板必须存在");
+    let vllm = apply_gpu_profile(&resolve("qwen4-35b-a3b-fp8", vllm_text).unwrap(), &profile);
+    assert_eq!(vllm.context, 131072, "vLLM 模板 context 不可被档位覆盖");
+
+    let strata = apply_gpu_profile(
+        &resolve("qwen3.8-27b-uncensored", uncensored()).unwrap(),
+        &profile,
+    );
+    assert_eq!(strata.context, 65536, "Strata 模板 context 不可被档位覆盖");
+    assert!(
+        !strata
+            .extra_args
+            .windows(2)
+            .any(|w| w == ["--context", "32768"]),
+        "Strata --context 不应被档位值替换"
     );
 }
