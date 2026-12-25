@@ -397,6 +397,12 @@ fn backup_file(path: &Path) -> MnResult<PathBuf> {
 
 /// 构造/合并 WorkBuddy models.json（JSON 数组，`serde_json::Value` 合并保留未知字段）。
 ///
+/// 已实测具备视觉理解能力的模型前缀（vLLM 加载视觉编码器并支持 `image_url`）。
+/// 其余模型默认关闭，upsert 时仍保留用户已确认的值。
+fn model_supports_images(model_id: &str) -> bool {
+    model_id.starts_with("qwen4-")
+}
+
 /// 每个模型生成一个条目；合并键：`vendor` 为 `Custom` 且 `url` 归一化
 /// （去首尾 `/`）后相同 → upsert（逐键覆盖已知字段、保留条目内未知字段，
 /// 如 WorkBuddy 自加的 `reasoning` / `maxInputTokens`）。
@@ -418,7 +424,7 @@ fn build_document(
             "url": base_url,
             "apiKey": key,
             "supportsToolCall": true,
-            "supportsImages": false,
+            "supportsImages": model_supports_images(model_id),
             "supportsReasoning": false,
             "useCustomProtocol": false,
         });
@@ -427,9 +433,10 @@ fn build_document(
                 && e["url"].as_str().map(|u| u.trim_matches('/')) == Some(norm.as_str())
         }) {
             Some(slot) => {
-                // `supportsReasoning` 取决于上游模型与解析器（如 Qwen4 的 --reasoning-parser），
+                // `supportsReasoning` / `supportsImages` 取决于上游模型与解析器，
                 // CLI 无法探测，upsert 时保留用户/WorkBuddy 已确认的值，避免误降级为 false。
                 let prev_reasoning = slot.get("supportsReasoning").cloned();
+                let prev_images = slot.get("supportsImages").cloned();
                 if let Some(obj) = entry.as_object() {
                     for (k, v) in obj {
                         slot[k] = v.clone();
@@ -437,6 +444,9 @@ fn build_document(
                 }
                 if let Some(prev) = prev_reasoning {
                     slot["supportsReasoning"] = prev;
+                }
+                if let Some(prev) = prev_images {
+                    slot["supportsImages"] = prev;
                 }
             }
             None => arr.push(entry),
@@ -669,6 +679,7 @@ mod tests {
             "url": "http://127.0.0.1:11516/v1/",
             "apiKey": "old-key",
             "supportsReasoning": true,
+            "supportsImages": true,
             "supportsToolCall": true,
             "reasoning": { "defaultEffort": "high", "supportedEfforts": ["low", "high"] }
         })];
@@ -684,7 +695,19 @@ mod tests {
             arr[0]["supportsReasoning"], true,
             "已确认的推理能力不应被 upsert 降级"
         );
+        assert_eq!(
+            arr[0]["supportsImages"], true,
+            "已确认的视觉能力不应被 upsert 降级"
+        );
         assert_eq!(arr[0]["reasoning"]["defaultEffort"], "high");
+    }
+
+    #[test]
+    fn build_document_multimodal_model_defaults_images_true() {
+        let doc = build_document(None, &["qwen4-35b-a3b-fp8".to_string()], "k", 11516);
+        assert_eq!(doc[0]["supportsImages"], true, "Qwen4 已实测支持 image_url");
+        let doc = build_document(None, &["qwen3.8-27b".to_string()], "k", 11516);
+        assert_eq!(doc[0]["supportsImages"], false, "纯文本模型默认关闭视觉");
     }
 
     #[test]
