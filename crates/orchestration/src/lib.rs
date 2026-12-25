@@ -44,7 +44,8 @@ pub use deployment::{
     PreparedDeployment, UnloadOutcome,
 };
 pub use orchestrator::{
-    scheduler_config_with_overrides, ActiveDeployment, GatewayStatus, Orchestrator,
-    OrchestratorNewParams, PROVISIONING_TIMEOUT_SECS,
+    provisioning_timeout_for, scheduler_config_with_overrides, ActiveDeployment, GatewayStatus,
+    Orchestrator, OrchestratorNewParams, LARGE_MODEL_PROVISIONING_TIMEOUT_SECS,
+    PROVISIONING_TIMEOUT_SECS,
 };
 pub use scheduler::{Decision, Scheduler, SchedulerOutcome};

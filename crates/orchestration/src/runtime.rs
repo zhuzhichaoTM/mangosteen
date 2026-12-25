@@ -92,6 +92,32 @@ pub struct ActiveDeployment {
 /// 部署会一直占用 GPU 计费，用户只能手动去厂商控制台关机。
 pub const PROVISIONING_TIMEOUT_SECS: u64 = 600;
 
+/// 大模型部署超时（权重 ≥20GB）：首次引擎安装（如 vLLM nightly + Python 3.12
+/// 约 8GB）+ 整仓库权重下载（60GB+）+ 冷启动编译必然超过 10 分钟，
+/// 沿用 600s 会在安装收尾被看门狗误杀并回收节点（2026-12-25 4090-48G 实测）。
+/// 保留 60 分钟上限以继续满足「卡死必须回收、不得无限计费」的裁决。
+pub const LARGE_MODEL_PROVISIONING_TIMEOUT_SECS: u64 = 3600;
+
+/// 按权重字节数选择看门狗超时：小模型仍为 10 分钟，大模型放宽到 60 分钟。
+pub fn provisioning_timeout_for_bytes(bytes: u64) -> u64 {
+    if bytes >= 20 * (1 << 30) {
+        LARGE_MODEL_PROVISIONING_TIMEOUT_SECS
+    } else {
+        PROVISIONING_TIMEOUT_SECS
+    }
+}
+
+/// 按模型权重规模选择看门狗超时。
+pub fn provisioning_timeout_for(rec: &mangosteen_core::state::DeploymentRecord) -> u64 {
+    let bytes = rec
+        .plan
+        .cloud
+        .as_ref()
+        .and_then(|c| c.download_bytes)
+        .unwrap_or(rec.plan.model.file_size_bytes);
+    provisioning_timeout_for_bytes(bytes)
+}
+
 /// 部署编排核心。
 ///
 /// 持有执行所需的下层能力；生命周期与状态都收敛在这里，网关只做转发。
@@ -430,5 +456,17 @@ mod tests {
         // 未指定时保持原值
         let c2 = scheduler_config_with_overrides(&base, None);
         assert_eq!(c2.max_price_per_hour, base.max_price_per_hour);
+    }
+
+    #[test]
+    fn provisioning_timeout_scales_with_model_size() {
+        assert_eq!(
+            provisioning_timeout_for_bytes(2 << 30),
+            PROVISIONING_TIMEOUT_SECS
+        );
+        assert_eq!(
+            provisioning_timeout_for_bytes(60 << 30),
+            LARGE_MODEL_PROVISIONING_TIMEOUT_SECS
+        );
     }
 }

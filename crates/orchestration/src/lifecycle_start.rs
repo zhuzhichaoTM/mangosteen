@@ -771,7 +771,6 @@ impl Orchestrator {
     ///
     /// 返回被处理的部署 ID 列表（供调用方打日志/上报）。
     pub fn reap_timed_out_provisioning(&self) -> Vec<String> {
-        let timeout = crate::PROVISIONING_TIMEOUT_SECS as i64;
         let now = mangosteen_core::time::now_unix();
         let records = match self.state.list() {
             Ok(r) => r,
@@ -785,6 +784,7 @@ impl Orchestrator {
             if rec.status != DeploymentStatus::Provisioning {
                 continue;
             }
+            let timeout = crate::provisioning_timeout_for(&rec) as i64;
             let age = now.saturating_sub(rec.updated_at);
             if age < timeout {
                 continue;

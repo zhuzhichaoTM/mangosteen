@@ -719,6 +719,16 @@ impl CloudOrchestrator {
         )))
     }
 
+    /// GPU 型号包含匹配用的规范化 key：忽略大小写、空格、下划线与连字符。
+    /// CLI `--gpu-model 4090_48G` 与平台型号 `RTX 4090-48G` 必须能互相命中，
+    /// 否则已保存的同型号实例会被无视、反复新建并撞上无库存。
+    fn gpu_model_match_key(raw: &str) -> String {
+        raw.chars()
+            .filter(|c| !matches!(c, '_' | '-' | ' '))
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+
     /// 查询可复用的同 GPU 型号实例（跨服务商）。
     ///
     /// 只接受能够继续进入 Running 的实例状态：Created、Stopped、Starting
@@ -743,7 +753,7 @@ impl CloudOrchestrator {
         // 精确相等永远失败 → 已保留的同型号实例被无视 → 反复新建。
         // 创建路径（型号过滤）用的是 contains，这里必须对齐：
         // 大小写不敏感的包含匹配。
-        let wanted_lc = wanted.to_lowercase();
+        let wanted_key = Self::gpu_model_match_key(&wanted);
         // ## 列实例失败绝不能静默跳过（实测 dep-1a1c213635a000）
         //
         // 厂商限流（[226619] 接口调用过于频繁）时 driver.list() 返回 Err。
@@ -809,7 +819,7 @@ impl CloudOrchestrator {
                     .as_deref()
                     .map(|want| instance.spec.image.eq_ignore_ascii_case(want))
                     .unwrap_or(true);
-                let gpu_ok = model.to_lowercase().contains(&wanted_lc)
+                let gpu_ok = Self::gpu_model_match_key(&model).contains(&wanted_key)
                     && matches!(
                         instance.state,
                         InstanceState::Created
@@ -898,3 +908,16 @@ impl CloudOrchestrator {
 /// deploy 引导用户名（2026-11-17 用户裁决）：mangosteen 所有远端操作
 /// 一律通过 deploy 用户密钥认证；root 仅在部署引导时用密码登录一次。
 const DEPLOY_USER: &str = "deploy";
+
+#[cfg(test)]
+mod gpu_reuse_tests {
+    use super::CloudOrchestrator;
+
+    #[test]
+    fn gpu_model_match_key_ignores_separator_differences() {
+        let key = CloudOrchestrator::gpu_model_match_key;
+        assert!(key("RTX 4090-48G").contains(&key("4090_48G")));
+        assert!(key("RTX 3080TI").contains(&key("3080TI")));
+        assert!(key("RTX 3090").contains(&key("RTX3090")));
+    }
+}

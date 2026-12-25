@@ -42,21 +42,21 @@ use mangosteen_core::{MnError, MnResult};
 use crate::plugin::{EngineBuildContext, EngineDownloadParams, EnginePlugin, EngineRegistration};
 use crate::remote::{self, SshTarget};
 
-/// vLLM 最低版本要求（Day-0 支持 Qwen4）。
-/// 2026-12 实测 PyPI 现状：最新 0.31.0（0.32+ 要求 Python≥3.11，
-/// 系统镜像多为 3.10），`>=0.35.0` 这样的版本号**不存在**——写高了
-/// 会导致 pip 「No matching distribution found」秒败（2080 节点实测）。
-/// 安装要求串用该常量，pip 自动解析当前 Python 可装的最高版本。
+/// vLLM 最低版本要求（常规模型；Qwen4 MoE 由模板 `vllm_requirement` 抬高）。
+/// 2026-12 实测：PyPI 稳定源最高 0.35.0，镜像系统 Python 多为 3.10，
+/// 故默认基线保持 0.31.0；需要 0.36.0+ / nightly 的模型走独立 Python 3.12 venv。
 const VLLM_MIN_VERSION: &str = "0.31.0";
 
 /// 默认 Python 包安装源（清华镜像，国内节点直连 PyPI 慢）。
 const PIP_INDEX_URL: &str = "https://pypi.tuna.tsinghua.edu.cn/simple";
 
-/// 探测 / 安装 / 启动共用的 PATH 前缀：优先 uv venv 内的 vllm，其次 ~/.local/bin。
+/// 探测 / 安装 / 启动共用的 PATH 前缀：优先 Python 3.12 venv（nightly wheel
+/// 仅提供 cp311-abi3，系统 Python 3.10 无法安装），其次系统 Python 的 venv，
+/// 最后 ~/.local/bin。未安装的 venv 目录在 PATH 中无副作用。
 const VLLM_PATH_EXPORT: &str =
-    "export PATH=\"$HOME/.local/share/mangosteen/vllm-venv/bin:$HOME/.local/bin:$PATH\"";
+    "export PATH=\"$HOME/.local/share/mangosteen/vllm-venv312/bin:$HOME/.local/share/mangosteen/vllm-venv/bin:$HOME/.local/bin:$PATH\"";
 
-/// 统一 uv 引导：专属镜像 compshareImage-1t4y5aeosple 已预装 uv，秒过；
+/// 常规版本 uv 引导：专属镜像 compshareImage-1t4y5aeosple 已预装 uv，秒过；
 /// 其它镜像经官方脚本安装 uv（几 MB），全程不调用 pip 下载依赖。
 /// 刻意保持单行、无尾换行，便于与其它 `; \` 拼接的脚本片段组合。
 const UV_VENV_BOOTSTRAP: &str =
@@ -68,6 +68,36 @@ const UV_VENV_BOOTSTRAP: &str =
      VLLM_VENV=\"$HOME/.local/share/mangosteen/vllm-venv\"; \
      if [ ! -x \"$VLLM_VENV/bin/python\" ]; then \
        uv venv --system-site-packages \"$VLLM_VENV\" --python \"$(command -v python3)\"; \
+     fi";
+
+/// 预发布/nightly 版本 uv 引导：vLLM 0.36.0rc1.dev* 的 wheel 仅带
+/// `cp311-abi3` 标签，系统 Python 3.10 无法解析（4090-48G 节点实测）。
+/// 优先复用镜像自带 `python3.12`/`python3.11`（要求带 `Python.h` 以满足
+/// Triton/torch.compile JIT），并以 `--system-site-packages` 复用镜像预装
+/// 依赖；镜像未提供时才由 uv 下载 CPython 3.12（无需 root/apt，~30 MB）。
+const UV_VENV_BOOTSTRAP_PY312: &str =
+    "export PATH=\"$HOME/.local/share/mangosteen/vllm-venv312/bin:$HOME/.local/share/mangosteen/vllm-venv/bin:$HOME/.local/bin:$PATH\"; \
+     if ! command -v uv >/dev/null 2>&1; then \
+       curl -LsSf https://astral.sh/uv/install.sh | sh; \
+       export PATH=\"$HOME/.local/bin:$PATH\"; \
+     fi; \
+     VLLM_VENV=\"$HOME/.local/share/mangosteen/vllm-venv312\"; \
+     if [ ! -x \"$VLLM_VENV/bin/python\" ]; then \
+       PY=\"\"; \
+       for c in python3.12 python3.11; do \
+         if p=\"$(command -v \"$c\" 2>/dev/null)\" && [ -n \"$p\" ]; then \
+           inc=\"$(\"$p\" -c 'import sysconfig; print(sysconfig.get_paths().get(\"include\",\"\"))' 2>/dev/null)\"; \
+           if [ -f \"$inc/Python.h\" ]; then PY=\"$p\"; break; fi; \
+         fi; \
+       done; \
+       if [ -z \"$PY\" ]; then \
+         echo '[vllm] 镜像未提供可用的 Python 3.11+/头文件，由 uv 下载 CPython 3.12'; \
+         uv python install 3.12; \
+         PY=3.12; \
+       else \
+         echo \"[vllm] 复用镜像自带解释器 $PY\"; \
+       fi; \
+       uv venv --system-site-packages \"$VLLM_VENV\" --python \"$PY\"; \
      fi";
 
 /// 确保远端有 CPython 开发头文件（`Python.h`）。
@@ -373,7 +403,7 @@ impl EnginePlugin for VllmEngine {
             }
             None => format!("vllm>={min_version}"),
         };
-        let script = vllm_install_script(&requirement);
+        let script = vllm_install_script(&requirement, needs_nightly);
         let install = remote::ssh_exec(target, &script, 1800)?;
         let bin = install
             .trim()
@@ -706,24 +736,26 @@ fn vllm_model_download_script(repo: &str, model_dir: &str) -> String {
 
 /// 生成远端 vLLM 安装/升级脚本（全程 uv，不再调用 pip）。
 ///
-/// * 专属镜像 `compshareImage-1t4y5aeosple` 已预装 uv；
-///   `uv venv --system-site-packages` 复用系统已装依赖与 uv 缓存，
-///   `uv pip install --upgrade-package vllm` 只更新 vLLM 本体；
+/// * `py312 = true`（nightly / 预发布要求）时用 uv 管理的 CPython 3.12 建
+///   独立 venv（`vllm-venv312`），因 0.36 nightly wheel 仅带 cp311-abi3；
+///   常规要求仍用系统 Python + `--system-site-packages`，零影响其它模型；
 /// * uv 缺失时经官方脚本安装（几 MB，不经过 pip）；
 /// * 去掉 `--quiet`，保留安装进度；末行固定 `VLLM_BIN=<path>`。
-fn vllm_install_script(requirement: &str) -> String {
+fn vllm_install_script(requirement: &str, py312: bool) -> String {
     // 预发布要求（如 `vllm>=0.36.0.dev0`）来自官方 nightly 索引，
     // PyPI 稳定源尚无 Qwen4 MoE 支持；叠加额外索引并放行 prerelease。
-    let nightly_extra = if requirement.contains(".dev")
-        || requirement.contains("rc")
-        || requirement.contains("nightly")
-    {
+    let nightly_extra = if py312 {
         " --extra-index-url https://wheels.vllm.ai/nightly --prerelease allow"
     } else {
         ""
     };
+    let bootstrap = if py312 {
+        UV_VENV_BOOTSTRAP_PY312
+    } else {
+        UV_VENV_BOOTSTRAP
+    };
     format!(
-        "{UV_VENV_BOOTSTRAP}\n\
+        "{bootstrap}\n\
          if ! command -v uv >/dev/null 2>&1; then \
            echo 'VLLM_BIN='; exit 0; \
          fi; \
@@ -738,7 +770,7 @@ fn vllm_install_script(requirement: &str) -> String {
         requirement = requirement,
         nightly_extra = nightly_extra,
         PIP_INDEX_URL = PIP_INDEX_URL,
-        UV_VENV_BOOTSTRAP = UV_VENV_BOOTSTRAP
+        bootstrap = bootstrap
     )
 }
 
@@ -1028,7 +1060,7 @@ mod tests {
     /// vLLM 安装脚本：全程 uv（无 pip）、仅升级 vLLM 本体、明确成功标记。
     #[test]
     fn vllm_install_script_uses_uv_without_reinstalling_deps() {
-        let script = vllm_install_script("vllm>=0.31.0");
+        let script = vllm_install_script("vllm>=0.31.0", false);
         assert!(script.contains("uv pip install"), "应使用 uv 安装");
         assert!(
             script.contains("--upgrade-package vllm"),
@@ -1095,9 +1127,14 @@ mod tests {
     /// Qwen4 MoE 需 nightly wheel：安装脚本必须附加官方 nightly 索引并放行预发布。
     #[test]
     fn vllm_install_script_nightly_for_prerelease() {
-        let script = vllm_install_script("vllm>=0.36.0.dev0");
+        let script = vllm_install_script("vllm>=0.36.0.dev0", true);
         assert!(script.contains("https://wheels.vllm.ai/nightly"));
         assert!(script.contains("--prerelease allow"));
+        assert!(script.contains("for c in python3.12 python3.11"));
+        assert!(script.contains("Python.h"));
+        assert!(script.contains("uv python install 3.12"));
+        assert!(script.contains("vllm-venv312"));
+        assert!(script.contains("uv venv --system-site-packages"));
         assert!(script.contains("uv pip install"));
         assert!(!script.contains("python3 -m pip"));
         let out = std::process::Command::new("bash")
@@ -1106,8 +1143,10 @@ mod tests {
             .expect("bash -n 可执行");
         assert!(out.status.success(), "脚本语法错误");
 
-        let stable = vllm_install_script("vllm>=0.31.0");
+        let stable = vllm_install_script("vllm>=0.31.0", false);
         assert!(!stable.contains("wheels.vllm.ai/nightly"));
+        assert!(!stable.contains("uv python install 3.12"));
+        assert!(stable.contains("uv venv --system-site-packages"));
     }
 
     /// 预发布版本号含 rc/dev 段，不能被版本行识别漏掉，也不能误判低于 0.36.0.dev0。
