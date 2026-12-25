@@ -53,6 +53,11 @@ const ALLOWED: &[&str] = &[
     "template",
     // 模型别名（自定义 API 调用时使用的模型名称）
     "alias",
+    // MiniMax-H3 ComfyUI 复刻验收参数（覆盖模板正文，零结构体改动透传）
+    "duration",
+    "accept",
+    // 云端系统镜像覆写（优先于模板 image_id，与配置文档四层优先级一致）
+    "image",
 ];
 
 /// 轮询间隔（秒）。
@@ -110,14 +115,30 @@ fn print_deploy_help() {
         w = 22
     );
     println!(
+        "  {:<w$}  指定云端系统镜像（优先于模板 image_id）",
+        "--image <镜像ID>",
+        w = 22
+    );
+    println!(
         "  {:<w$}  部署后轮询查看进度（每 5 秒刷新）",
         "--watch",
         w = 22
     );
     println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
+    println!(
+        "  {:<w$}  MiniMax-H3 验收时长（5 / 10 / 15 秒）",
+        "--duration <秒>",
+        w = 22
+    );
+    println!(
+        "  {:<w$}  MiniMax-H3 部署后执行 7 工作流全量出片验收",
+        "--accept",
+        w = 22
+    );
     println!();
     println!("{}", output::bold("示例"));
+    println!("  mangosteen deploy minimax-h3 --gpu-model RTX3090 --accept --duration 5 --watch");
     println!("  mangosteen deploy qwen2.5-0.5b --gpu-model V100S --watch");
     println!("  mangosteen deploy qwen3.8-27b --context 16384");
     println!("  mangosteen deploy qwen2.5-0.5b --device dev-001 --template default");
@@ -210,7 +231,7 @@ fn execute(args: Args) -> MnResult<i32> {
         .get(&model_key)
         .and_then(|wl| wl.templates.get(&slot))
         .cloned();
-    let (template_source, template_text) = match cfg_text {
+    let (template_source, mut template_text) = match cfg_text {
         Some(t) => ("设置页配置", t),
         None => match mangosteen_models::builtin_default_template(&model_key) {
             Some(t) if slot == "default" => ("内置默认", t.to_string()),
@@ -242,6 +263,32 @@ fn execute(args: Args) -> MnResult<i32> {
             }
         },
     };
+    // 镜像覆写：CLI --image > 模板 image_id。仅当模板正文存在 `image_id:`
+    // 标量时替换，避免给不含该字段的模板凭空注入镜像约束。
+    if let Some(image) = args.get("image") {
+        let image = image.trim();
+        if image.is_empty() {
+            return Err(MnError::bad_request("--image 不能为空"));
+        }
+        if template_text.contains("image_id:") {
+            template_text = set_template_scalar(&template_text, "image_id", image);
+        }
+    }
+    // MiniMax-H3 验收参数：直接覆盖模板正文标量，随现有 config_template_text
+    // 透传网关（DeploymentRequest / CloudPlan / EnginePlugin trait 零改动）。
+    if template_text.contains("h3_duration:") {
+        if let Some(d) = args.get_num::<u32>("duration")? {
+            if !(5..=15).contains(&d) || d % 5 != 0 {
+                return Err(MnError::bad_request(
+                    "--duration 仅支持 5 / 10 / 15 秒（MiniMax-H3 验收时长）",
+                ));
+            }
+            template_text = set_template_scalar(&template_text, "h3_duration", &d.to_string());
+        }
+        if args.has("accept") {
+            template_text = set_template_scalar(&template_text, "h3_accept", "true");
+        }
+    }
     req.config_template = Some(slot.clone());
     req.config_template_text = Some(template_text.clone());
     // 模板 schema 按 UI 下拉框的模型 id（如 qwen2.5-0.5b）注册；
@@ -285,6 +332,11 @@ fn execute(args: Args) -> MnResult<i32> {
                 "查看状态：mangosteen status；推理入口：http://127.0.0.1:{}/v1",
                 gw.config().gateway.port
             ));
+            if let Ok(Some(rec)) = gw.get_deployment(&id) {
+                if let Some(url) = comfyui_local_access_url(&rec.plan) {
+                    output::print_info(&format!("ComfyUI 本地访问：{url}"));
+                }
+            }
             return Ok(0);
         }
         for id in &same_model {
@@ -492,8 +544,7 @@ fn ensure_gateway_running(gw: &mangosteen_gateway::Gateway, deploy_id: &str) -> 
 
     // 网关已运行：通知它为刚部署完成的记录重建并持有隧道
     if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok() {
-        notify_gateway_restore_tunnel(port, deploy_id);
-        return Ok(());
+        return notify_gateway_restore_tunnel(port, deploy_id);
     }
 
     // 网关未运行，启动后台网关（启动时会恢复全部 ready 部署的隧道）
@@ -541,9 +592,12 @@ fn ensure_gateway_running(gw: &mangosteen_gateway::Gateway, deploy_id: &str) -> 
 
 /// 调用网关 HTTP 端点，让网关为指定部署重建并持有 SSH 隧道。
 ///
-/// 失败只打警告不中断：隧道最终也可以通过 `./mangosteen ui restart`
-/// 手动恢复，不应让一个辅助动作影响部署成功的结果展示。
-fn notify_gateway_restore_tunnel(port: u16, deploy_id: &str) {
+/// 部署流程的最后一环：远端引擎就绪后，CLI 通知常驻网关接管本地端口映射，
+/// 这样 CLI 退出后 `http://127.0.0.1:<local_port>/` 依然可用。
+/// 必须严格检查响应状态——历史上这里把 502 也当成成功，导致 ComfyUI
+/// 部署显示「隧道已交由网关节扭持有」而本地端口实际无人监听。
+/// 失败只返回错误由上层打警告，不中断已经完成的部署结果展示。
+fn notify_gateway_restore_tunnel(port: u16, deploy_id: &str) -> MnResult<()> {
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::time::Duration;
@@ -554,10 +608,10 @@ fn notify_gateway_restore_tunnel(port: u16, deploy_id: &str) {
             .expect("valid socket addr"),
         Duration::from_secs(5),
     ) else {
-        output::print_warning(
-            "网关连接失败，隧道可能未保持，可执行 `./mangosteen ui restart` 恢复",
-        );
-        return;
+        return Err(MnError::Network {
+            stage: "连接网关以建立本地端口映射".to_string(),
+            reason: "网关连接失败，可执行 `mangosteen ui restart` 恢复隧道".to_string(),
+        });
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -589,16 +643,101 @@ fn notify_gateway_restore_tunnel(port: u16, deploy_id: &str) {
         body.len(),
         body
     );
-    if stream.write_all(req.as_bytes()).is_err() {
-        output::print_warning("通知网关失败，可执行 `./mangosteen ui restart` 恢复隧道");
-        return;
-    }
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| MnError::Network {
+            stage: "通知网关建立本地端口映射".to_string(),
+            reason: format!("{e}；可执行 `mangosteen ui restart` 恢复隧道"),
+        })?;
     let mut resp = String::new();
     let _ = stream.read_to_string(&mut resp);
-    if resp.contains(" 200 ") || resp.contains(" 502 ") {
-        // 端点已响应（502 时隧道建立失败，下一轮探测会重试）
+    match parse_http_status_line(&resp) {
+        Some(code) if (200..300).contains(&code) => {
+            output::print_success("隧道已交由网关节扭持有（CLI 退出后依然有效）");
+            Ok(())
+        }
+        Some(code) => {
+            let reason = extract_http_error_message(&resp);
+            let hint = if reason.contains("unknown variant") || reason.contains("JSON 解析失败")
+            {
+                "常驻网关仍是旧版本，请执行 `mangosteen ui restart` 后重试"
+            } else {
+                "请执行 `mangosteen ui restart` 恢复隧道"
+            };
+            Err(MnError::Network {
+                stage: format!("网关恢复本地端口映射失败（HTTP {code}）"),
+                reason: format!("{reason}；{hint}"),
+            })
+        }
+        None => Err(MnError::Network {
+            stage: "网关恢复本地端口映射失败".to_string(),
+            reason: format!(
+                "未能解析 HTTP 响应（{}）；可执行 `mangosteen ui restart` 恢复隧道",
+                if resp.is_empty() {
+                    "空响应".to_string()
+                } else {
+                    resp.chars().take(120).collect()
+                }
+            ),
+        }),
     }
-    output::print_success("隧道已交由网关节扭持有（CLI 退出后依然有效）");
+}
+
+/// 解析 HTTP 响应首行的状态码。
+fn parse_http_status_line(resp: &str) -> Option<u16> {
+    let mut parts = resp.lines().next()?.split_whitespace();
+    if !parts.next()?.starts_with("HTTP/") {
+        return None;
+    }
+    parts.next()?.parse::<u16>().ok()
+}
+
+/// 从网关响应体提取可读错误（JSON `error.message` / `message` / 原始正文）。
+fn extract_http_error_message(resp: &str) -> String {
+    if let Some((_, body)) = resp.split_once("\r\n\r\n") {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+            for key in ["error", "message"] {
+                if let Some(msg) = v.get(key) {
+                    let text = msg
+                        .get("message")
+                        .or(Some(msg))
+                        .and_then(|m| m.as_str())
+                        .map(str::to_string);
+                    if let Some(text) = text {
+                        if !text.trim().is_empty() {
+                            return text;
+                        }
+                    }
+                }
+            }
+        }
+        let clean = body.trim();
+        if !clean.is_empty() {
+            return clean.chars().take(200).collect();
+        }
+    }
+    "无响应体".to_string()
+}
+
+/// ComfyUI 引擎的本地 Web UI 访问地址（部署成功后的端口映射入口）。
+///
+/// 与其余推理引擎的「OpenAI 入口」不同，ComfyUI 的端口映射直接提供
+/// Web UI 与 `/system_stats`、`/prompt` 等原生 API，因此展示台账中
+/// 由网关持有的本地映射端口，而不是网关的 `/v1` 转发端口。
+fn comfyui_local_access_url(plan: &mangosteen_core::plan::DeploymentPlan) -> Option<String> {
+    let engine = plan.cloud.as_ref()?.engine.engine;
+    comfyui_local_web_ui_url(engine, plan.local_access_port())
+}
+
+/// 纯函数形式，便于单测覆盖引擎与端口映射口径。
+fn comfyui_local_web_ui_url(
+    engine: mangosteen_core::engine_catalog::EngineId,
+    local_port: Option<u16>,
+) -> Option<String> {
+    if engine != mangosteen_core::config::InferenceEngine::ComfyUI {
+        return None;
+    }
+    local_port.map(|port| format!("http://127.0.0.1:{port}/"))
 }
 
 /// 打印带颜色的图标。
@@ -677,6 +816,10 @@ fn print_deploy_result_full(
         ("资源占用".into(), plan.assessment.requirement.describe()),
     ]);
 
+    if let Some(url) = comfyui_local_access_url(plan) {
+        output::print_info(&format!("ComfyUI 本地访问：{url}"));
+    }
+
     if !plan.fallback_trail.is_empty() {
         println!();
         output::print_warning(&format!(
@@ -731,6 +874,10 @@ fn print_deploy_result(
     ]);
 
     // 降级轨迹：非空时必须显眼展示（用户需要知道为什么没用本地）
+    if let Some(url) = comfyui_local_access_url(plan) {
+        output::print_info(&format!("ComfyUI 本地访问：{url}"));
+    }
+
     if !plan.fallback_trail.is_empty() {
         println!();
         output::print_warning(&format!(
@@ -844,6 +991,29 @@ fn base_model_name(name: &str) -> String {
         .to_string()
 }
 
+/// 替换模板正文中的顶层标量字段（仅改指定 key 的首个匹配行）。
+fn set_template_scalar(text: &str, key: &str, value: &str) -> String {
+    let prefix = format!("{key}:");
+    let mut replaced = false;
+    let mut out = String::with_capacity(text.len() + 16);
+    for line in text.lines() {
+        if !replaced && line.trim_start().starts_with(&prefix) {
+            out.push_str(key);
+            out.push_str(": ");
+            out.push_str(value);
+            replaced = true;
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    if replaced {
+        out
+    } else {
+        text.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -867,6 +1037,116 @@ mod tests {
         .unwrap();
         let e = execute(args).unwrap_err();
         assert!(e.to_string().contains("--bogus"), "got {e}");
+    }
+
+    #[test]
+    fn h3_cli_duration_and_accept_are_allowed() {
+        let args = crate::cli::parse_args(&[
+            "deploy".to_string(),
+            "minimax-h3".to_string(),
+            "--gpu-model".to_string(),
+            "RTX3090".to_string(),
+            "--accept".to_string(),
+            "--duration".to_string(),
+            "15".to_string(),
+            "--watch".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(args.get("duration"), Some("15"));
+        assert!(args.has("accept"));
+        assert_eq!(args.get("gpu-model"), Some("RTX3090"));
+        assert!(args.has("watch"));
+    }
+
+    #[test]
+    fn set_template_scalar_overrides_only_target_key() {
+        let text = "model_id: minimax-h3\nh3_duration: 5\nh3_accept: false\n";
+        let out = set_template_scalar(text, "h3_duration", "10");
+        assert!(out.contains("h3_duration: 10"));
+        assert!(out.contains("h3_accept: false"));
+        let out = set_template_scalar(&out, "h3_accept", "true");
+        assert!(out.contains("h3_accept: true"));
+        assert!(out.contains("h3_duration: 10"));
+    }
+
+    #[test]
+    fn restore_tunnel_status_line_parses_2xx_and_errors() {
+        assert_eq!(
+            parse_http_status_line("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"),
+            Some(200)
+        );
+        assert_eq!(
+            parse_http_status_line("HTTP/1.1 502 Bad Gateway\r\n\r\n"),
+            Some(502)
+        );
+        assert_eq!(parse_http_status_line(""), None);
+        assert_eq!(parse_http_status_line("garbage"), None);
+        assert_eq!(parse_http_status_line("HTTP/1.1 abc Bad"), None);
+    }
+
+    #[test]
+    fn restore_tunnel_extracts_gateway_error_message() {
+        let resp = "HTTP/1.1 502 Bad Gateway\r\n\r\n{\"error\":{\"code\":\"bad_request\",\"message\":\"恢复隧道失败：部署台账 JSON 解析失败：unknown variant `comfyui`\"}}";
+        assert!(extract_http_error_message(resp).contains("unknown variant `comfyui`"));
+        let plain = "HTTP/1.1 500 Internal Server Error\r\n\r\nboom";
+        assert_eq!(extract_http_error_message(plain), "boom");
+        assert_eq!(
+            extract_http_error_message("HTTP/1.1 502\r\n\r\n"),
+            "无响应体"
+        );
+    }
+
+    #[test]
+    fn notify_restore_tunnel_rejects_502_and_accepts_200() {
+        use std::io::{Read, Write};
+        for (status, should_succeed) in [(200u16, true), (502u16, false)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let body = if should_succeed {
+                "{\"ok\":true}".to_string()
+            } else {
+                "{\"error\":{\"message\":\"恢复隧道失败：unknown variant `comfyui`\"}}".to_string()
+            };
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 4096];
+                let _ = stream.read(&mut req);
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+            let result = notify_gateway_restore_tunnel(port, "dep-test");
+            assert_eq!(
+                result.is_ok(),
+                should_succeed,
+                "status={status}: {result:?}"
+            );
+            if !should_succeed {
+                let msg = result.unwrap_err().to_string();
+                assert!(msg.contains("502"), "got {msg}");
+                assert!(msg.contains("unknown variant"), "got {msg}");
+                assert!(msg.contains("mangosteen ui restart"), "got {msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn comfyui_local_web_ui_url_uses_ledger_port_only_for_comfyui() {
+        use mangosteen_core::config::InferenceEngine;
+        assert_eq!(
+            comfyui_local_web_ui_url(InferenceEngine::ComfyUI, Some(11437)),
+            Some("http://127.0.0.1:11437/".to_string())
+        );
+        assert_eq!(
+            comfyui_local_web_ui_url(InferenceEngine::LlamaCpp, Some(11436)),
+            None
+        );
+        assert_eq!(
+            comfyui_local_web_ui_url(InferenceEngine::ComfyUI, None),
+            None
+        );
     }
 
     #[test]

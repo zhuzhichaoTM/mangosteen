@@ -50,6 +50,67 @@
 
 > 同一模式已推广到云厂商：`ProviderRegistration` / `BUILTIN_PROVIDER_REGISTRATIONS` / `ProviderBuildContext` 与引擎一一对应；`registry.rs` 只按 `driver` 名从清单选工厂，compshare 与通用 REST 均为清单项。新增云厂商 = 实现 + 导出 `REGISTRATION` + 清单加一行，`registry.rs` 构建逻辑与上层零感知。
 
+#### 2026-12-12 强化：扩展零散弹修改（引擎 / 模型 / 媒体后端）
+
+**总原则**：扩展一种新的推理框架、一个新的大模型、一种新的媒体（图像/视频）后端，
+**核心框架（core / gateway / provider / orchestration / platform / cli）不允许出现散弹式修改**。
+每接一种能力就要在框架多处补 `match` / `if engine == X` / 函数分支，一律视为违反军规、回滚重写。
+
+**1. 引擎元数据由引擎自述，上层按 ID 查询（去枚举化）**
+
+- `mangosteen_core::engine_catalog::EngineId` 是**开放标识**（不是封闭枚举）：任何引擎
+  用 `EngineId::new("x")` 即可声明自己的 ID，新增引擎**不得**在 core 新增枚举变体。
+- 引擎的形态元数据（展示名 / 能力表 / 模型格式 / 二进制名 / 安装地址来源 / 媒体 provider /
+  远端节点依赖）由引擎在 `mangosteen-engine::descriptors` 声明 `EngineDescriptor`，
+  经 `install_catalog()` 注册进 core catalog；上层一律按 `EngineId` 从 catalog 查询。
+- **严禁**在 core / provider / orchestration / gateway / cli 写按引擎 ID 的元数据
+  `match` / `if`（`display_name` / `capabilities` / `recommended_format` / `binary_name`
+  等）。`core/src/config.rs` 的 `InferenceEngine` 只是 `EngineId` 的类型别名，不得恢复成枚举。
+- `engine_catalog::LEGACY_BOOTSTRAP` 是**冻结的兼容引导表**（供只依赖 core 的 provider
+  在引擎初始化前查询），**禁止**为新引擎往里加条目；新引擎只写自己的 descriptor。
+- **引擎标识只有一个声明点**：`descriptors.rs` 里该引擎的 `EngineDescriptor.id`。
+  `EnginePlugin::descriptor()` 返回该静态量，`engine()` / `capabilities()` 一律从它派生；
+  `EngineRegistration` 只**引用**同一 descriptor（`&'static EngineDescriptor`），
+  **严禁**再写 `fn engine() -> InferenceEngine` 或 `EngineRegistration { engine: ... }`
+  这类重复声明——三处漂移会导致「catalog 说 A、插件说 B」的隐蔽故障。
+  本次（2026-12-12）已将 llama.cpp / Strata / vLLM / ComfyUI 四个插件统一收敛，见守护测试
+  `c3_engine_id_has_single_source_of_truth`。
+
+**2. 新增引擎的标准动作（框架零改动）**
+
+1. 新建 `crates/engine/src/<engine>.rs` 实现 `EnginePlugin`，导出 `REGISTRATION`；
+2. 在 `crates/engine/src/descriptors.rs` 加一条 `EngineDescriptor`（引擎自述元数据）；
+3. 在 `crates/engine/src/lib.rs` 的 `mod` 段、`BUILTIN_REGISTRATIONS`、
+   `BUILTIN_DESCRIPTORS` 三处各加一行。
+
+模型扩展仍遵循 `mangosteen-models` crate 的既有约定（新增模板文件 + schema，
+框架零改动）。以上三处均在 `mangosteen-engine` crate 内部，属预期扩展点。
+
+**3. 媒体生成（图像 / 视频）平台化，不锁定任何后端**
+
+- `/v1/videos/*`、`/v1/images/*` 是**平台能力**：网关 handler / 路由只处理通用请求、
+  provider 选择、任务登记与响应归一化，**严禁**出现具体后端名（如 ComfyUI 的
+  `/prompt` / `/history` / `/view`、工作流 JSON、权重文件名）。
+- 后端差异收敛在 `mangosteen-gateway::media::provider::MediaProvider` 实现内；
+  后端选择由 `Config.media` 配置驱动（默认 provider + 按模型的 `model_bindings`），
+  引擎 descriptor 的 `media_provider` 声明该引擎的媒体能力归属、供配置绑定与
+  能力发现使用；新增后端 = 新增 provider 文件 + `BUILTIN_MEDIA_PROVIDERS` 清单一行
+  + 配置引用，网关框架零改动。
+- 任务查询 / 下载必须经 `media::job_store` 的不透明 `job_id` 精确还原
+  `provider + model + 上游地址`，**禁止**用 `backend_for_model(None)` 猜后端（多模型/多
+  provider 时会串台）。
+
+**检查方式（新增）**
+
+- `core` / `provider` / `orchestration` / `gateway` / `cli` 生产源码不得出现
+  `match <engine>` / `if engine ==` 形式的元数据分支；`InferenceEngine` 不得恢复成 enum
+- `engine_catalog::LEGACY_BOOTSTRAP` 条目数冻结（只含 7 个历史引擎），新引擎不得写入
+- 媒体 handler（`gateway/src/http/handlers/media.rs`）与 router 不得出现 ComfyUI 字面量；
+  ComfyUI 专属知识只能在 `media/providers/comfyui.rs` 与 `comfyui_proxy.rs`
+- 数据驱动守护：catalog 全量 descriptor 的 ID 唯一、媒体 provider 清单 ID 唯一；
+  每个 `EnginePlugin` 必须实现 `descriptor()` 且不得手写 `fn engine()`，
+  `EngineRegistration` 不得声明 `engine:` 字段
+
 **案例（2026-12-07）**
 
 qwen4 的四类差异均下沉插件：下载所有权（`model_provisioning` → `EngineManaged`）、旧布局清理（`prepare_engine_managed_model`）、就绪轮询切片/文案（`health_poll_slice_secs` / `health_poll_hint`），编排层删除全部 `is_qwen4_family` 调用。
@@ -277,6 +338,6 @@ ARCH-REVIEW §3.7 识别 8 个巨型文件（生产代码 > 1500 行），内聚
 
 ## 附：军规维护
 
-- 新增军规需项目维护者确认，追加到本文档并注明日期与案例；军规二（2026-12-07，qwen4 适配绕过 C3 检查案例，原军规十一；2026-12-09 增加第 6 项「注册表为引擎可选性真相源」）；军规四/五/六（2026-12-08，base 与 platform 融合为单层 platform、OS 差异改回功能文件内 cfg 分支、GGUF 上移 core）；军规八/十（2026-12-09，消除「未知错误」兜底、curl 参数统一构造补齐 follow 变体）；军规十一（2026-12-09，代码规模受控：物理行数 ≤ 1500、函数入参 ≤ 5，C11/C12/C13 守护）；
+- 新增军规需项目维护者确认，追加到本文档并注明日期与案例；军规二（2026-12-07，qwen4 适配绕过 C3 检查案例，原军规十一；2026-12-09 增加第 6 项「注册表为引擎可选性真相源」；2026-12-12 强化「扩展零散弹修改」：引擎元数据自述 + 开放 EngineId + catalog 查询、媒体生成 provider 平台化不锁定 ComfyUI；同日再强化「引擎标识单一真相源」：descriptor 是唯一声明点，四引擎的 `fn engine()` / `registration.engine` 重复声明已收敛删除）；军规四/五/六（2026-12-08，base 与 platform 融合为单层 platform、OS 差异改回功能文件内 cfg 分支、GGUF 上移 core）；军规八/十（2026-12-09，消除「未知错误」兜底、curl 参数统一构造补齐 follow 变体）；军规十一（2026-12-09，代码规模受控：物理行数 ≤ 1500、函数入参 ≤ 5，C11/C12/C13 守护）；
 - 每次违规复盘后，若教训具有普适性，应沉淀为新的军规条目；
 - 本文档与 `docs/COMMANDS.md`（指令）、`docs/DESIGN.md`（设计）、`docs/REFACTOR-RESPONSIBILITY-AND-DEPENDENCY.md`（重构依据）并列，均为强制约束。

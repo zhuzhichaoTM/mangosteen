@@ -967,32 +967,36 @@ pub fn clean_model_download_artifacts(target: &SshTarget, dest: &str) -> MnResul
 pub fn ensure_node_download_dependencies(target: &SshTarget) -> MnResult<String> {
     // 第一步：先检查依赖是否已全部存在（deploy 身份即可执行）。
     // 存在则直接返回，跳过安装。
-    let check_script = "set -e; need=''; command -v curl >/dev/null 2>&1 || need=\"$need curl\"; command -v wget >/dev/null 2>&1 || need=\"$need wget\"; command -v aria2c >/dev/null 2>&1 || need=\"$need aria2\"; command -v unzip >/dev/null 2>&1 || need=\"$need unzip\"; command -v tar >/dev/null 2>&1 || need=\"$need tar\"; echo \"NEED:${need}\"";
+    // 检查用命令名，安装用包名（aria2c→aria2，其余同名）。
+    // git 是节点通用工具（源码构建 / 自定义节点安装普遍需要），精简 GPU 节点
+    // 常未预装；它与任何具体推理引擎无关，platform 不感知引擎名。
+    let check_script = "set -e; export PATH=\"$HOME/bin:$PATH\"; need=''; command -v curl >/dev/null 2>&1 || need=\"$need curl\"; command -v wget >/dev/null 2>&1 || need=\"$need wget\"; command -v aria2c >/dev/null 2>&1 || need=\"$need aria2c\"; command -v unzip >/dev/null 2>&1 || need=\"$need unzip\"; command -v tar >/dev/null 2>&1 || need=\"$need tar\"; command -v git >/dev/null 2>&1 || need=\"$need git\"; echo \"NEED:${need}\"";
     let check_out = ssh_exec(target, check_script, 60)?;
     let missing = check_out.trim().strip_prefix("NEED:").unwrap_or("").trim();
 
     if missing.is_empty() {
-        eprintln!("[node-config] 远端下载依赖全部已存在：curl wget aria2c unzip tar");
-        return Ok("curl wget aria2c unzip tar".to_string());
+        eprintln!("[node-config] 远端下载依赖全部已存在：curl wget aria2c unzip tar git");
+        return Ok("curl wget aria2c unzip tar git".to_string());
     }
 
     // 第二步：有缺失，使用 su 提权执行安装。
     // 提权策略：ssh_exec_with_sudo = su -c（root 密码经 stdin），不走 sudo。
     let install_script = format!(
-        "set -e; need='{}'; \
-         command -v curl >/dev/null 2>&1 || need=\"$need curl\"; \
-         command -v wget >/dev/null 2>&1 || need=\"$need wget\"; \
-         command -v aria2c >/dev/null 2>&1 || need=\"$need aria2\"; \
-         command -v unzip >/dev/null 2>&1 || need=\"$need unzip\"; \
-         command -v tar >/dev/null 2>&1 || need=\"$need tar\"; \
+        "set -e; need='{}'; pkgs=''; \
+         command -v curl >/dev/null 2>&1 || {{ need=\"$need curl\"; pkgs=\"$pkgs curl\"; }}; \
+         command -v wget >/dev/null 2>&1 || {{ need=\"$need wget\"; pkgs=\"$pkgs wget\"; }}; \
+         command -v aria2c >/dev/null 2>&1 || {{ need=\"$need aria2c\"; pkgs=\"$pkgs aria2\"; }}; \
+         command -v unzip >/dev/null 2>&1 || {{ need=\"$need unzip\"; pkgs=\"$pkgs unzip\"; }}; \
+         command -v tar >/dev/null 2>&1 || {{ need=\"$need tar\"; pkgs=\"$pkgs tar\"; }}; \
+         command -v git >/dev/null 2>&1 || {{ need=\"$need git\"; pkgs=\"$pkgs git\"; }}; \
          if [ -n \"$need\" ]; then \
            if command -v apt-get >/dev/null 2>&1; then \
              export DEBIAN_FRONTEND=noninteractive; \
-             apt-get update -y >/dev/null 2>&1 && apt-get install -y $need; \
+             apt-get update -y >/dev/null 2>&1 && apt-get install -y $pkgs; \
            elif command -v dnf >/dev/null 2>&1; then \
-             dnf install -y $need; \
+             dnf install -y $pkgs; \
            elif command -v yum >/dev/null 2>&1; then \
-             yum install -y $need; \
+             yum install -y $pkgs; \
            else \
              echo \"无法找到 apt-get/dnf/yum，缺少依赖:$need\" >&2; \
              exit 1; \
@@ -1004,6 +1008,7 @@ pub fn ensure_node_download_dependencies(target: &SshTarget) -> MnResult<String>
          command -v aria2c >/dev/null 2>&1 && printf ' aria2c'; \
          command -v unzip >/dev/null 2>&1 && printf ' unzip'; \
          command -v tar >/dev/null 2>&1 && printf ' tar'; \
+         command -v git >/dev/null 2>&1 && printf ' git'; \
          echo",
         missing
     );

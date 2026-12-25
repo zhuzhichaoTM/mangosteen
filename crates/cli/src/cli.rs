@@ -104,6 +104,8 @@ const BOOLEAN_FLAGS: &[&str] = &[
     // deploy 进度查看开关（--async / --interactive 已移除；
     // --local-only / --no-cpu-fallback / --require-full-gpu 随本地链路移除）
     "watch",
+    // `deploy minimax-h3 --accept`：部署后执行 7 工作流全量出片验收
+    "accept",
 ];
 
 /// 值可可选的选项：`--x <值>` 取值，裸写 `--x` 视为开关。

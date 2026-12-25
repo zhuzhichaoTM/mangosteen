@@ -34,7 +34,7 @@
 
 use std::path::PathBuf;
 
-use mangosteen_core::config::InferenceEngine;
+use mangosteen_core::engine_catalog::EngineDescriptor;
 use mangosteen_core::plan::{EngineLaunchConfig, LocalPlan};
 use mangosteen_core::privacy::redact_ip;
 use mangosteen_core::{MnError, MnResult};
@@ -286,7 +286,7 @@ fn register(ctx: &EngineBuildContext) -> Box<dyn EnginePlugin> {
 
 /// llama.cpp 引擎的静态注册入口（唯一由框架读取的符号）。
 pub static REGISTRATION: EngineRegistration = EngineRegistration {
-    engine: InferenceEngine::LlamaCpp,
+    descriptor: &crate::descriptors::LLAMA_CPP_DESCRIPTOR,
     factory: register,
 };
 
@@ -1261,8 +1261,8 @@ fn stop_script(term_all: &str, kill_all: &str, scope_check: &str, cleanup: &str)
 /// TLS 证书探测全部由本 impl 承载，`plugin.rs` 只保留 trait 定义
 /// 与注册表——新增引擎 = 新增一个 `impl EnginePlugin` + 注册表加一行。
 impl EnginePlugin for LlamaCppEngine {
-    fn engine(&self) -> InferenceEngine {
-        InferenceEngine::LlamaCpp
+    fn descriptor(&self) -> &'static EngineDescriptor {
+        &crate::descriptors::LLAMA_CPP_DESCRIPTOR
     }
 
     fn launch_config(&self, plan: &LocalPlan, bind_host: &str, port: u16) -> EngineLaunchConfig {

@@ -872,8 +872,60 @@ fn apply_gpu_profile_threads() {
 }
 
 /// 新增模板文件的契约守护：每个内置模板都必须能被 `resolve` 解析，
-/// 且 `(MODEL_ID, SLOT, DISPLAY)` 三元组完整。
-///
+/// `minimax-h3` 模板由内嵌 bundle 自管权重：不声明 model/repository，
+/// engine 分发到 ComfyUI，验收参数进入 extra_args。
+#[test]
+fn minimax_h3_template_is_engine_managed() {
+    let text = BUILTIN_TEMPLATES
+        .iter()
+        .find(|(m, s, _, _)| *m == "minimax-h3" && *s == "default")
+        .map(|(_, _, _, t)| *t)
+        .expect("内置模板必须包含 minimax-h3/default");
+    assert!(text.contains("model_provisioning: engine_managed"));
+    let spec = resolve("minimax-h3", text).unwrap();
+    assert_eq!(spec.engine.as_deref(), Some("comfyui"));
+    assert_eq!(
+        spec.parsed_engine(),
+        Some(mangosteen_core::config::InferenceEngine::ComfyUI)
+    );
+    assert_eq!(spec.download_url, "");
+    assert!(spec.aux_files.is_empty());
+    assert_eq!(spec.resource_vram_bytes, Some(25769803776));
+    // 必须使用优云智算预装 CUDA 13.2 + PyTorch 2.13 的专属镜像，
+    // 不能用缺 torch 的平台默认镜像 compshareImage-1t4xyz67cfmh。
+    assert_eq!(
+        spec.image_id.as_deref(),
+        Some("compshareImage-1t1vuerl80np")
+    );
+    assert!(spec
+        .extra_args
+        .windows(2)
+        .any(|w| w == ["--h3-duration", "5"]));
+    assert!(spec
+        .extra_args
+        .windows(2)
+        .any(|w| w == ["--comfyui-port", "8188"]));
+    assert!(!spec.extra_args.iter().any(|a| a == "--h3-accept"));
+}
+
+/// CLI `--duration 15 --accept` 覆盖模板正文后，经 schema 透传为插件参数。
+#[test]
+fn minimax_h3_cli_overrides_flow_into_extra_args() {
+    let text = BUILTIN_TEMPLATES
+        .iter()
+        .find(|(m, s, _, _)| *m == "minimax-h3" && *s == "default")
+        .map(|(_, _, _, t)| *t)
+        .expect("内置模板必须包含 minimax-h3/default")
+        .replace("h3_duration: 5", "h3_duration: 15")
+        .replace("h3_accept: false", "h3_accept: true");
+    let spec = resolve("minimax-h3", &text).unwrap();
+    assert!(spec
+        .extra_args
+        .windows(2)
+        .any(|w| w == ["--h3-duration", "15"]));
+    assert!(spec.extra_args.iter().any(|a| a == "--h3-accept"));
+}
+
 /// 这条测试是「按规则加文件即可扩展」的回归门禁——文件加进来但常量
 /// 拼错/模板正文语法错误时，编译能过但 `mangosteen deploy` 会失败。
 #[test]
@@ -888,9 +940,15 @@ fn every_builtin_template_satisfies_extension_contract() {
         );
         let spec = resolve(model, text)
             .unwrap_or_else(|e| panic!("内置模板 {model}/{slot} 无法解析：{e}"));
-        assert!(
-            !spec.download_url.is_empty(),
-            "{model}/{slot} 缺少可下载地址"
-        );
+        if text.contains("model_provisioning: engine_managed") {
+            // 引擎自管权重的模板（minimax-h3）由内嵌 bundle 供给，无 framework 下载地址
+            assert_eq!(spec.engine.as_deref(), Some("comfyui"));
+            assert!(spec.resource_vram_bytes.is_some());
+        } else {
+            assert!(
+                !spec.download_url.is_empty(),
+                "{model}/{slot} 缺少可下载地址"
+            );
+        }
     }
 }

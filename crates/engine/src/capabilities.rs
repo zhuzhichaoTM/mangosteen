@@ -17,17 +17,27 @@ use mangosteen_core::config::InferenceEngine;
 
 pub use mangosteen_core::config::{ApiKeyMode, EngineCapabilities};
 
-/// 引擎能力表（转发到 core 真相源）。
+/// 确保引擎自述已安装进 catalog（幂等）。
+/// 任何从 engine 门面查询元数据的路径都先走这里，保证拿到引擎自述而非兼容引导值。
+#[inline]
+fn ensure_catalog() {
+    crate::descriptors::install_catalog();
+}
+
+/// 引擎能力表（查引擎自述 catalog）。
 pub fn engine_capabilities(engine: InferenceEngine) -> EngineCapabilities {
+    ensure_catalog();
     engine.capabilities()
 }
 
-/// 该引擎推荐的模型格式（转发到 core 真相源）。
+/// 该引擎推荐的模型格式（查引擎自述 catalog）。
 pub fn recommended_format(engine: InferenceEngine) -> &'static str {
+    ensure_catalog();
     engine.recommended_format()
 }
 
-/// 可执行文件名（转发到 core 真相源）。
+/// 可执行文件名（查引擎自述 catalog）。
 pub fn binary_name(engine: InferenceEngine) -> &'static str {
+    ensure_catalog();
     engine.binary_name()
 }

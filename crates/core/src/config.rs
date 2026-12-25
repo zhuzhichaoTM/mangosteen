@@ -1,20 +1,8 @@
-//! 配置模型：配置驱动原则的唯一载体。
+//! 配置模型：配置驱动原则的唯一载体（基础能力层 · 配置管理）。
 //!
-//! 归属：**基础能力层 · 配置管理模块**。
-//!
-//! ## 约束
-//!
-//! 1. **服务商列表、调度策略、硬件参数全部配置化**，改配置不需要重新编译。
-//! 2. 模型字段全部用 `snake_case`，与 TOML 书写习惯一致。
-//! 3. 每个字段都提供默认值（`serde(default)`），缺失即取默认，
-//!    保证旧版配置在新版本下仍可加载（向前兼容）。
-//! 4. 密钥字段单独用 [`SecretRef`] 表达，支持「内联值 / 环境变量 / 文件」三种来源，
-//!    避免把明文密钥写进版本控制。
-//!
-//! ## 配置文件的搜索顺序
-//!
-//! 由 [`ConfigPaths`] 定义（平台差异在 `mangosteen-platform` 中收敛）。
-//! 优先级从高到低：`--config` 显式指定 → 环境变量 → 用户配置目录 → 内置默认。
+//! 约束：①服务商/调度/硬件参数全部配置化，改配置不重编译；②字段用 `snake_case`；
+//! ③每字段有 `serde(default)` 向前兼容；④密钥用 [`SecretRef`]（内联/环境变量/文件）。
+//! 配置搜索顺序由 [`ConfigPaths`] 定义：`--config` → 环境变量 → 用户目录 → 内置默认。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -276,15 +264,17 @@ impl CloudConfig {
         engine: crate::config::InferenceEngine,
         gpu_model: Option<&str>,
     ) -> Option<String> {
-        match engine {
-            crate::config::InferenceEngine::LlamaCpp => {
+        // 安装地址来源由引擎 descriptor 声明（军规二：core 不写引擎名分支）。
+        use crate::engine_catalog::{get, InstallSource};
+        match get(engine).map(|d| d.install_source) {
+            Some(InstallSource::LlamaServerWithLegacyGpu) => {
                 if gpu_model.is_some_and(crate::config::is_legacy_gpu) {
                     Some(LLAMA_SERVER_URL_LEGACY_GPU.to_string())
                 } else {
                     Some(self.llama_server_url.clone()).filter(|u| !u.trim().is_empty())
                 }
             }
-            crate::config::InferenceEngine::Strata => {
+            Some(InstallSource::StrataInstall) => {
                 let configured = self.strata_install_url.trim();
                 if configured.is_empty() {
                     Some(default_strata_install_url())
@@ -296,16 +286,14 @@ impl CloudConfig {
         }
     }
 
-    /// 引擎二进制下载地址表（key = `InferenceEngine::id()`）。
+    /// 引擎二进制下载地址表（key = `EngineId::as_str()`）。
     ///
-    /// 供 provider 的 `OrchestratorConfig` 构造。新增引擎：
-    /// 在此登记一条（key 用 `id()`，value 从对应配置字段取）。
+    /// 引擎清单来自 catalog（引擎自述注册表），新增引擎无需改动本方法。
     pub fn engine_urls(&self) -> std::collections::BTreeMap<String, String> {
-        use crate::config::InferenceEngine;
         let mut m = std::collections::BTreeMap::new();
-        for e in InferenceEngine::all() {
-            if let Some(url) = self.engine_install_url(*e) {
-                m.insert(e.id().to_string(), url);
+        for e in crate::config::InferenceEngine::all() {
+            if let Some(url) = self.engine_install_url(e) {
+                m.insert(e.as_str().to_string(), url);
             }
         }
         m
@@ -654,208 +642,18 @@ impl SchedulerConfig {
     }
 }
 
-/// 推理引擎。
+/// 推理引擎标识（开放集合）。
 ///
-/// ## 为什么现在支持多种
+/// 旧实现是封闭枚举：新增一种推理引擎，必须在本文件加枚举变体，并补齐
+/// `id` / `display_name` / `parse` / `capabilities` / `recommended_format` /
+/// `binary_name` 等一整串 `match` 分支——典型的散弹式修改（违反军规二）。
 ///
-/// 原基线是「推理引擎唯一 llama.cpp」，理由是参数语义与资源估算可以复用。
-/// 但用户的实际需求分化了：有人要 llama.cpp 的单文件 GGUF 便利，
-/// 有人已经有 vLLM / SGLang 的集群，有人要 TensorRT 的极限吞吐。
-/// 因此改为**可配置选择**，默认仍是 llama.cpp（本地优先、单文件、零依赖）。
+/// 现在 [`EngineId`] 是**开放标识**：引擎在自己的模块声明
+/// `mangosteen_core::engine_catalog::EngineDescriptor` 并注册进目录，上层
+/// 只按 ID 查询元数据。新增引擎不再需要改动本文件（core 框架零改动）。
 ///
-/// ## 诚实说明当前状态
-///
-/// 只有 `llama_cpp` 是完整实现并经过验证的。`ollama` 走它自己的
-/// 服务进程，适配中。其余三种（vLLM / SGLang / TensorRT-LLM）
-/// 需要 safetensors 或编译产物，与本项目的 GGUF 台账模型不同，
-/// 目前仅登记为「可选但未验证」——选中时部署会明确报错，
-/// 不会假装能跑。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InferenceEngine {
-    /// llama.cpp 的 `llama-server`（默认，完整支持）
-    #[default]
-    LlamaCpp,
-    /// Ollama 服务（适配中）
-    Ollama,
-    /// Strata（Niko1221/Strata）：MoE 三级存储推理运行时，
-    /// 12–24 GB 显存跑 125B 级 MoE；GGUF 格式，OpenAI 兼容 API。
-    Strata,
-    /// vLLM（未验证）
-    Vllm,
-    /// SGLang（未验证）
-    Sglang,
-    /// NVIDIA TensorRT-LLM（未验证）
-    TensorrtLlm,
-}
-
-impl InferenceEngine {
-    /// 全部可选引擎（供 UI 下拉与文档生成）。
-    pub fn all() -> &'static [InferenceEngine] {
-        &[
-            Self::LlamaCpp,
-            Self::Ollama,
-            Self::Strata,
-            Self::Vllm,
-            Self::Sglang,
-            Self::TensorrtLlm,
-        ]
-    }
-
-    /// 稳定标识（配置值 / HTTP 入参）。
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::LlamaCpp => "llama_cpp",
-            Self::Ollama => "ollama",
-            Self::Strata => "strata",
-            Self::Vllm => "vllm",
-            Self::Sglang => "sglang",
-            Self::TensorrtLlm => "tensorrt_llm",
-        }
-    }
-
-    /// 展示名。
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::LlamaCpp => "llama.cpp",
-            Self::Ollama => "Ollama",
-            Self::Strata => "Strata",
-            Self::Vllm => "vLLM",
-            Self::Sglang => "SGLang",
-            Self::TensorrtLlm => "TensorRT-LLM",
-        }
-    }
-
-    /// 从字符串解析。
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "llama_cpp" | "llamacpp" | "llama.cpp" => Some(Self::LlamaCpp),
-            "ollama" => Some(Self::Ollama),
-            "strata" => Some(Self::Strata),
-            "vllm" => Some(Self::Vllm),
-            "sglang" => Some(Self::Sglang),
-            "tensorrt_llm" | "tensorrt" | "trt" => Some(Self::TensorrtLlm),
-            _ => None,
-        }
-    }
-
-    /// 当前是否**已实现**。
-    ///
-    /// UI 据此标注状态，避免用户选了一个其实跑不起来的引擎。
-    ///
-    /// - `LlamaCpp`：完整实现（拉起 llama-server 进程）
-    /// - `Ollama`：复用已运行的守护进程（不拉进程，没在跑就报错）
-    /// - `Strata`：完整实现（远端拉起 strata launch 服务，OpenAI 兼容）
-    /// - `Vllm`：完整实现（2026-12-07：FP8 整仓库预取 + `vllm serve`，
-    ///   见 `engine/src/vllm.rs` 与 Qwen4VllmSchema）
-    /// - 其余：未适配，选中后部署会明确拒绝
-    pub fn is_supported(self) -> bool {
-        matches!(
-            self,
-            Self::LlamaCpp | Self::Ollama | Self::Strata | Self::Vllm
-        )
-    }
-
-    /// 是否复用外部常驻服务（而非本进程拉起）。
-    pub fn reuses_external_service(self) -> bool {
-        matches!(self, Self::Ollama)
-    }
-
-    /// 引擎能力表（形态差异的单一收敛点）。
-    pub fn capabilities(self) -> EngineCapabilities {
-        match self {
-            Self::LlamaCpp => EngineCapabilities {
-                health_path: "/v1/models",
-                default_port: 8080,
-                supports_tls: true,
-                api_key_mode: ApiKeyMode::File,
-                model_path_flags: &["--model", "-m", "--mmproj", "--model-draft"],
-                pid_name: "llama-server",
-                supports_model_path: true,
-            },
-            Self::Ollama => EngineCapabilities {
-                health_path: "/",
-                default_port: 11434,
-                supports_tls: false,
-                api_key_mode: ApiKeyMode::None,
-                model_path_flags: &[],
-                pid_name: "ollama",
-                supports_model_path: false,
-            },
-            Self::Strata => EngineCapabilities {
-                health_path: "/v1/models",
-                default_port: 8080,
-                supports_tls: false,
-                api_key_mode: ApiKeyMode::Env,
-                model_path_flags: &["--model"],
-                pid_name: "strata",
-                supports_model_path: false,
-            },
-            Self::Vllm => EngineCapabilities {
-                health_path: "/health",
-                default_port: 8000,
-                supports_tls: false,
-                api_key_mode: ApiKeyMode::File,
-                model_path_flags: &["--model"],
-                pid_name: "vllm",
-                supports_model_path: true,
-            },
-            Self::Sglang => EngineCapabilities {
-                health_path: "/health",
-                default_port: 30000,
-                supports_tls: true,
-                api_key_mode: ApiKeyMode::File,
-                model_path_flags: &["--model-path"],
-                pid_name: "sglang",
-                supports_model_path: true,
-            },
-            Self::TensorrtLlm => EngineCapabilities {
-                health_path: "/health",
-                default_port: 8000,
-                supports_tls: true,
-                api_key_mode: ApiKeyMode::File,
-                model_path_flags: &["--model"],
-                pid_name: "trtllm-serve",
-                supports_model_path: true,
-            },
-        }
-    }
-
-    /// 该引擎推荐的模型格式（供下载/部署时参考）。
-    pub fn recommended_format(self) -> &'static str {
-        match self {
-            Self::LlamaCpp | Self::Ollama | Self::Strata => "gguf",
-            Self::Vllm | Self::Sglang | Self::TensorrtLlm => "safetensors",
-        }
-    }
-
-    /// 可执行文件名（用于探测是否已安装）。
-    pub fn binary_name(self) -> &'static str {
-        match self {
-            Self::LlamaCpp => "llama-server",
-            Self::Ollama => "ollama",
-            Self::Strata => "strata",
-            Self::Vllm => "vllm",
-            Self::Sglang => "sglang",
-            Self::TensorrtLlm => "trtllm-serve",
-        }
-    }
-
-    /// 是否为 core 侧静态声明的「已登记插件」引擎（便利判断）。
-    ///
-    /// 与 `is_supported()` 区分：`is_supported` 表示「声明支持」（含 Ollama
-    /// 外部服务模式），`is_registered` 表示有对应插件实现。
-    ///
-    /// **注意：真相源是 engine crate 的 `BUILTIN_REGISTRATIONS` 注册表。**
-    /// 本方法只是 core 侧无需依赖 engine 时用的静态清单，供日志/校验等场景
-    /// 快速判断。设置页等涉及「可部署性」的判定必须走
-    /// `mangosteen_engine::plugin_for_name(name).is_some()`（军规二第 6 项，
-    /// 守护 `c3_settings_engine_availability_uses_registry`）。新增/删除插件时
-    /// 必须同步此清单与注册表。
-    pub fn is_registered(self) -> bool {
-        matches!(self, Self::LlamaCpp | Self::Strata | Self::Vllm)
-    }
-}
+/// `InferenceEngine` 保留为类型别名，维持上层既有代码的写法兼容。
+pub use crate::engine_catalog::EngineId as InferenceEngine;
 
 /// 引擎密钥注入方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -871,11 +669,31 @@ pub enum ApiKeyMode {
 pub struct EngineCapabilities {
     pub health_path: &'static str,
     pub default_port: u16,
+    /// 引擎在远端必须独占的固定监听端口（None = 由调度层动态分配）。
+    /// ComfyUI 复刻包、作者工作流与平台开机自启均固定 8188。
+    pub fixed_port: Option<u16>,
     pub supports_tls: bool,
     pub api_key_mode: ApiKeyMode,
     pub model_path_flags: &'static [&'static str],
     pub pid_name: &'static str,
     pub supports_model_path: bool,
+}
+
+impl EngineCapabilities {
+    /// 保守默认能力：仅供未注册引擎 / 早期查询兜底，不代表任何具体引擎。
+    /// 真实引擎的能力一律由各自的 `EngineDescriptor` 提供。
+    pub const fn conservative_default() -> Self {
+        Self {
+            health_path: "/v1/models",
+            default_port: 8080,
+            fixed_port: None,
+            supports_tls: false,
+            api_key_mode: ApiKeyMode::None,
+            model_path_flags: &[],
+            pid_name: "",
+            supports_model_path: false,
+        }
+    }
 }
 
 /// 本地部署默认参数。
@@ -1234,6 +1052,53 @@ pub struct Config {
     /// 多模型远端推理服务；网关按 model_id 建立独立隧道并路由。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_inferences: Vec<RemoteInference>,
+    /// 平台化媒体生成（图像 / 视频）路由配置。
+    #[serde(default, skip_serializing_if = "is_default_value")]
+    pub media: MediaConfig,
+}
+
+/// 平台化媒体生成配置（不锁定任何具体后端）。
+///
+/// `provider` 是默认 provider id；`model_bindings` 允许按模型名（子串匹配）
+/// 覆盖，实现「同一网关并存多个视频后端」。新增后端只需实现 provider 并在
+/// 配置里引用，网关框架零改动。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaConfig {
+    /// 默认媒体 provider id。
+    #[serde(default = "default_media_provider")]
+    pub provider: String,
+    /// 模型名 → provider id 绑定（子串匹配， specificity 由键长度决定）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_bindings: BTreeMap<String, String>,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            provider: default_media_provider(),
+            model_bindings: BTreeMap::new(),
+        }
+    }
+}
+
+fn default_media_provider() -> String {
+    "comfyui".to_string()
+}
+
+impl MediaConfig {
+    /// 按模型名解析 provider id：最长匹配绑定优先，否则用默认值。
+    pub fn provider_for_model(&self, model: Option<&str>) -> &str {
+        let Some(model) = model else {
+            return &self.provider;
+        };
+        let lower = model.to_ascii_lowercase();
+        self.model_bindings
+            .iter()
+            .filter(|(pattern, _)| lower.contains(&pattern.to_ascii_lowercase()))
+            .max_by_key(|(pattern, _)| pattern.len())
+            .map(|(_, provider)| provider.as_str())
+            .unwrap_or(&self.provider)
+    }
 }
 
 /// 远端已启动推理服务的 SSH 隧道配置。
@@ -1432,6 +1297,7 @@ impl Config {
             remote_devices: Vec::new(),
             remote_inference: None,
             remote_inferences: Vec::new(),
+            media: MediaConfig::default(),
         }
     }
 }

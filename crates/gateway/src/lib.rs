@@ -32,8 +32,11 @@
 //!
 //! 这三条由 `tests/layering.rs` 与 `scheduler::tests` 里的不变量测试共同守护。
 
+pub mod comfyui_proxy;
 pub mod gateway;
 pub mod http;
+/// 平台化媒体生成（图像 / 视频）：provider 抽象 + 任务台账 + 后端实现。
+pub mod media;
 
 /// Anthropic (Claude) 兼容协议数据结构。
 pub mod anthropic;

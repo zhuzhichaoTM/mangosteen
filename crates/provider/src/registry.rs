@@ -333,6 +333,7 @@ mod tests {
             model_whitelist: BTreeMap::new(),
             remote_inference: None,
             remote_inferences: Vec::new(),
+            media: Default::default(),
         }
     }
 

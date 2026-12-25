@@ -32,7 +32,9 @@
 //! 「下到哪里」与「启动读哪里」始终是同一路径。返回 `Ok(Some(path))`
 //! 短路编排层默认 manifest 下载流程。
 
+#[cfg(test)]
 use mangosteen_core::config::InferenceEngine;
+use mangosteen_core::engine_catalog::EngineDescriptor;
 use mangosteen_core::plan::{EngineLaunchConfig, LocalPlan};
 use mangosteen_core::privacy::{redact_ip, redact_node};
 use mangosteen_core::{MnError, MnResult};
@@ -138,7 +140,7 @@ fn register(_ctx: &EngineBuildContext) -> Box<dyn EnginePlugin> {
 
 /// vLLM 引擎的静态注册入口（唯一由框架读取的符号）。
 pub static REGISTRATION: EngineRegistration = EngineRegistration {
-    engine: InferenceEngine::Vllm,
+    descriptor: &crate::descriptors::VLLM_DESCRIPTOR,
     factory: register,
 };
 
@@ -222,8 +224,8 @@ impl VllmEngine {
 }
 
 impl EnginePlugin for VllmEngine {
-    fn engine(&self) -> InferenceEngine {
-        InferenceEngine::Vllm
+    fn descriptor(&self) -> &'static EngineDescriptor {
+        &crate::descriptors::VLLM_DESCRIPTOR
     }
 
     fn launch_config(&self, plan: &LocalPlan, bind_host: &str, port: u16) -> EngineLaunchConfig {

@@ -33,7 +33,9 @@
 //! 未命中则由它自行下载（此时下载阶段已把网络与磁盘准备好）。
 
 use crate::capabilities::ApiKeyMode;
+#[cfg(test)]
 use mangosteen_core::config::InferenceEngine;
+use mangosteen_core::engine_catalog::EngineDescriptor;
 use mangosteen_core::plan::{EngineLaunchConfig, LocalPlan};
 use mangosteen_core::privacy::{redact_ip, redact_node};
 use mangosteen_core::{MnError, MnResult};
@@ -66,7 +68,7 @@ fn register(_ctx: &EngineBuildContext) -> Box<dyn EnginePlugin> {
 
 /// Strata 引擎的静态注册入口（唯一由框架读取的符号）。
 pub static REGISTRATION: EngineRegistration = EngineRegistration {
-    engine: InferenceEngine::Strata,
+    descriptor: &crate::descriptors::STRATA_DESCRIPTOR,
     factory: register,
 };
 
@@ -130,8 +132,8 @@ impl StrataEngine {
 const DEFAULT_FAMILY: &str = "qwen";
 
 impl EnginePlugin for StrataEngine {
-    fn engine(&self) -> InferenceEngine {
-        InferenceEngine::Strata
+    fn descriptor(&self) -> &'static EngineDescriptor {
+        &crate::descriptors::STRATA_DESCRIPTOR
     }
 
     fn launch_config(&self, plan: &LocalPlan, bind_host: &str, port: u16) -> EngineLaunchConfig {

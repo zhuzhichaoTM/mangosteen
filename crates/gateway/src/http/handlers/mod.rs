@@ -18,8 +18,11 @@
 //! | [`model_templates`] | `/api/model-templates*` |
 
 pub mod attachments;
+pub mod comfyui;
 pub mod deployment;
 pub mod inference;
+/// `/v1/videos|images/*` 平台化媒体生成 handler（后端无关）。
+pub mod media;
 pub mod model_templates;
 pub mod models;
 pub mod pull;

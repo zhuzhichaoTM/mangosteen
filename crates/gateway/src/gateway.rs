@@ -112,6 +112,10 @@ impl GatewayBuilder {
 
     /// 构建。
     pub fn build(mut self) -> MnResult<Gateway> {
+        // 启动时把引擎自述元数据安装进 core catalog（幂等）：
+        // 设置页引擎列表 / 能力查询的真相源始终是引擎自己的 descriptor。
+        mangosteen_engine::install_catalog();
+
         let env = &mangosteen_platform::paths::real_env as &dyn Fn(&str) -> Option<String>;
 
         let log_dir = self

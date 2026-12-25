@@ -42,7 +42,10 @@
 //! [`LocalPlan`]: mangosteen_core::plan::LocalPlan
 
 pub mod capabilities;
+pub mod descriptors;
 pub use node::EngineInstallParams;
+pub mod comfyui;
+pub mod comfyui_bundle;
 pub mod llama_cpp;
 pub mod node;
 pub mod plugin;
@@ -53,6 +56,10 @@ pub mod vllm;
 pub use capabilities::{
     binary_name, engine_capabilities, recommended_format, ApiKeyMode, EngineCapabilities,
 };
+pub use comfyui::ComfyUIEngine;
+/// 把引擎自述元数据安装进 core catalog（进程级幂等）。
+/// 上层在启动时调用一次即可；引擎门面函数内部也会自动调用，确保任何入口查询都拿到真相源。
+pub use descriptors::install_catalog;
 pub use llama_cpp::{llama_cpp_args, EngineStatus, EnsureLlamaParams, LlamaCppEngine};
 pub use plugin::{
     builtin_plugin, builtin_plugin_by_name, plugin_for, plugin_for_name, EngineBuildContext,

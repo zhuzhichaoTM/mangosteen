@@ -16,6 +16,8 @@ Cargo.lock.orig
 /out/
 *.tar
 *.tar.gz
+# ComfyUI 引擎内嵌的一键复刻载荷（include_bytes! 编译期依赖，必须入库）
+!crates/engine/assets/h3-replica/deploy-bundle.tar.gz
 *.tgz
 *.zip
 *.7z

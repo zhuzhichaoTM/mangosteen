@@ -472,12 +472,17 @@ crates/
     └── compshare/        优云智算（UCloud RPC 形态）专用驱动
 ```
 
-> 引擎插件注册表内置 **3 个**：llama.cpp + Strata + vLLM。`InferenceEngine` 枚举中的
+> 引擎插件注册表内置 **4 个**：llama.cpp + Strata + vLLM + ComfyUI（MiniMax-H3 音视频
+> 工作流复刻，详见 [`docs/MINIMAX-H3-USAGE.md`](docs/MINIMAX-H3-USAGE.md)）。
 > Ollama / SGLang / TensorRT-LLM 仅作配置与台账兼容（Ollama 插件已移除，本地推理
 > 需用户自行启动外部服务；SGLang/TensorRT-LLM 未适配，选中会被明确拒绝）。
 
 * [`docs/DESIGN.md`](docs/DESIGN.md) —— 系统架构、模块接口、数据结构、决策流程
 * [`docs/VERSUS-OLLAMA.md`](docs/VERSUS-OLLAMA.md) —— 与 Ollama 的差异化分析
+* [`docs/MINIMAX-H3-USAGE.md`](docs/MINIMAX-H3-USAGE.md) —— MiniMax-H3 ComfyUI 使用说明（一键部署、本地端口映射、工作流与运维）
+* [`docs/MANGOSTEEN-COMFYUI-REPLICA-DESIGN.md`](docs/MANGOSTEEN-COMFYUI-REPLICA-DESIGN.md) —— ComfyUI 内嵌替换最终设计方案与 3090 实绩
+* [`docs/MINIMAX-H3-WORKFLOW-PARAMETERS.md`](docs/MINIMAX-H3-WORKFLOW-PARAMETERS.md) —— 7 条作者工作流可调参数归档
+* [`docs/MINIMAX-H3-REPLICA-TECHNICAL-ARCHIVE.md`](docs/MINIMAX-H3-REPLICA-TECHNICAL-ARCHIVE.md) —— 源镜像核查与一键复刻技术档案
 
 ---
 

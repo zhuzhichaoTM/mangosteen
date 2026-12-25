@@ -36,6 +36,7 @@ use std::time::Duration;
 
 use crate::capabilities::EngineCapabilities;
 use mangosteen_core::config::{Config, InferenceEngine};
+use mangosteen_core::engine_catalog::EngineDescriptor;
 use mangosteen_core::estimate::ResourceEstimate;
 use mangosteen_core::plan::{EngineLaunchConfig, LocalPlan};
 use mangosteen_core::MnResult;
@@ -110,12 +111,21 @@ pub struct EngineDownloadParams<'a> {
 }
 
 pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
-    /// 对应的引擎标识。
-    fn engine(&self) -> InferenceEngine;
+    /// 引擎自述元数据（军规二 · 唯一真相源）。
+    ///
+    /// 每个插件返回 `crate::descriptors` 里自己的 `EngineDescriptor`。
+    /// `engine()` / `capabilities()` 全部从它派生——插件只需声明一次 ID，
+    /// 杜绝「descriptor 说 A、插件说 B」的重复声明隐患。
+    fn descriptor(&self) -> &'static EngineDescriptor;
 
-    /// 引擎能力表（健康检查路径 / 端口 / TLS / 密钥方式等）。
+    /// 对应的引擎标识（从 descriptor 派生，不再单独声明）。
+    fn engine(&self) -> InferenceEngine {
+        self.descriptor().id
+    }
+
+    /// 引擎能力表（从 descriptor 派生，健康检查路径 / 端口 / TLS 等）。
     fn capabilities(&self) -> EngineCapabilities {
-        crate::capabilities::engine_capabilities(self.engine())
+        self.descriptor().capabilities
     }
 
     /// 为目标节点生成标准化进程启动配置。
@@ -561,8 +571,11 @@ impl EngineBuildContext {
 /// 实现 `EnginePlugin` + 导出 `REGISTRATION` + 在清单加一行引用。
 #[derive(Debug, Clone, Copy)]
 pub struct EngineRegistration {
-    /// 稳定引擎标识（配置值 / 部署请求里的推理名称）。
-    pub engine: InferenceEngine,
+    /// 引擎自述元数据（引用 `crate::descriptors` 的静态量）。
+    ///
+    /// 这里是**引用**而非复制声明：ID 的唯一真相源是 descriptor，
+    /// registration 与插件实例共享同一份，杜绝三处声明漂移（军规二）。
+    pub descriptor: &'static EngineDescriptor,
     /// 从通用上下文构造插件实例。
     pub factory: fn(&EngineBuildContext) -> Box<dyn EnginePlugin>,
 }
@@ -575,6 +588,7 @@ pub static BUILTIN_REGISTRATIONS: &[&EngineRegistration] = &[
     &crate::llama_cpp::REGISTRATION,
     &crate::strata::REGISTRATION,
     &crate::vllm::REGISTRATION,
+    &crate::comfyui::REGISTRATION,
 ];
 
 // ============================================================ 注册表
@@ -722,6 +736,8 @@ pub fn probe_https_local(p: HttpsProbeParams<'_>) -> bool {
 /// `health_url` 等多态方法——不再写 `matches!(...Strata)` 分支。
 /// 未注册的引擎（如旧台账）回落 None，调用方按「保守支持」处理。
 pub fn plugin_for(engine: InferenceEngine) -> Option<&'static dyn EnginePlugin> {
+    // 确保引擎自述元数据已安装（幂等），再查插件注册表。
+    crate::descriptors::install_catalog();
     // 内置插件静态注册（进程级单例，无锁）
     use std::sync::OnceLock;
     static REGISTRY: OnceLock<EngineRegistry> = OnceLock::new();
@@ -739,7 +755,7 @@ pub fn plugin_for_name(name: &str) -> Option<&'static dyn EnginePlugin> {
 pub fn builtin_plugin(engine: InferenceEngine) -> Option<Box<dyn EnginePlugin>> {
     BUILTIN_REGISTRATIONS
         .iter()
-        .find(|registration| registration.engine == engine)
+        .find(|registration| registration.descriptor.id == engine)
         .map(|registration| (registration.factory)(&EngineBuildContext::default()))
 }
 
@@ -765,9 +781,11 @@ mod tests {
         assert!(r.has(InferenceEngine::LlamaCpp));
         assert!(r.has(InferenceEngine::Strata));
         assert!(r.has(InferenceEngine::Vllm));
+        // ComfyUI 已实现（2026-12：diffusion 图像/视频生成）
+        assert!(r.has(InferenceEngine::ComfyUI));
         // Ollama 已移除（2026-11-23 用户裁决）
         assert!(!r.has(InferenceEngine::Ollama));
-        assert_eq!(r.registered().len(), 3);
+        assert_eq!(r.registered().len(), 4);
     }
 
     /// 部署链路按推理名称选择插件；未知名字明确返回 None。

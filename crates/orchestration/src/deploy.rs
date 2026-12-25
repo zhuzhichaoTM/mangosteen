@@ -290,6 +290,12 @@ impl Orchestrator {
         cloud_plan.local_port = local_port;
         cloud_plan.engine_port = engine_port;
         cloud_plan.engine.port = engine_port;
+        // 引擎自述的固定监听端口（如 ComfyUI 复刻包/作者工作流与平台
+        // /start.d 自启固定 8188）：由引擎能力表声明，编排层不认识具体引擎。
+        if let Some(fixed) = mangosteen_engine::engine_capabilities(engine).fixed_port {
+            cloud_plan.engine_port = fixed;
+            cloud_plan.engine.port = fixed;
+        }
 
         let device = self.resolve_device(req);
         let why = LOCAL_REMOVED.to_string();

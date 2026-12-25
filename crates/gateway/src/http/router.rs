@@ -202,6 +202,20 @@ impl GatewayServer {
             // Anthropic 兼容接口
             ("POST", "/v1/messages") => self.anthropic_messages(req),
             ("POST", "/v1/messages/count_tokens") => self.anthropic_count_tokens(req),
+            // ComfyUI 视频/图像生成（diffusion 引擎，经插件后端转发）
+            ("POST", "/v1/videos/generations") => self.video_generations(req),
+            ("POST", "/v1/images/generations") => self.image_generations(req),
+            ("GET", p) if p.starts_with("/v1/videos/") && p.ends_with("/content") => {
+                let id = &p["/v1/videos/".len()..p.len() - "/content".len()];
+                self.video_content(id.trim_end_matches('/'))
+            }
+            ("GET", p) if p.starts_with("/v1/videos/") => {
+                self.video_status(&p["/v1/videos/".len()..])
+            }
+            ("GET", p) if p.starts_with("/v1/images/") && p.ends_with("/content") => {
+                let id = &p["/v1/images/".len()..p.len() - "/content".len()];
+                self.image_content(id.trim_end_matches('/'))
+            }
             ("GET", "/api/status") => self.status(),
             ("POST", "/api/deploy") => self.deploy(req),
             ("GET", "/api/deployments") => self.deployments(),

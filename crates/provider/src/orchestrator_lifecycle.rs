@@ -126,7 +126,9 @@ impl CloudOrchestrator {
             .or_else(|| (!plan.gpu_model.trim().is_empty()).then_some(plan.gpu_model.as_str()))
             .map(|s| s.trim().to_string());
         if let Some(requested_gpu) = requested_gpu_owned.as_deref().filter(|s| !s.is_empty()) {
-            if let Some((provider, mut instance)) = self.find_reusable_instance(requested_gpu)? {
+            if let Some((provider, mut instance)) =
+                self.find_reusable_instance(requested_gpu, plan.requested_image_id.as_deref())?
+            {
                 eprintln!(
                     "[cloud] ✓ provision_resources 复用 GPU 型号匹配实例 {} · {}（状态 {}）",
                     provider, instance.id, instance.state
@@ -263,18 +265,18 @@ impl CloudOrchestrator {
         // 是模拟调度（对能开出来的机器也返回 false），「先过滤库存再创建」
         // 会把明明能开的型号直接判死。正确顺序：型号匹配 → 按价格顺序真开。
         //
-        // 型号匹配大小写不敏感：`3080Ti` 需命中规格 ID `3080Ti/1x12c/32g`。
+        // 型号匹配大小写/空格不敏感：`3080Ti` 命中 `3080Ti/1x12c/32g`，
+        // `RTX4090` / `RTX 4090` 均命中平台规格名 `RTX 4090`。
         let wanted_gpu = requested_gpu_owned
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_lowercase());
+            .map(normalize_gpu_match_key)
+            .filter(|s| !s.is_empty());
         let mut ordered: Vec<CreateCandidate> = ranked
             .iter()
             .filter(|c| {
                 wanted_gpu
                     .as_deref()
-                    .map(|w| c.gpu_model.to_lowercase().contains(w))
+                    .map(|w| normalize_gpu_match_key(&c.gpu_model).contains(w))
                     .unwrap_or(true)
             })
             .map(|c| CreateCandidate {
@@ -400,5 +402,30 @@ impl CloudOrchestrator {
             .tunnels()
             .establish(&spec, self.config.tunnel_timeout)?
             .local_port)
+    }
+}
+
+/// GPU 型号匹配键：忽略大小写、空白、`-` 与 `_`，兼容
+/// `RTX4090` / `RTX 4090` / `rtx-4090` 等用户与平台写法。
+fn normalize_gpu_match_key(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .collect()
+}
+
+#[cfg(test)]
+mod gpu_match_tests {
+    use super::normalize_gpu_match_key;
+
+    #[test]
+    fn gpu_match_ignores_spaces_and_case() {
+        let spec = normalize_gpu_match_key("RTX 4090");
+        assert!(spec.contains(&normalize_gpu_match_key("RTX4090")));
+        assert!(spec.contains(&normalize_gpu_match_key("rtx 4090")));
+        assert!(spec.contains(&normalize_gpu_match_key("4090")));
+        assert!(!spec.contains(&normalize_gpu_match_key("RTX3090")));
+        assert!(normalize_gpu_match_key("RTX 3090")
+            .contains(&normalize_gpu_match_key("RTX3090")));
     }
 }

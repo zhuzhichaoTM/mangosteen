@@ -76,6 +76,18 @@ mangosteen deploy qwen2.5-0.5b --gpu-model V100S --alias qwen-05b --watch   # AP
 
 部署成功后通过 `http://127.0.0.1:<本地端口>/v1` 调用（端口由 `status` 显示）。
 
+#### MiniMax-H3 ComfyUI 一键复刻（专属镜像 + 3090）
+
+```bash
+mangosteen deploy minimax-h3 --gpu-model RTX3090 --accept --duration 5 --watch
+mangosteen deploy minimax-h3 --gpu-model RTX3090 --accept --duration 10 --watch
+mangosteen deploy minimax-h3 --gpu-model RTX3090 --image compshareImage-1t1vuerl80np --accept --duration 5 --watch
+```
+
+模板已锁定专属镜像 `compshareImage-1t1vuerl80np`，远端固定 8188；部署成功后网关自动经 SSH 23 建立
+`127.0.0.1:<本地端口> → 远端 8188` 映射，浏览器打开 `http://127.0.0.1:<本地端口>/`（详见
+[`MINIMAX-H3-USAGE.md`](MINIMAX-H3-USAGE.md)）。
+
 ### 4.4 管理部署与实例
 
 ```bash

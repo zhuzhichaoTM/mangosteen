@@ -698,11 +698,11 @@ fn c3_unimplemented_engines_are_absent_from_registry() {
     let seg = &code[i..];
     let end = seg.find(';').unwrap_or(seg.len());
     let body = &seg[..end];
-    // 只允许登记已实现的引擎（llama.cpp + Strata + vLLM）
+    // 只允许登记已实现的引擎（llama.cpp + Strata + vLLM + ComfyUI）
     let registrations = body.matches("::REGISTRATION").count();
     assert_eq!(
-        registrations, 3,
-        "内置注册应只登记已实现的引擎（llama.cpp + Strata + vLLM），实际 {registrations} 项"
+        registrations, 4,
+        "内置注册应只登记已实现的引擎（llama.cpp + Strata + vLLM + ComfyUI），实际 {registrations} 项"
     );
     // Ollama 已删除（2026-11-23 用户裁决）
     assert!(
@@ -1592,4 +1592,134 @@ let b = 1;
         "剥离器失效，会把注释内容当代码：{stripped}"
     );
     assert!(stripped.contains("let b = 1;"));
+}
+
+/// 军规二强化（2026-12-12）：引擎元数据自述，框架零散弹修改。
+///
+/// 守护两类约束：
+/// 1. `InferenceEngine` 必须是开放 `EngineId` 的类型别名，不得恢复成 enum；
+/// 2. core / provider / orchestration / gateway 生产源码不得出现按引擎 ID 的
+///    元数据 `match` / `if`（展示名 / 能力 / 格式 / 二进制名等只查 catalog）。
+#[test]
+fn c3_engine_metadata_is_self_described_no_scatter() {
+    // (1) config.rs 不得重新声明 InferenceEngine 枚举
+    let config_src = crate_sources("mangosteen-core")
+        .into_iter()
+        .find(|(p, _)| p.file_name().map(|f| f == "config.rs").unwrap_or(false))
+        .map(|(_, s)| s)
+        .expect("config.rs 必须存在");
+    let code = strip_comments_and_strings(&config_src);
+    assert!(
+        !code.contains("pub enum InferenceEngine"),
+        "InferenceEngine 必须是 EngineId 类型别名，禁止恢复成封闭枚举（军规二）"
+    );
+    assert!(
+        code.contains("EngineId as InferenceEngine"),
+        "config.rs 必须把 EngineId 导出为 InferenceEngine 类型别名"
+    );
+
+    // (2) 框架层不得出现按引擎变量的元数据 match/if 分支
+    for crate_name in [
+        "mangosteen-core",
+        "mangosteen-provider",
+        "mangosteen-orchestration",
+        "mangosteen-gateway",
+    ] {
+        for (path, src) in crate_sources(crate_name) {
+            let code = strip_comments_and_strings(&src);
+            // 采样：元数据查询必须走 catalog/descriptor，不得 match 引擎标识
+            for forbidden in [
+                "match engine {",
+                "match engine.engine {",
+                "if engine == EngineId",
+                "if engine == InferenceEngine",
+                "match local.engine {",
+                "match cfg.local.engine {",
+            ] {
+                assert!(
+                    !code.contains(forbidden),
+                    "{} 出现引擎元数据散弹分支 `{}`，元数据必须从 engine_catalog 查询（军规二）",
+                    path.display(),
+                    forbidden
+                );
+            }
+        }
+    }
+}
+
+/// 军规二强化（2026-12-12）：媒体生成平台化，网关框架不锁定任何后端。
+///
+/// handler / router 不得出现具体后端（ComfyUI）字面量；网关唯一收口 +
+/// provider 抽象保证新增视频后端不改网关框架代码。
+#[test]
+fn c3_media_handlers_are_provider_agnostic() {
+    let media_handler = crate_sources("mangosteen-gateway")
+        .into_iter()
+        .find(|(p, _)| p.file_name().map(|f| f == "media.rs").unwrap_or(false))
+        .map(|(_, s)| s)
+        .expect("handlers/media.rs 必须存在");
+    let code = strip_comments_and_strings(&media_handler);
+    for backend_literal in ["ComfyUI", "comfyui", "/prompt", "/history", "/view"] {
+        assert!(
+            !code.contains(backend_literal),
+            "媒体 handler 出现后端专属字面量 `{backend_literal}`，违反平台化（军规二）"
+        );
+    }
+    assert!(
+        code.contains("provider_for") || code.contains("MediaProvider"),
+        "媒体 handler 必须经 MediaProvider 抽象分发"
+    );
+}
+
+/// 军规二强化（2026-12-12）：引擎标识唯一真相源 = descriptor。
+///
+/// 守护：每个 `impl EnginePlugin` 必须实现 `descriptor()`，且不得再手写
+/// `fn engine()` / 不得在 `EngineRegistration` 里声明 `engine:` 字段。
+/// 任一引擎出现重复声明，就会与 catalog / 插件派生值漂移，属散弹式隐患。
+#[test]
+fn c3_engine_id_has_single_source_of_truth() {
+    let engine_sources = crate_sources("mangosteen-engine");
+
+    // (1) EngineRegistration 不得再声明 engine 字段（只保留 descriptor + factory）。
+    for (path, src) in &engine_sources {
+        let code = strip_comments_and_strings(src);
+        if code.contains("pub struct EngineRegistration") {
+            assert!(
+                !code.contains("pub engine:"),
+                "{} 的 EngineRegistration 出现 `engine:` 字段，引擎标识必须从 descriptor 派生（军规二）",
+                path.display()
+            );
+            assert!(
+                code.contains("pub descriptor:"),
+                "{} 的 EngineRegistration 必须持有 `&EngineDescriptor` 引用",
+                path.display()
+            );
+        }
+    }
+
+    // (2) 每个 impl EnginePlugin 必须实现 descriptor()，且不得手写 engine()。
+    // 逐 impl 块检查（不能全局计数：trait 定义里也有一条 descriptor() 声明）。
+    let mut impl_count = 0usize;
+    for (path, src) in &engine_sources {
+        let code = strip_comments_and_strings(src);
+        let mut rest = code.as_str();
+        while let Some(pos) = rest.find("impl EnginePlugin for") {
+            impl_count += 1;
+            let block = &rest[pos..];
+            let block_end = block.find("\n}").map(|i| i + 2).unwrap_or(block.len());
+            let impl_block = &block[..block_end];
+            assert!(
+                impl_block.contains("fn descriptor(&self)"),
+                "{} 的 EnginePlugin impl 缺少 descriptor()，引擎标识必须单一声明（军规二）",
+                path.display()
+            );
+            assert!(
+                !impl_block.contains("fn engine(&self)"),
+                "{} 的 EnginePlugin impl 手写 `fn engine()`，必须从 descriptor 派生（军规二）",
+                path.display()
+            );
+            rest = &block[block_end..];
+        }
+    }
+    assert!(impl_count >= 4, "应至少有 4 个引擎插件实现");
 }

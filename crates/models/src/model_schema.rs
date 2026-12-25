@@ -33,6 +33,9 @@ pub fn schema_for_text_with_model(
 ) -> Option<&'static dyn ModelTemplateSchema> {
     let raw = parse_raw(text).ok()?;
     let engine = raw.get("engine").unwrap_or("").trim().to_lowercase();
+    if engine == "comfyui" {
+        return Some(&ComfyUISchema);
+    }
     if engine == "vllm" {
         return Some(&Qwen4VllmSchema);
     }
@@ -74,6 +77,7 @@ static SCHEMAS: &[&dyn ModelTemplateSchema] = &[
     &Qwen38Schema,
     &QwenFlashNextSchema,
     &Qwen4VllmSchema,
+    &ComfyUISchema,
 ];
 
 /// 当前支持的模型清单（从 BUILTIN_TEMPLATES 提取，供 CLI/UI 展示与校验）。
@@ -708,6 +712,103 @@ impl ModelTemplateSchema for Qwen4VllmSchema {
             resource_vram_bytes: raw.get_u64("resource_vram_bytes"),
             resource_memory_bytes: raw.get_u64("resource_memory_bytes"),
             resource_disk_bytes: raw.get_u64("resource_disk_bytes"),
+            model_params: parse_model_params(raw),
+            gpu_profiles: parse_gpu_profiles(raw)?,
+        })
+    }
+}
+
+/* ============================================================ ComfyUI schema */
+
+/// ComfyUI 扩散模型 schema（`engine: comfyui` 分发）。
+///
+/// `minimax-h3` 模板声明 `model_provisioning: engine_managed`：不设 `model:` /
+/// `repository:`，权重与 18 插件全部由 `mangosteen-engine` 内嵌的已验证
+/// `deploy-bundle.tar.gz` 自管，framework manifest 下载链路被插件短路。
+/// 模板的 `h3_duration` / `h3_accept` 映射为 `--h3-duration N` / `--h3-accept`
+/// 交给插件，实现 CLI `--duration` / `--accept` 的零结构体改动透传。
+pub struct ComfyUISchema;
+
+impl ModelTemplateSchema for ComfyUISchema {
+    fn model_names(&self) -> &'static [&'static str] {
+        &["minimax-h3"]
+    }
+
+    fn parse(&self, raw: &RawTemplate) -> MnResult<ModelDeploySpec> {
+        // 引擎自管模式：无 framework manifest 文件，占位值仅供台账字段非空
+        let (model_file, download_url, aux_files) = if raw
+            .get("model_provisioning")
+            .is_some_and(|v| v.trim() == "engine_managed")
+        {
+            ("h3-replica-bundle".to_string(), String::new(), Vec::new())
+        } else {
+            let model_file = require(raw, "model")?;
+            let download_url = main_url(raw, &model_file)?;
+            (model_file, download_url, Vec::new())
+        };
+
+        // ComfyUI 专属参数 → extra_args（仅保留通用端口/监听与 H3 验收参数）
+        let mut extra_args: Vec<String> = Vec::new();
+        if let Some(port) = raw.get("comfyui_port") {
+            extra_args.push("--comfyui-port".into());
+            extra_args.push(port.trim().to_string());
+        }
+        if let Some(listen) = raw.get("comfyui_listen") {
+            extra_args.push("--comfyui-listen".into());
+            extra_args.push(listen.trim().to_string());
+        }
+        if let Some(duration) = raw.get("h3_duration") {
+            extra_args.push("--h3-duration".into());
+            extra_args.push(duration.trim().to_string());
+        }
+        if raw.get_bool("h3_accept").unwrap_or(false) {
+            extra_args.push("--h3-accept".into());
+        }
+
+        Ok(ModelDeploySpec {
+            template_name: raw.name.clone(),
+            engine: raw
+                .get("engine")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            sha256: raw
+                .get("sha256")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            alias: raw
+                .get("alias")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            // 优云智算专属系统镜像：ComfyUI 复刻必须使用预装 CUDA 13.2 +
+            // PyTorch 2.13.0 的 compshareImage-1t1vuerl80np，而非平台默认
+            // 镜像（默认镜像缺 torch，V0 门禁会失败）。与其他 schema 一致，
+            // 模板 `image_id:` 经 CloudPlan.requested_image_id 传给驱动。
+            image_id: raw
+                .get("image_id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            model_file,
+            download_url,
+            aux_files,
+            context: raw.get_u32("context").unwrap_or(4096),
+            gpu_layers: 99,
+            batch: 1,
+            ubatch: 1,
+            threads: None,
+            cache_k: "f16".into(),
+            cache_v: "f16".into(),
+            flash_attn: raw.get_bool("flash_attn").unwrap_or(true),
+            resource_vram_bytes: raw.get_u64("resource_vram_bytes"),
+            resource_memory_bytes: raw.get_u64("resource_memory_bytes"),
+            resource_disk_bytes: raw.get_u64("resource_disk_bytes"),
+            mmproj: None,
+            draft_model: None,
+            draft_gpu_layers: None,
+            draft_n_max: None,
+            draft_cache_k: None,
+            draft_cache_v: None,
+            spec_type: None,
+            extra_args,
             model_params: parse_model_params(raw),
             gpu_profiles: parse_gpu_profiles(raw)?,
         })

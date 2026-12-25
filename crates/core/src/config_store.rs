@@ -279,6 +279,7 @@ mod tests {
             model_whitelist: Default::default(),
             remote_inference: None,
             remote_inferences: Default::default(),
+            media: Default::default(),
         }
     }
 

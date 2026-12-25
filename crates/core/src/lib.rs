@@ -57,6 +57,7 @@ pub mod cloud;
 pub mod config;
 pub mod config_store;
 pub mod download;
+pub mod engine_catalog;
 pub mod estimate;
 pub mod gguf;
 pub mod hardware;

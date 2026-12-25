@@ -727,7 +727,11 @@ impl CloudOrchestrator {
     ///
     /// 查询某个服务商失败不会阻断其它服务商；如果所有查询都失败，返回
     /// `None`，调用方仍可按原有策略创建新实例。
-    fn find_reusable_instance(&self, requested_gpu: &str) -> MnResult<Option<(String, Instance)>> {
+    fn find_reusable_instance(
+        &self,
+        requested_gpu: &str,
+        requested_image: Option<&str>,
+    ) -> MnResult<Option<(String, Instance)>> {
         let wanted = mangosteen_core::policy::normalize_gpu_model(requested_gpu);
         if wanted.is_empty() || wanted == "unknown" {
             return Ok(None);
@@ -792,16 +796,34 @@ impl CloudOrchestrator {
                     }
                 }
             };
+            // 模板声明专属系统镜像时（如 ComfyUI 必须使用
+            // compshareImage-1t1vuerl80np，默认镜像缺 torch），只复用
+            // 镜像一致的实例；否则会误挂到旧镜像机器上导致 V0 门禁失败。
+            let want_image = requested_image
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase());
             if let Some(instance) = instances.into_iter().find(|instance| {
                 let model = mangosteen_core::policy::normalize_gpu_model(&instance.spec.gpu.model);
-                model.to_lowercase().contains(&wanted_lc)
+                let image_ok = want_image
+                    .as_deref()
+                    .map(|want| instance.spec.image.eq_ignore_ascii_case(want))
+                    .unwrap_or(true);
+                let gpu_ok = model.to_lowercase().contains(&wanted_lc)
                     && matches!(
                         instance.state,
                         InstanceState::Created
                             | InstanceState::Stopped
                             | InstanceState::Starting
                             | InstanceState::Running
-                    )
+                    );
+                if gpu_ok && !image_ok {
+                    eprintln!(
+                        "[cloud] ⚠ 跳过镜像不匹配实例 {}（当前 {}，要求 {}）",
+                        instance.id, instance.spec.image, want_image.as_deref().unwrap_or("")
+                    );
+                }
+                gpu_ok && image_ok
             }) {
                 return Ok(Some((provider, instance)));
             }
