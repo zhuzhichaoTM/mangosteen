@@ -398,3 +398,112 @@ fn draft_gpu_layers_override() {
 fn _plan_with_port_unused(port: u16) -> LocalPlan {
     plan_with_port(port, "/m.gguf")
 }
+
+// ============================================================ llama-server 下载降级链
+
+/// 降级链必须包含 curl -fL 兜底，且生成合法 bash 脚本。
+#[test]
+fn llama_fetch_script_has_curl_fallback_and_valid_shell() {
+    let script = llama_fetch_script(
+        "/home/deploy/mangosteen/tmp",
+        "llama.tar.gz",
+        "https://github.com/zhuzhichaoTM/mangosteen/releases/download/v0.1.0/llama-server-cuda-13.2-allnvidia.tar.gz",
+        "'https://ghfast.top/' 'https://shturl.cc/'",
+        "ad18b3f8",
+    );
+    assert!(script.contains("aria2c -x8 -s8"), "缺 8 分片下载");
+    assert!(script.contains("aria2c -x2 -s2"), "缺 2 分片降级");
+    assert!(script.contains("wget -q --continue"), "缺 wget 降级");
+    assert!(script.contains("curl -fL"), "缺 curl -fL 重定向兜底");
+    assert!(
+        script.find("curl -fL").unwrap() > script.find("wget -q --continue").unwrap(),
+        "curl -fL 应作为最后一级兜底"
+    );
+    assert!(script.contains("sha256sum -c -"), "必须保留 SHA256 强校验");
+    assert!(script.contains("1f8b|504b"), "应清理 404 HTML 等非法残留");
+    assert_eq!(
+        script.matches("if fetch_one ").count(),
+        2,
+        "代理池与直连应共用 fetch_one"
+    );
+
+    let out = std::process::Command::new("bash")
+        .args(["-n", "-c", &script])
+        .output()
+        .expect("bash -n 可执行");
+    assert!(
+        out.status.success(),
+        "生成脚本语法错误：{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// 模拟 aria2c/wget 被 GitHub 二次重定向带 404，验证 set -e 下仍能降级到 curl -fL 成功。
+#[test]
+fn llama_fetch_script_curl_fallback_recovers_from_404() {
+    let root = tmpdir("llama-fetch-fallback");
+    let bin = root.join("bin");
+    let tmp = root.join("tmp");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let fake_fail = format!(
+        "#!/bin/sh\nprintf '<html>404 Not Found</html>\\n' > \"{}/llama.tar.gz\"\nexit 22\n",
+        tmp.display()
+    );
+    let fake_curl = format!(
+        "#!/bin/sh\nprintf '\\037\\213fake-payload' > \"{}/llama.tar.gz\"\necho CURL_FALLBACK_HIT\n",
+        tmp.display()
+    );
+    let fake_timeout = "#!/bin/sh\nshift\nexec \"$@\"\n";
+    let fake_sha256sum = "#!/bin/sh\nread -r h f rest\nactual=$(shasum -a 256 \"$f\" | awk '{print $1}')\n[ \"$h\" = \"$actual\" ]\n";
+    for (name, body) in [
+        ("aria2c", fake_fail.as_str()),
+        ("wget", fake_fail.as_str()),
+        ("curl", fake_curl.as_str()),
+        ("timeout", fake_timeout),
+        ("sha256sum", fake_sha256sum),
+    ] {
+        let p = bin.join(name);
+        std::fs::write(&p, body).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let fetch = llama_fetch_script(
+        &shell_quote(&tmp.display().to_string()),
+        "llama.tar.gz",
+        "https://github.com/zhuzhichaoTM/mangosteen/releases/download/v0.1.0/llama-server-cuda-13.2-allnvidia.tar.gz",
+        "",
+        "e9e524cddffe1e9af734ef4f874e8de726bf62a013045de9cc477ab23605eeee",
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = std::process::Command::new("bash")
+        .args([
+            "-c",
+            &format!("set -e; cd {}; {fetch}; echo FETCH_DONE", tmp.display()),
+        ])
+        .env("PATH", path)
+        .output()
+        .expect("bash 可执行");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "curl 兜底应成功：stdout={stdout} stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("CURL_FALLBACK_HIT"),
+        "未走到 curl -fL：{stdout}"
+    );
+    assert!(
+        stdout.contains("llama 包 SHA256 校验通过"),
+        "SHA 校验未通过：{stdout}"
+    );
+    assert!(stdout.contains("FETCH_DONE"), "脚本未正常收尾：{stdout}");
+    let _ = std::fs::remove_dir_all(&root);
+}

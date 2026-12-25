@@ -510,76 +510,7 @@ pub fn ensure_llama_server(
             .collect::<Vec<_>>()
             .join(" ")
     };
-    // 下载器多级降级（2026-11-28 用户裁决）：
-    // 1) aria2c -x8 -s8 多连接——速度快（600MB 预编译包 ~2-3min）；
-    // 2) 失败后 aria2c -x2 -s2 ——部分 CDN 允许少连接；
-    // 3) 最后 wget 单连接——GitHub CDN 不掐断单连接，稳定但慢（~17MB/9s）。
-    // 每级各自独立超时，失败即切下一级，不做「删文件重下」（保留断点续传）。
-    let fetch = format!(
-        "if ! command -v aria2c >/dev/null 2>&1; then \
-           echo '错误：未找到 aria2c（多连接下载器）。请在节点安装后重试：apt-get install -y aria2' >&2; \
-           exit 1; \
-         fi; \
-         if [ -n \"{proxy_list}\" ]; then \
-           for p in {proxy_list}; do \
-             u=\"${{p}}{q_raw}\"; \
-             echo \"尝试下载（多连接）：$u\"; \
-             timeout 150 aria2c -x8 -s8 -k1M --timeout=12 --max-tries=3 --retry-wait=3 \
-               --check-certificate=true \
-               --file-allocation=none --allow-overwrite=true --auto-file-renaming=false --continue=true \
-               -d {q_tmp} -o {q_file} \"$u\"; rc=$?; \
-               if [ $rc -eq 0 ]; then break; fi; \
-               echo \"代理 $p 8 分片失败（rc=$rc，尝试 2 分片）\"; \
-             timeout 150 aria2c -x2 -s2 -k1M --timeout=12 --max-tries=3 --retry-wait=3 \
-               --check-certificate=true \
-               --file-allocation=none --allow-overwrite=true --auto-file-renaming=false --continue=true \
-               -d {q_tmp} -o {q_file} \"$u\"; rc=$?; \
-               if [ $rc -eq 0 ]; then break; fi; \
-               echo \"代理 $p 2 分片失败（rc=$rc，尝试 wget 单连接）\"; \
-             if command -v wget >/dev/null 2>&1; then \
-               wget -q --continue --tries=3 --timeout=30 \
-                 --no-check-certificate \
-                 -O {q_tmp}/{q_file} \"$u\"; rc=$?; \
-               if [ $rc -eq 0 ]; then break; fi; \
-               echo \"代理 $p wget 失败（rc=$rc）\"; \
-             else \
-               echo \"wget 不可用，跳过\"; \
-             fi; \
-           done; \
-         else \
-           echo \"未配置代理，直连下载：{q_raw}\"; \
-           timeout 150 aria2c -x8 -s8 -k1M --timeout=12 --max-tries=3 --retry-wait=3 \
-             --check-certificate=true \
-             --file-allocation=none --allow-overwrite=true --auto-file-renaming=false --continue=true \
-             -d {q_tmp} -o {q_file} \"{q_raw}\"; rc=$?; \
-           if [ $rc -ne 0 ]; then \
-             echo \"直连 8 分片失败（rc=$rc，尝试 2 分片）\"; \
-             timeout 150 aria2c -x2 -s2 -k1M --timeout=12 --max-tries=3 --retry-wait=3 \
-               --check-certificate=true \
-               --file-allocation=none --allow-overwrite=true --auto-file-renaming=false --continue=true \
-               -d {q_tmp} -o {q_file} \"{q_raw}\"; rc=$?; \
-             if [ $rc -ne 0 ]; then \
-               echo \"直连 2 分片失败（rc=$rc，尝试 wget 单连接）\"; \
-               if command -v wget >/dev/null 2>&1; then \
-                 wget -q --continue --tries=3 --timeout=30 \
-                   --no-check-certificate \
-                   -O {q_tmp}/{q_file} \"{q_raw}\"; rc=$?; \
-               else \
-                 echo \"wget 不可用，跳过\"; \
-               fi; \
-             fi; \
-           fi; \
-         fi; \
-         test -s {q_tmp}/{q_file} || {{ echo '所有代理均下载失败' >&2; exit 1; }}; \
-         if [ -n \"{sha256}\" ]; then \
-           if echo \"{sha256}  {q_tmp}/{q_file}\" | sha256sum -c - >/dev/null 2>&1; then \
-             echo 'llama 包 SHA256 校验通过'; \
-           else \
-             echo 'llama 包 SHA256 校验失败（文件损坏或投毒，拒绝解压）' >&2; exit 2; \
-           fi; \
-         fi"
-
-    );
+    let fetch = llama_fetch_script(&q_tmp, &q_file, &q_raw, &proxy_list, sha256);
     let script = format!(
         "set -e; \
          mkdir -p {workdir}/bin {workdir}/tmp; \
@@ -637,6 +568,119 @@ fn finish_llama_install(out: String, workdir: &str) -> MnResult<String> {
         });
     }
     Ok(path)
+}
+
+/// 生成远端 llama-server 预编译包下载脚本（抽成纯函数便于单测覆盖降级链）。
+///
+/// 多级降级（2026-12-25 补齐 curl -fL 兜底）：
+/// 1. `aria2c -x8 -s8` 多连接——速度快（600MB 包 ~2-3min）；
+/// 2. `aria2c -x2 -s2` ——部分 CDN 只允许少连接；
+/// 3. `wget --continue` 单连接；
+/// 4. `curl -fL` 跟随重定向——2026-12-25 3080Ti 实测：GitHub release
+///    二次重定向到 `github-production-release-asset/...` 时 aria2c/wget
+///    都会落到 404，而 `curl -fL` 可正常拉取 264MB 包。
+///
+/// 两处关键健壮性：
+/// - 每个下载器都放在 `if ...; then return 0; else rc=$?; fi` 中，避免外层
+///   `set -e` 在直连分支提前中断降级链（旧实现直连失败后根本走不到 wget）；
+/// - 切换下载器前清理非 gzip/zip 魔数的残留（404 HTML 错误页），否则
+///   `--continue` 会在错误页上续传，最终 SHA256 必然校验失败。
+///   合法的部分下载保留断点续传能力。
+fn llama_fetch_script(
+    q_tmp: &str,
+    q_file: &str,
+    q_raw: &str,
+    proxy_list: &str,
+    sha256: &str,
+) -> String {
+    r#"
+fetch_one() {
+  u="$1"
+  # 清理 HTML 错误页等非法残留，保留 gzip/zip 部分下载的断点续传
+  if [ -s @MN_Q_TMP@/@MN_Q_FILE@ ]; then
+    magic=$(head -c 2 @MN_Q_TMP@/@MN_Q_FILE@ | od -An -tx1 | tr -d ' \n')
+    case "$magic" in
+      1f8b|504b) ;;
+      *) rm -f @MN_Q_TMP@/@MN_Q_FILE@ @MN_Q_TMP@/@MN_Q_FILE@.aria2 ;;
+    esac
+  fi
+  echo "尝试下载（多连接）：$u"
+  if command -v aria2c >/dev/null 2>&1; then
+    if timeout 150 aria2c -x8 -s8 -k1M --timeout=12 --max-tries=3 --retry-wait=3 \
+        --check-certificate=true \
+        --file-allocation=none --allow-overwrite=true --auto-file-renaming=false --continue=true \
+        -d @MN_Q_TMP@ -o @MN_Q_FILE@ "$u"; then
+      return 0
+    else
+      rc=$?
+      echo "8 分片失败（rc=${rc}，尝试 2 分片）"
+    fi
+    if timeout 150 aria2c -x2 -s2 -k1M --timeout=12 --max-tries=3 --retry-wait=3 \
+        --check-certificate=true \
+        --file-allocation=none --allow-overwrite=true --auto-file-renaming=false --continue=true \
+        -d @MN_Q_TMP@ -o @MN_Q_FILE@ "$u"; then
+      return 0
+    else
+      rc=$?
+      echo "2 分片失败（rc=${rc}，尝试 wget 单连接）"
+    fi
+  else
+    echo 'aria2c 不可用，跳过多连接下载'
+  fi
+  if command -v wget >/dev/null 2>&1; then
+    if wget -q --continue --tries=3 --timeout=30 --no-check-certificate \
+        -O @MN_Q_TMP@/@MN_Q_FILE@ "$u"; then
+      return 0
+    else
+      rc=$?
+      echo "wget 失败（rc=${rc}，尝试 curl -fL 跟随重定向）"
+    fi
+  else
+    echo 'wget 不可用，跳过'
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    # curl -fL 覆盖写（不 --continue），直接纠正前面下载器留下的错误页
+    if timeout 600 curl -fL --retry 3 --retry-delay 3 --connect-timeout 15 \
+        --speed-limit 1024 --speed-time 60 \
+        -o @MN_Q_TMP@/@MN_Q_FILE@ "$u"; then
+      return 0
+    else
+      rc=$?
+      echo "curl -fL 失败（rc=${rc}）"
+    fi
+  else
+    echo 'curl 不可用，跳过'
+  fi
+  return 1
+}
+ok=0
+if [ -n "@MN_PROXY_LIST@" ]; then
+  for p in @MN_PROXY_LIST@; do
+    u="${p}@MN_Q_RAW@"
+    if fetch_one "$u"; then ok=1; break; fi
+  done
+else
+  echo "未配置代理，直连下载：@MN_Q_RAW@"
+  if fetch_one "@MN_Q_RAW@"; then ok=1; fi
+fi
+if [ "$ok" -ne 1 ] || [ ! -s @MN_Q_TMP@/@MN_Q_FILE@ ]; then
+  echo '所有代理/下载器均下载失败' >&2; exit 1
+fi
+if [ -n "@MN_SHA256@" ]; then
+  if echo "@MN_SHA256@  @MN_Q_TMP@/@MN_Q_FILE@" | sha256sum -c - >/dev/null 2>&1; then
+    echo 'llama 包 SHA256 校验通过'
+  else
+    echo 'llama 包 SHA256 校验失败（文件损坏或投毒，拒绝解压）' >&2; exit 2
+  fi
+fi
+"#
+    .replace("@MN_Q_TMP@", q_tmp)
+    .replace("@MN_Q_FILE@", q_file)
+    .replace("@MN_Q_RAW@", q_raw)
+    .replace("@MN_PROXY_LIST@", proxy_list)
+    .replace("@MN_SHA256@", sha256)
+    .trim_end()
+    .to_string()
 }
 
 /// 与 [`ensure_llama_server`] 相同，预留下载阶段进度回调。
