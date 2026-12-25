@@ -116,9 +116,9 @@ pub(crate) fn generate_api_key_pub() -> String {
 /// 把 GPU 档位解析结果落到云端方案（纯逻辑，便于回归）。
 ///
 /// 所有引擎插件都以 `LocalPlan.context_size` 为上下文唯一真源——`extra_args`
-/// 里的 `--context` / `--max-model-len` 在插件层一律被剥离后重新注入。因此
-/// 档位里的 context 必须同步进 `context_size`，否则小显存卡仍按模板默认
-/// 65536 启动并 OOM（2026-12-08 qwen3.6 / 3080Ti 实测）。
+/// 里的 `--context` / `--max-model-len` 在插件层一律被剥离后重新注入。
+/// `spec` 已由 `apply_gpu_profile` 产出，其 `context` 恒等于模型模板声明值
+/// （GPU 档位不覆盖，与 `mangosteen models show` 输出一致）。
 /// 用户显式 `--context` 时保留调度层已设好的值（由 `context_explicit` 标记）。
 fn apply_gpu_profile_to_plan(
     cloud_plan: &mut mangosteen_core::plan::CloudPlan,
@@ -126,8 +126,8 @@ fn apply_gpu_profile_to_plan(
 ) {
     if !cloud_plan.context_explicit {
         eprintln!(
-            "[gpu-profile]   context: 默认 {} → 档位 {}",
-            cloud_plan.engine.context_size, spec.context
+            "[gpu-profile]   context: 以模板为准 {}（档位不覆盖）",
+            spec.context
         );
         cloud_plan.engine.context_size = spec.context;
     } else {
