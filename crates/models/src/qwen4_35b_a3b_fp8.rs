@@ -29,6 +29,9 @@ enable_prefix_caching: on
 enable_chunked_prefill: on
 gpu_memory_utilization: 0.92
 trust_remote_code: on
+# FP8 权重 ~60.2GB > 单卡 48GB：卸载 24GB 权重到 CPU 内存（UVA 零拷贝），
+# GPU 侧保留 ~36GB 权重，余量给 KV Cache 与激活；64GB 主机内存可承载。
+cpu_offload_gb: 24
 alias: qwen4-35b-a3b-fp8
 # ---- 模型规格参数（用于节点选择与评估，去权重文件依赖）----
 model_params:
@@ -37,13 +40,13 @@ model_params:
   native_context: 1048576
   file_size_bytes: 64600000000
 # ---- 节点选择所需资源信息（vLLM FP8 实测预算）----
-# 显存：FP8 权重 ~60GB 超单卡 48GB，依赖 vLLM 自动分页/量化加载，
-# util 0.92 下可用 ~44GB；KV Cache（64K）按剩余显存自动分配。
+# 显存：FP8 权重 ~60GB 超单卡 48GB，通过 cpu_offload_gb: 24 将部分权重
+# 卸载到主机内存；util 0.92 下 GPU 预算 ~44GB，KV Cache 按剩余显存分配。
 # 内存：N-gram PLE 嵌入表 20.5GB 放锁页主机内存（不占显存），需 ≥32GB。
-# 磁盘：FP8 checkpoint ~60GB，预留 ≥120GB。
+# 磁盘：FP8 checkpoint ~60GB + vLLM uv 依赖，平台上限 100GB。
 resource_vram_bytes: 51539607552
 resource_memory_bytes: 34359738368
-resource_disk_bytes: 128849018880
+resource_disk_bytes: 107374182400
 "#;
 
 /// 模型标识（与部署页下拉框一致）。

@@ -650,6 +650,16 @@ impl ModelTemplateSchema for Qwen4VllmSchema {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "0.92".to_string()),
         );
+        // 大模型权重超单卡显存时（如 Qwen4-35B-A3B-FP8 60GB vs 48GB 卡），
+        // 通过 cpu_offload_gb 把部分权重卸载到主机内存（vLLM UVA 零拷贝）。
+        if let Some(offload) = raw
+            .get("cpu_offload_gb")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.parse::<f64>().is_ok())
+        {
+            extra_args.push("--cpu-offload-gb".into());
+            extra_args.push(offload);
+        }
         if raw.get_bool("trust_remote_code").unwrap_or(false) {
             extra_args.push("--trust-remote-code".into());
         }

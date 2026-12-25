@@ -736,6 +736,7 @@ fn vllm_flag_kind(flag: &str) -> VllmFlagKind {
         "--quantization",
         "--dtype",
         "--served-model-name",
+        "--cpu-offload-gb",
         "--tensor-parallel-size",
         "--pipeline-parallel-size",
         "--swap-space",
@@ -1068,5 +1069,19 @@ mod tests {
             None,
             "llama.cpp 仍走驱动默认镜像，零影响"
         );
+    }
+}
+
+#[cfg(test)]
+mod served_name_and_offload_tests {
+    use super::vllm_flag_kind;
+    use super::VllmFlagKind;
+
+    #[test]
+    fn cpu_offload_gb_is_allowed_vllm_flag() {
+        assert!(matches!(
+            vllm_flag_kind("--cpu-offload-gb"),
+            VllmFlagKind::Value
+        ));
     }
 }

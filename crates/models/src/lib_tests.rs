@@ -952,3 +952,19 @@ fn every_builtin_template_satisfies_extension_contract() {
         }
     }
 }
+
+/// Qwen4-35B-A3B-FP8 权重 ~60GB 超 48GB 单卡：模板必须带 cpu_offload_gb，
+/// 且磁盘需求不超过平台 100GiB，否则节点硬约束会淘汰全部候选。
+#[test]
+fn qwen4_35b_a3b_fp8_declares_cpu_offload_and_platform_disk() {
+    let (_, _, _, text) = BUILTIN_TEMPLATES
+        .iter()
+        .find(|(m, _, _, _)| *m == "qwen4-35b-a3b-fp8")
+        .expect("qwen4-35b-a3b-fp8 内置模板必须存在");
+    let spec = resolve("qwen4-35b-a3b-fp8", text).expect("模板必须可解析");
+    assert!(spec
+        .extra_args
+        .windows(2)
+        .any(|w| w == ["--cpu-offload-gb", "24"]));
+    assert_eq!(spec.resource_disk_bytes, Some(100 << 30));
+}
