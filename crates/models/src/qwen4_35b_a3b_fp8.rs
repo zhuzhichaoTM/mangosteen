@@ -40,6 +40,10 @@ kv_cache_dtype: fp8
 attention_config_indexer_kv_dtype: fp8
 disable_flashinfer_autotune: on
 trust_remote_code: on
+# vLLM 0.36 原生 Qwen4 工具/推理解析器（WorkBuddy Agent 依赖工具调用）
+enable_auto_tool_choice: on
+tool_call_parser: qwen4
+reasoning_parser: qwen4
 alias: qwen4-35b-a3b-fp8
 # ---- 模型规格参数（用于节点选择与评估，去权重文件依赖）----
 model_params:

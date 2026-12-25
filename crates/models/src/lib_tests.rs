@@ -989,11 +989,18 @@ fn qwen4_35b_a3b_fp8_declares_nightly_and_fp8_kv_without_cpu_offload() {
         .iter()
         .any(|a| a == "--disable-flashinfer-autotune"));
     assert!(
-        !spec
-            .extra_args
-            .windows(2)
-            .any(|w| w == ["--tool-call-parser", "qwen4"]),
-        "0.36.0rc nightly 之前 --tool-call-parser qwen4 未注册，避免启动参数校验失败"
+        spec.extra_args
+            .iter()
+            .any(|a| a == "--enable-auto-tool-choice"),
+        "0.36.0rc nightly 已注册 qwen4 原生解析器，需开启工具调用供 WorkBuddy Agent 使用"
     );
+    assert!(spec
+        .extra_args
+        .windows(2)
+        .any(|w| w == ["--tool-call-parser", "qwen4"]));
+    assert!(spec
+        .extra_args
+        .windows(2)
+        .any(|w| w == ["--reasoning-parser", "qwen4"]));
     assert_eq!(spec.resource_disk_bytes, Some(100 << 30));
 }
