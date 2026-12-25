@@ -427,10 +427,16 @@ fn build_document(
                 && e["url"].as_str().map(|u| u.trim_matches('/')) == Some(norm.as_str())
         }) {
             Some(slot) => {
+                // `supportsReasoning` 取决于上游模型与解析器（如 Qwen4 的 --reasoning-parser），
+                // CLI 无法探测，upsert 时保留用户/WorkBuddy 已确认的值，避免误降级为 false。
+                let prev_reasoning = slot.get("supportsReasoning").cloned();
                 if let Some(obj) = entry.as_object() {
                     for (k, v) in obj {
                         slot[k] = v.clone();
                     }
+                }
+                if let Some(prev) = prev_reasoning {
+                    slot["supportsReasoning"] = prev;
                 }
             }
             None => arr.push(entry),
@@ -653,6 +659,32 @@ mod tests {
             "条目内未知字段必须保留"
         );
         assert_eq!(arr[0]["maxInputTokens"], 8192, "条目内未知字段必须保留");
+    }
+
+    #[test]
+    fn build_document_upsert_preserves_reasoning_capability() {
+        let existing = vec![serde_json::json!({
+            "id": "qwen4-35b-a3b-fp8",
+            "vendor": "Custom",
+            "url": "http://127.0.0.1:11516/v1/",
+            "apiKey": "old-key",
+            "supportsReasoning": true,
+            "supportsToolCall": true,
+            "reasoning": { "defaultEffort": "high", "supportedEfforts": ["low", "high"] }
+        })];
+        let doc = build_document(
+            Some(existing),
+            &["qwen4-35b-a3b-fp8".to_string()],
+            "new-key",
+            11516,
+        );
+        let arr = doc.as_array().unwrap();
+        assert_eq!(arr[0]["apiKey"], "new-key");
+        assert_eq!(
+            arr[0]["supportsReasoning"], true,
+            "已确认的推理能力不应被 upsert 降级"
+        );
+        assert_eq!(arr[0]["reasoning"]["defaultEffort"], "high");
     }
 
     #[test]
