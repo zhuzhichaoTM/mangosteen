@@ -763,6 +763,7 @@ fn vllm_install_script(requirement: &str, py312: bool) -> String {
          if uv pip install --python \"$VLLM_VENV/bin/python\" \
               --upgrade-package vllm '{requirement}' \
               --index-url {PIP_INDEX_URL}{nightly_extra}; then \
+           uv cache clean >/dev/null 2>&1 || true; \
            echo \"VLLM_BIN=$(command -v vllm)\"; \
          else \
            echo 'VLLM_BIN='; \
@@ -1079,6 +1080,10 @@ mod tests {
                 && !script.contains("pip3")
                 && !script.contains("get-pip.py"),
             "vLLM 依赖链路必须统一使用 uv，不得回退 pip：{script}"
+        );
+        assert!(
+            script.contains("uv cache clean"),
+            "安装后需清理 uv 缓存，避免 60GB 权重下载阶段磁盘不足"
         );
         assert!(
             script.contains("VLLM_BIN="),

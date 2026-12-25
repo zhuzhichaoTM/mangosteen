@@ -1,6 +1,49 @@
 //! 拆分自 provision.rs：Orchestrator 部署方法组。
 use super::*;
 
+/// 引擎安装阶段台账心跳守卫：uv 首次安装 nightly vLLM（~15GB 依赖）在慢盘
+/// 节点上可能超过 10 分钟不产生状态迁移，看门狗按 `updated_at` 判超时会误杀；
+/// 用独立线程每 30s 刷新心跳，作用域结束自动停止。设 90 分钟硬上限，
+/// 避免真正卡死时无限保活。
+struct InstallHeartbeat {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for InstallHeartbeat {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn start_install_heartbeat(
+    state: &mangosteen_core::state::StateStore,
+    id: &str,
+) -> InstallHeartbeat {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_inner = std::sync::Arc::clone(&stop);
+    let state = state.clone();
+    let id = id.to_string();
+    let handle = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5400);
+        while !stop_inner.load(std::sync::atomic::Ordering::Relaxed)
+            && std::time::Instant::now() < deadline
+        {
+            if let Err(e) = state.touch(&id) {
+                eprintln!("[cloud] ⚠ {id} 引擎安装心跳刷新台账失败：{e}");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+    });
+    InstallHeartbeat {
+        stop,
+        handle: Some(handle),
+    }
+}
+
 impl Orchestrator {
     /// **模型下载阶段**（两条节点路径共用）：主模型 + 全部辅助模型逐个下载并校验。
     ///
@@ -429,6 +472,7 @@ impl Orchestrator {
         {
             return Err(stage_fail(sink, DeployStage::Configuring, e.to_string()));
         }
+        let _install_hb = start_install_heartbeat(&self.state, id);
         if let Err(e) =
             mangosteen_engine::node::install_engine(mangosteen_engine::EngineInstallParams {
                 target: &ssh,
@@ -715,6 +759,7 @@ impl Orchestrator {
         {
             return Err(stage_fail(sink, DeployStage::Configuring, e.to_string()));
         }
+        let _install_hb = start_install_heartbeat(&self.state, id);
         if let Err(e) =
             mangosteen_engine::node::install_engine(mangosteen_engine::EngineInstallParams {
                 target: &ssh,
