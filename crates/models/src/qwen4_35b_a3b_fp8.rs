@@ -27,7 +27,7 @@ image_id: compshareImage-1t4y5aeosple
 # Qwen4 MoE 架构（qwen4_moe）需 vLLM >=0.36.0；PyPI 最新 0.35.0 尚未包含，
 # 故从官方 nightly 索引安装预发布 wheel（仅本模型生效）。
 vllm_requirement: vllm>=0.36.0.dev0
-context: 65536
+context: 131072
 quantization: fp8
 max_num_seqs: 16
 max_num_batched_tokens: 8192
