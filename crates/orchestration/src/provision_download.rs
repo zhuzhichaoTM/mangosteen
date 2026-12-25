@@ -413,7 +413,13 @@ impl Orchestrator {
         let engine_url_binding = cfg
             .cloud
             .engine_install_url_for_gpu(cloud_plan.engine.engine, gpu_model.as_deref());
-        let engine_url = engine_url_binding.as_deref();
+        // 模板级引擎安装要求优先（如 Qwen4 MoE 需 vLLM nightly）；
+        // 仅接受 pip/uv 要求串，避免把 tar.gz 之类的下载地址误传给 vLLM。
+        let template_engine_req = cloud_plan
+            .engine_download_url
+            .as_deref()
+            .filter(|s| s.starts_with("vllm"));
+        let engine_url = template_engine_req.or(engine_url_binding.as_deref());
         // 节点环境准备（provider 职责，2026-12-07 职责归位）：SSH 探活 →
         // 下载依赖安装 → 建模型目录。原 configure_node 前半段的节点配置
         // 动作已剥离到 provider，engine::node::install_engine 只剩引擎
@@ -694,7 +700,13 @@ impl Orchestrator {
         let engine_url_binding = cfg
             .cloud
             .engine_install_url_for_gpu(cloud_plan.engine.engine, gpu_model.as_deref());
-        let engine_url = engine_url_binding.as_deref();
+        // 模板级引擎安装要求优先（如 Qwen4 MoE 需 vLLM nightly）；
+        // 仅接受 pip/uv 要求串，避免把 tar.gz 之类的下载地址误传给 vLLM。
+        let template_engine_req = cloud_plan
+            .engine_download_url
+            .as_deref()
+            .filter(|s| s.starts_with("vllm"));
+        let engine_url = template_engine_req.or(engine_url_binding.as_deref());
         // 节点环境准备（provider 职责，2026-12-07 职责归位）：SSH 探活 →
         // 下载依赖安装 → 建模型目录；随后 engine::node::install_engine
         // 只负责引擎下载与可执行校验。

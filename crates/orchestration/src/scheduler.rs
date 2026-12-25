@@ -524,8 +524,10 @@ impl Scheduler {
             }),
             // 引擎名称与下载地址（2026-11-27 新增）：部署时引擎插件用
             engine_name: req.engine.as_ref().map(|e| e.id().to_string()),
-            // engine_download_url: 由编排层按 GPU 型号选择（P40/V100S 用旧包）
-            engine_download_url: None, // 由编排层按 GPU 型号选择（P40/V100S 用旧包）
+            // 引擎安装要求串覆盖（模板 `vllm_requirement:`）：仅模型确实
+            // 需要更高引擎版本（如 Qwen4 MoE 需 vLLM nightly）时设置；
+            // 其余情况由编排层按 GPU 型号选择（P40/V100S 用旧 llama.cpp 包）。
+            engine_download_url: deploy_spec.engine_install_requirement.clone(),
             node_ssh_port: None,
             node_ssh_user: None,
             // 设备绑定由编排层在选定节点后回填（见 `provision.rs`）

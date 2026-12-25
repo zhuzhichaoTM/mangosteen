@@ -131,6 +131,7 @@ impl ModelTemplateSchema for SimpleGgufSchema {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
             image_id: None,
+            engine_install_requirement: None,
             model_file,
             download_url,
             aux_files: Vec::new(),
@@ -344,6 +345,7 @@ impl ModelTemplateSchema for Qwen38Schema {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
             image_id: None,
+            engine_install_requirement: None,
             model_file,
             download_url,
             aux_files,
@@ -546,6 +548,7 @@ impl ModelTemplateSchema for QwenFlashNextSchema {
                 .get("image_id")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            engine_install_requirement: None,
             model_file: main_file,
             download_url,
             aux_files,
@@ -650,8 +653,10 @@ impl ModelTemplateSchema for Qwen4VllmSchema {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "0.92".to_string()),
         );
-        // 大模型权重超单卡显存时（如 Qwen4-35B-A3B-FP8 60GB vs 48GB 卡），
-        // 通过 cpu_offload_gb 把部分权重卸载到主机内存（vLLM UVA 零拷贝）。
+        // 可选：把部分主权重卸载到主机内存（vLLM UVA 零拷贝）。
+        // Qwen4-35B-A3B-FP8 的 20.5GB N-gram 表已由 vLLM 自动放锁页主机内存，
+        // GPU 常驻权重仅 39.7GB，48GB 卡无需 cpu_offload_gb；保留该字段供
+        // 用户自定义模板解决其它超显存权重场景。
         if let Some(offload) = raw
             .get("cpu_offload_gb")
             .map(|s| s.trim().to_string())
@@ -659,6 +664,40 @@ impl ModelTemplateSchema for Qwen4VllmSchema {
         {
             extra_args.push("--cpu-offload-gb".into());
             extra_args.push(offload);
+        }
+        // KV Cache 精度：Qwen4 的 10 个 QSA 层训练用 NVFP4 KV，SM89(Ada)/
+        // SM90(Hopper) 上可回退 FP8 KV（2×RTX 4090 实测配方），避免 48GB
+        // 卡因默认 KV 精度过高而 OOM。
+        if let Some(dtype) = raw
+            .get("kv_cache_dtype")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            extra_args.push("--kv-cache-dtype".into());
+            extra_args.push(dtype);
+        }
+        // 稀疏注意力 indexer 的 KV 精度（点号形式，避免 JSON 值被 shell 拆分）。
+        if let Some(dtype) = raw
+            .get("attention_config_indexer_kv_dtype")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            extra_args.push("--attention-config.indexer_kv_dtype".into());
+            extra_args.push(dtype);
+        }
+        if raw.get_bool("disable_flashinfer_autotune").unwrap_or(false) {
+            extra_args.push("--disable-flashinfer-autotune".into());
+        }
+        if raw.get_bool("language_model_only").unwrap_or(false) {
+            extra_args.push("--language-model-only".into());
+        }
+        if let Some(mode) = raw
+            .get("tokenizer_mode")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            extra_args.push("--tokenizer-mode".into());
+            extra_args.push(mode);
         }
         if raw.get_bool("trust_remote_code").unwrap_or(false) {
             extra_args.push("--trust-remote-code".into());
@@ -696,6 +735,11 @@ impl ModelTemplateSchema for Qwen4VllmSchema {
                 .filter(|s| !s.is_empty()),
             image_id: raw
                 .get("image_id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            // 模型专属 vLLM 版本要求（如 Qwen4 MoE 需 >=0.36.0.dev0 nightly）
+            engine_install_requirement: raw
+                .get("vllm_requirement")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
             model_file,
@@ -797,6 +841,7 @@ impl ModelTemplateSchema for ComfyUISchema {
                 .get("image_id")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            engine_install_requirement: None,
             model_file,
             download_url,
             aux_files,

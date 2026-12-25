@@ -75,6 +75,7 @@ pub(crate) fn legacy_spec(
                 .unwrap_or_else(|| "default".to_string()),
             alias: None,
             image_id: None,
+            engine_install_requirement: None,
             engine: None,
             sha256: None,
             model_file: remote_file,

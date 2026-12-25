@@ -318,6 +318,12 @@ pub struct ModelDeploySpec {
     /// CLI `--image` > 模板 `image_id` > 配置 options.image_id >
     /// 驱动按 GPU 型号的默认镜像。`None` = 不覆写，走驱动默认链。
     pub image_id: Option<String>,
+    /// 模型专属的引擎安装要求（模板 `vllm_requirement:` 字段，pip/uv 要求串）。
+    ///
+    /// 某些新架构模型（如 `qwen4-35b-a3b-fp8` 的 `qwen4_moe`）需要比
+    /// 引擎默认最低版本更高的 vLLM（nightly / 预发布），而不应把全局
+    /// `VLLM_MIN_VERSION` 抬高影响其它已验证模型。`None` = 走全局默认。
+    pub engine_install_requirement: Option<String>,
     /// 主模型远端文件名
     pub model_file: String,
     /// 主模型完整下载地址

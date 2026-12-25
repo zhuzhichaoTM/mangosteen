@@ -833,6 +833,7 @@ fn apply_gpu_profile_threads() {
         sha256: None,
         alias: None,
         image_id: None,
+        engine_install_requirement: None,
         model_file: "m.gguf".into(),
         download_url: "https://x/m.gguf".into(),
         aux_files: Vec::new(),
@@ -953,18 +954,46 @@ fn every_builtin_template_satisfies_extension_contract() {
     }
 }
 
-/// Qwen4-35B-A3B-FP8 权重 ~60GB 超 48GB 单卡：模板必须带 cpu_offload_gb，
-/// 且磁盘需求不超过平台 100GiB，否则节点硬约束会淘汰全部候选。
+/// Qwen4-35B-A3B-FP8 的 20.5GB N-gram 表由 vLLM 自动放主机内存，GPU 常驻
+/// 仅 39.7GB：48GB 单卡无需 cpu_offload_gb；需声明 nightly 版本要求与
+/// FP8 KV/indexer 参数，且磁盘需求不超过平台 100GiB。
 #[test]
-fn qwen4_35b_a3b_fp8_declares_cpu_offload_and_platform_disk() {
+fn qwen4_35b_a3b_fp8_declares_nightly_and_fp8_kv_without_cpu_offload() {
     let (_, _, _, text) = BUILTIN_TEMPLATES
         .iter()
         .find(|(m, _, _, _)| *m == "qwen4-35b-a3b-fp8")
         .expect("qwen4-35b-a3b-fp8 内置模板必须存在");
     let spec = resolve("qwen4-35b-a3b-fp8", text).expect("模板必须可解析");
+    assert_eq!(
+        spec.engine_install_requirement.as_deref(),
+        Some("vllm>=0.36.0.dev0"),
+        "Qwen4 MoE 需 vLLM nightly（0.35.0 尚无 qwen4_moe）"
+    );
+    assert!(
+        !spec
+            .extra_args
+            .iter()
+            .any(|a| a.starts_with("--cpu-offload-gb")),
+        "48GB 单卡不应卸载主权重到 CPU"
+    );
     assert!(spec
         .extra_args
         .windows(2)
-        .any(|w| w == ["--cpu-offload-gb", "24"]));
+        .any(|w| w == ["--kv-cache-dtype", "fp8"]));
+    assert!(spec
+        .extra_args
+        .windows(2)
+        .any(|w| w == ["--attention-config.indexer_kv_dtype", "fp8"]));
+    assert!(spec
+        .extra_args
+        .iter()
+        .any(|a| a == "--disable-flashinfer-autotune"));
+    assert!(
+        !spec
+            .extra_args
+            .windows(2)
+            .any(|w| w == ["--tool-call-parser", "qwen4"]),
+        "0.36.0rc nightly 之前 --tool-call-parser qwen4 未注册，避免启动参数校验失败"
+    );
     assert_eq!(spec.resource_disk_bytes, Some(100 << 30));
 }

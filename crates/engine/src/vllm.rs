@@ -261,9 +261,14 @@ impl EnginePlugin for VllmEngine {
 
     /// vLLM 首次启动需 torch.compile（实测 ~42s）+ FlashInfer JIT（数分钟），
     /// 通用小模型 60s 预算不够（3080Ti 实测 60s 未就绪被误判失败）。
-    /// 固定给 300s：热缓存时秒过，冷启动留足编译窗口。
-    fn ready_budget_secs(&self, _model_size_bytes: u64) -> u64 {
-        300
+    /// 小模型给 300s；60GB 级大模型（如 Qwen4-35B-A3B-FP8）权重加载 +
+    /// 首次 kernel warmup 实测约 5 分钟，给 900s 避免冷启动被误杀。
+    fn ready_budget_secs(&self, model_size_bytes: u64) -> u64 {
+        if model_size_bytes >= 20 << 30 {
+            900
+        } else {
+            300
+        }
     }
 
     fn launch_config(&self, plan: &LocalPlan, bind_host: &str, port: u16) -> EngineLaunchConfig {
@@ -288,7 +293,6 @@ impl EnginePlugin for VllmEngine {
     fn download_engine(&self, p: EngineDownloadParams<'_>) -> MnResult<Option<String>> {
         let target = p.target;
         let _workdir = p.workdir;
-        let url = p.url;
         let _github_proxy = p.github_proxy;
         let _sha256 = p.sha256;
         let _gpu_model = p.gpu_model;
@@ -297,6 +301,17 @@ impl EnginePlugin for VllmEngine {
         // 必须在幂等短路**之前**：已装 vLLM 但缺头文件的节点同样会 JIT 失败。
         // 函数本身幂等（头文件已就绪则秒过）。
         ensure_python_dev_headers(target);
+
+        // 模板级引擎版本要求（如 Qwen4 MoE 需 `vllm>=0.36.0.dev0` nightly）
+        // 只影响本模型的探测基线与安装源，不抬高全局 VLLM_MIN_VERSION。
+        let model_requirement = p.url.map(str::trim).filter(|s| !s.is_empty());
+        let needs_nightly = model_requirement
+            .is_some_and(|s| s.contains(".dev") || s.contains("rc") || s.contains("nightly"));
+        let min_version = if needs_nightly {
+            "0.36.0.dev0"
+        } else {
+            VLLM_MIN_VERSION
+        };
 
         // 探测：已安装且版本达标 → 直接返回（幂等）
         // PATH 需补 uv venv 与 ~/.local/bin：非交互 SSH 默认 PATH 不含。
@@ -314,12 +329,17 @@ impl EnginePlugin for VllmEngine {
         )?;
         let probe = probe.trim();
         if probe != "missing" && !probe.is_empty() {
-            // probe 形如 `/usr/local/bin/vllm\n0.25.1` 或单行；取版本行判断
+            // probe 形如 `/usr/local/bin/vllm\n0.25.1` 或
+            // `/.../vllm\n0.36.0rc1.dev834+g489ff478f`；预发布版本含 rc/dev
+            // 段，不能要求所有点分数字都是 u64，否则夜间版永远被判为缺失。
             let version_line = probe
                 .lines()
-                .find(|l| l.trim().split('.').all(|p| p.trim().parse::<u64>().is_ok()))
+                .map(str::trim)
+                .find(|l| {
+                    matches!(l.chars().next(), Some(c) if c.is_ascii_digit()) && l.contains('.')
+                })
                 .unwrap_or("");
-            if !version_line.is_empty() && version_at_least(version_line, VLLM_MIN_VERSION) {
+            if !version_line.is_empty() && version_at_least(version_line, min_version) {
                 let bin = probe
                     .lines()
                     .find(|l| l.starts_with('/'))
@@ -328,7 +348,7 @@ impl EnginePlugin for VllmEngine {
                 eprintln!("[vllm] 引擎已就绪（{bin}，版本 {version_line}）");
                 return Ok(Some(bin.to_string()));
             }
-            eprintln!("[vllm] 已装版本 {version_line} 低于要求 {VLLM_MIN_VERSION}，升级中");
+            eprintln!("[vllm] 已装版本 {version_line} 低于要求 {min_version}，升级中");
         }
         // 安装/升级：全程 uv，经清华镜像（`url` 覆盖安装要求串）。
         // `uv venv --system-site-packages` 复用镜像系统依赖与 uv 缓存，
@@ -343,15 +363,15 @@ impl EnginePlugin for VllmEngine {
                 || s.starts_with("vllm==")
                 || s.contains("vllm>=")
         };
-        let requirement = match url.map(str::trim).filter(|s| !s.is_empty()) {
+        let requirement = match model_requirement {
             Some(s) if pip_like(s) => s.to_string(),
             Some(other) => {
                 eprintln!(
-                    "[vllm] 配置的引擎安装地址不是 pip 要求串（{other}），忽略并使用默认 vllm>={VLLM_MIN_VERSION}"
+                    "[vllm] 配置的引擎安装地址不是 pip 要求串（{other}），忽略并使用默认 vllm>={min_version}"
                 );
-                format!("vllm>={VLLM_MIN_VERSION}")
+                format!("vllm>={min_version}")
             }
-            None => format!("vllm>={VLLM_MIN_VERSION}"),
+            None => format!("vllm>={min_version}"),
         };
         let script = vllm_install_script(&requirement);
         let install = remote::ssh_exec(target, &script, 1800)?;
@@ -369,7 +389,7 @@ impl EnginePlugin for VllmEngine {
                 binary: "vllm".into(),
                 reason: format!(
                     "远端安装 vLLM 失败（要求 {requirement}）。\
-                     请确认镜像已预装 vLLM >= {VLLM_MIN_VERSION}，或节点可访问 PyPI 镜像"
+                     请确认镜像已预装 vLLM >= {min_version}，或节点可访问 PyPI / nightly 镜像"
                 ),
             });
         }
@@ -497,7 +517,7 @@ impl EnginePlugin for VllmEngine {
                 stage: "vLLM 模型仓库预取".to_string(),
                 reason: format!(
                     "hf download 结束但权重不完整（safetensors 分片未全部落盘）：{model_dir}。\
-                     请确认磁盘空间充足（FP8 需 ≥120GB），然后重试"
+                     请确认磁盘空间充足（FP8 需 ≥100GiB），然后重试"
                 ),
             });
         }
@@ -692,6 +712,16 @@ fn vllm_model_download_script(repo: &str, model_dir: &str) -> String {
 /// * uv 缺失时经官方脚本安装（几 MB，不经过 pip）；
 /// * 去掉 `--quiet`，保留安装进度；末行固定 `VLLM_BIN=<path>`。
 fn vllm_install_script(requirement: &str) -> String {
+    // 预发布要求（如 `vllm>=0.36.0.dev0`）来自官方 nightly 索引，
+    // PyPI 稳定源尚无 Qwen4 MoE 支持；叠加额外索引并放行 prerelease。
+    let nightly_extra = if requirement.contains(".dev")
+        || requirement.contains("rc")
+        || requirement.contains("nightly")
+    {
+        " --extra-index-url https://wheels.vllm.ai/nightly --prerelease allow"
+    } else {
+        ""
+    };
     format!(
         "{UV_VENV_BOOTSTRAP}\n\
          if ! command -v uv >/dev/null 2>&1; then \
@@ -700,12 +730,13 @@ fn vllm_install_script(requirement: &str) -> String {
          echo '[vllm] 使用 uv 安装/升级 vLLM（仅更新 vLLM 本体，保留已装依赖）'; \
          if uv pip install --python \"$VLLM_VENV/bin/python\" \
               --upgrade-package vllm '{requirement}' \
-              --index-url {PIP_INDEX_URL}; then \
+              --index-url {PIP_INDEX_URL}{nightly_extra}; then \
            echo \"VLLM_BIN=$(command -v vllm)\"; \
          else \
            echo 'VLLM_BIN='; \
          fi",
         requirement = requirement,
+        nightly_extra = nightly_extra,
         PIP_INDEX_URL = PIP_INDEX_URL,
         UV_VENV_BOOTSTRAP = UV_VENV_BOOTSTRAP
     )
@@ -740,6 +771,9 @@ fn vllm_flag_kind(flag: &str) -> VllmFlagKind {
         "--tensor-parallel-size",
         "--pipeline-parallel-size",
         "--swap-space",
+        "--kv-cache-dtype",
+        "--attention-config.indexer_kv_dtype",
+        "--tokenizer-mode",
         "--max-model-len", // 正常情况下被特判剥离；保留以防重复
     ];
     // 无值开关：Qwen4VllmSchema 产出 + 常用 CLI 选项。
@@ -748,6 +782,8 @@ fn vllm_flag_kind(flag: &str) -> VllmFlagKind {
         "--enable-prefix-caching",
         "--trust-remote-code",
         "--enable-auto-tool-choice",
+        "--disable-flashinfer-autotune",
+        "--language-model-only",
     ];
     if VALUE_FLAGS.contains(&flag) {
         VllmFlagKind::Value
@@ -1053,6 +1089,36 @@ mod tests {
     fn vllm_ready_budget_covers_first_compile() {
         let p = VllmEngine::new();
         assert_eq!(p.ready_budget_secs(1_500_000_000), 300);
+        assert_eq!(p.ready_budget_secs(64_600_000_000), 900);
+    }
+
+    /// Qwen4 MoE 需 nightly wheel：安装脚本必须附加官方 nightly 索引并放行预发布。
+    #[test]
+    fn vllm_install_script_nightly_for_prerelease() {
+        let script = vllm_install_script("vllm>=0.36.0.dev0");
+        assert!(script.contains("https://wheels.vllm.ai/nightly"));
+        assert!(script.contains("--prerelease allow"));
+        assert!(script.contains("uv pip install"));
+        assert!(!script.contains("python3 -m pip"));
+        let out = std::process::Command::new("bash")
+            .args(["-n", "-c", &script])
+            .output()
+            .expect("bash -n 可执行");
+        assert!(out.status.success(), "脚本语法错误");
+
+        let stable = vllm_install_script("vllm>=0.31.0");
+        assert!(!stable.contains("wheels.vllm.ai/nightly"));
+    }
+
+    /// 预发布版本号含 rc/dev 段，不能被版本行识别漏掉，也不能误判低于 0.36.0.dev0。
+    #[test]
+    fn version_at_least_handles_nightly() {
+        assert!(version_at_least(
+            "0.36.0rc1.dev834+g489ff478f",
+            "0.36.0.dev0"
+        ));
+        assert!(!version_at_least("0.35.0", "0.36.0.dev0"));
+        assert!(!version_at_least("0.31.0", "0.36.0.dev0"));
     }
 
     /// vLLM 引擎自述必须声明预装依赖的专属镜像，创建节点时差异化适配。
@@ -1083,5 +1149,25 @@ mod served_name_and_offload_tests {
             vllm_flag_kind("--cpu-offload-gb"),
             VllmFlagKind::Value
         ));
+    }
+
+    #[test]
+    fn qwen4_serving_flags_are_allowed() {
+        for flag in [
+            "--kv-cache-dtype",
+            "--attention-config.indexer_kv_dtype",
+            "--tokenizer-mode",
+        ] {
+            assert!(
+                matches!(vllm_flag_kind(flag), VllmFlagKind::Value),
+                "{flag}"
+            );
+        }
+        for flag in ["--disable-flashinfer-autotune", "--language-model-only"] {
+            assert!(
+                matches!(vllm_flag_kind(flag), VllmFlagKind::Switch),
+                "{flag}"
+            );
+        }
     }
 }
