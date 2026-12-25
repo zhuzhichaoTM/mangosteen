@@ -472,6 +472,17 @@ impl EnginePlugin for VllmEngine {
                 ),
             })?;
 
+        // 平台共享模型盘优先：Compshare 4090-48G 等节点挂载 40T `/model`
+        // （`/model/HuggingFace/<repo>`、`/model/ModelScope/<repo>`），已预置
+        // 60GB 级权重。本地 overlay 仅 79G（扣除 venv 后不足 60GB），直接复用
+        // 共享盘可同时避免爆盘与 60GB 重复下载。
+        let shared = remote::ssh_exec(target, &shared_model_probe_script(&repo), 60)?;
+        let shared_line = shared.trim().lines().last().unwrap_or("").trim();
+        if !shared_line.is_empty() && shared_line != "none" {
+            eprintln!("[vllm] 命中平台共享模型盘权重，跳过重复下载：{shared_line}");
+            return Ok(Some(shared_line.to_string()));
+        }
+
         // 幂等短路：目录已存在**且权重完整**（不能只看非空）。
         //
         // 2026-12-08 实测：下载中断后目录里会残留几十个小配置文件（65MB），
@@ -714,6 +725,28 @@ impl EnginePlugin for VllmEngine {
         )?;
         Ok(out.trim() == "yes")
     }
+}
+
+/// 生成平台共享模型盘命中探针：按权重分片数与 index 声明一致性校验，
+/// 命中则输出绝对路径，否则输出 `none`。
+fn shared_model_probe_script(repo: &str) -> String {
+    format!(
+        "for d in '/model/HuggingFace/{repo}' '/model/ModelScope/{repo}' '/model/{repo}'; do \
+           [ -d \"$d\" ] || continue; \
+           idx=\"$d/model.safetensors.index.json\"; \
+           if [ -f \"$idx\" ]; then \
+             exp=$(grep -o '\"[^\"]*\\.safetensors\"' \"$idx\" 2>/dev/null | sort -u | wc -l); \
+             act=$(find \"$d\" -maxdepth 1 -name '*.safetensors' -size +0c 2>/dev/null | wc -l); \
+             if [ \"$exp\" -gt 0 ] && [ \"$act\" -ge \"$exp\" ]; then echo \"$d\"; exit 0; fi; \
+           else \
+             if find \"$d\" -maxdepth 1 -name '*.safetensors' -size +0c 2>/dev/null | grep -q .; then \
+               echo \"$d\"; exit 0; \
+             fi; \
+           fi; \
+         done; \
+         echo none",
+        repo = repo
+    )
 }
 
 /// 生成整仓库模型预取脚本（hf 缺失时经 uv 安装 `huggingface_hub[cli]`，全程无 pip）。
@@ -1143,6 +1176,20 @@ mod tests {
             "生成脚本语法错误：{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// 共享模型盘探针应覆盖平台常用目录，且 shell 语法合法。
+    #[test]
+    fn shared_model_probe_script_checks_platform_mounts() {
+        let script = shared_model_probe_script("Qwen/Qwen4-35B-A3B-FP8");
+        assert!(script.contains("/model/HuggingFace/Qwen/Qwen4-35B-A3B-FP8"));
+        assert!(script.contains("/model/ModelScope/Qwen/Qwen4-35B-A3B-FP8"));
+        assert!(script.contains("model.safetensors.index.json"));
+        let out = std::process::Command::new("bash")
+            .args(["-n", "-c", &script])
+            .output()
+            .expect("bash -n 可执行");
+        assert!(out.status.success(), "探针语法错误");
     }
 
     /// vLLM 首次 torch.compile + FlashInfer JIT 需数分钟，就绪预算不能沿用小模型 60s。
