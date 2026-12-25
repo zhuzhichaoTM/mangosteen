@@ -48,7 +48,10 @@ use crate::remote::{self, SshTarget};
 const VLLM_MIN_VERSION: &str = "0.31.0";
 
 /// 默认 Python 包安装源（清华镜像，国内节点直连 PyPI 慢）。
-const PIP_INDEX_URL: &str = "https://pypi.tuna.tsinghua.edu.cn/simple";
+// 2026-12-25 在 4090-48G 节点实测同一 torch-2.14.0 wheel 的下载速率：
+// 腾讯云 PyPI 36MB/s、阿里云 8.6MB/s、清华 3.9MB/s、pythonhosted 15.7MB/s。
+// 大 wheel（torch 2.14 / cuDNN / NCCL 等 15GB 级）优先走腾讯云源。
+const PIP_INDEX_URL: &str = "https://mirrors.cloud.tencent.com/pypi/simple";
 
 /// 探测 / 安装 / 启动共用的 PATH 前缀：优先 Python 3.12 venv（nightly wheel
 /// 仅提供 cp311-abi3，系统 Python 3.10 无法安装），其次系统 Python 的 venv，
@@ -501,7 +504,7 @@ impl EnginePlugin for VllmEngine {
         eprintln!("[vllm] 模型仓库权重不完整或残留配置碎片，继续下载：{model_dir}");
 
         eprintln!(
-            "[vllm] 开始整仓库预取：{repo} → {model_dir}（HF_ENDPOINT=https://hf-mirror.com）"
+            "[vllm] 开始整仓库预取：{repo} → {model_dir}（镜像优先，429 限流自动回落官方源）"
         );
         remote::ssh_exec(target, &format!("mkdir -p {model_dir}"), 30)?;
         // 60GB 级下载，预算放宽到 4 小时；命令级断点续传，失败可整段重试。
@@ -714,19 +717,36 @@ impl EnginePlugin for VllmEngine {
 }
 
 /// 生成整仓库模型预取脚本（hf 缺失时经 uv 安装 `huggingface_hub[cli]`，全程无 pip）。
+///
+/// `hf-mirror.com` 的 API 配额按共享出口 IP 计（2026-12-25 实测 429:
+/// 10000 requests / 300s window），单镜像一旦触限整段部署即失败。
+/// 因此按「镜像 → 官方源」循环回落，并在两轮之间等待限流窗口复位；
+/// `hf download` 可断点续传，切换源不会丢弃已落盘分片。
 fn vllm_model_download_script(repo: &str, model_dir: &str) -> String {
     format!(
-        "export HF_ENDPOINT=https://hf-mirror.com; \
-         if command -v hf >/dev/null 2>&1; then \
-           hf download '{repo}' --local-dir '{model_dir}'; \
+        "if command -v hf >/dev/null 2>&1; then \
+           HF_CMD=hf; \
          elif command -v huggingface-cli >/dev/null 2>&1; then \
-           huggingface-cli download '{repo}' --local-dir '{model_dir}'; \
+           HF_CMD=huggingface-cli; \
          else \
            {UV_VENV_BOOTSTRAP} && \
            uv pip install --python \"$VLLM_VENV/bin/python\" \
              'huggingface_hub[cli]<2' --index-url {PIP_INDEX_URL} && \
-           hf download '{repo}' --local-dir '{model_dir}'; \
-         fi",
+           HF_CMD=\"$VLLM_VENV/bin/hf\"; \
+         fi; \
+         for round in 1 2; do \
+           for ep in https://hf-mirror.com https://huggingface.co; do \
+             echo \"[vllm] 从 $ep 预取模型仓库 '{repo}'（第 $round 轮）\"; \
+             if HF_ENDPOINT=\"$ep\" \"$HF_CMD\" download '{repo}' --local-dir '{model_dir}'; then \
+               exit 0; \
+             fi; \
+             echo \"[vllm] $ep 下载失败（可能为限流），切换下一个源\"; \
+             sleep 5; \
+           done; \
+           echo '[vllm] 等待 300s 限流窗口复位后重试'; \
+           sleep 60; \
+         done; \
+         exit 1",
         repo = repo,
         model_dir = model_dir,
         PIP_INDEX_URL = PIP_INDEX_URL,
@@ -1108,6 +1128,10 @@ mod tests {
         assert!(
             script.contains("uv pip install"),
             "应使用 uv 安装 huggingface_hub"
+        );
+        assert!(
+            script.contains("https://hf-mirror.com") && script.contains("https://huggingface.co"),
+            "镜像 429 限流时应能回落到官方源"
         );
         assert!(!script.contains("python3 -m pip") && !script.contains("get-pip.py"));
         let out = std::process::Command::new("bash")
