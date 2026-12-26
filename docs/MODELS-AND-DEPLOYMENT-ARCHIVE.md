@@ -312,6 +312,17 @@ API Key 优先级：`[cloud] api_key` 配置 > 台账 `plan.api_key`（部署计
 - **供应链与完整性**：内置模板主/辅助文件 SHA256 登记在 `HASHES`，GGUF 魔数 + `.download.ok` + 非空校验；vLLM 整仓库按 index 声明分片数终检；ComfyUI bundle 上传强校验 SHA256。注意 `CloudPlan.download_sha256` 当前按用户裁决置 `None`（主文件完整性由 GGUF 魔数 + `.download.ok` 保证），辅助文件哈希仍随 `auxiliary_downloads.sha256` 传递。
 - **架构门禁**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（含 `crates/cli/tests/layering.rs` 的 C1–C8 分层断言、code_quality 与 release_assets）。
 
+### 6.1 外部 AI 客户端接入（`connect agent`）
+
+`mangosteen connect agent workbuddy` / `connect agent claude` 只连接**部署成功（Ready）且运行中（Active）**的模型，避免把已停止的历史模型写进客户端配置导致「连接成功但一发消息就报模型不可用」。WorkBuddy 目标写入 `~/.workbuddy/models.json`（JSON 数组，条目含 `id / name / vendor=Custom / url / apiKey / supportsToolCall / supportsImages / supportsReasoning / useCustomProtocol`），写前备份、0600 原子写；`--print` 仅预览不落盘，已有未知字段在 upsert 时保留。WorkBuddy 侧因产品特性 `CustomModelIdPrefix` 会给用户自定义模型统一加 `custom-local:` 前缀，这是客户端命名策略，请求仍走条目里的 `url`。
+
+**接入排障（2026-12-26 于 `qwen3-0.6b-vllm-smoke` 实测确认）**：
+
+1. **`url` 不得带尾斜杠**：`connect.rs::build_document` 生成 `http://127.0.0.1:<port>/v1`。WorkBuddy 直接在其后拼 `/chat/completions`，带 `/` 会形成 `/v1//chat/completions`，网关返回 **405**（`POST /v1//chat/completions` 无路由）。若历史配置残留 `/v1/`，重跑 `mangosteen connect agent workbuddy` 即可按 `vendor+url` 归一化 upsert 修正。
+2. **`maxOutputTokens` 必须小于 `max_model_len` 且留足提示词余量**：vLLM 校验 `prompt_tokens + max_tokens ≤ max_model_len`，`qwen3-0.6b-vllm-smoke` 为 8192，配置 65536 或 8192 均返回 **400**；按 `maxOutputTokens=2048`（`maxInputTokens=8192`）配置后，带 2415 prompt tokens 的请求正常返回 200。
+3. **能力标记须与真实模型一致**：从其他模型条目改名复用时容易残留 `onlyReasoning` / `reasoning` / `supportsImages: true` 等字段，需按实际能力修正（纯文本小模型应设 `supportsImages=false`、`supportsReasoning=false` 并移除 `onlyReasoning`/`reasoning`）。
+4. 排查顺序：`mangosteen connect agent workbuddy --print` 核对将写入的字段 → 查 `~/Library/Application Support/mangosteen/logs/audit-YYYYMMDD.log` 中 `/v1/...` 的状态码（405 查尾斜杠、400 查 `max_tokens`）→ 修改后重启 WorkBuddy 或在设置页重载模型列表。
+
 ---
 
 ## 七、扩展新模型 / 新引擎的标准路径

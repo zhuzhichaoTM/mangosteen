@@ -412,8 +412,9 @@ fn build_document(
     key: &str,
     port: u16,
 ) -> serde_json::Value {
-    // 与用户现有条目的尾斜杠格式保持一致
-    let base_url = format!("http://127.0.0.1:{port}/v1/");
+    // 不带尾斜杠：WorkBuddy 会直接拼接 `/chat/completions`，带 `/` 会形成
+    // `/v1//chat/completions`，Mangosteen 网关返回 405。
+    let base_url = format!("http://127.0.0.1:{port}/v1");
     let norm = base_url.trim_matches('/').to_string();
     let mut arr = existing.unwrap_or_default();
     for model_id in model_ids {
@@ -638,7 +639,7 @@ mod tests {
         assert_eq!(entry["id"], "m1");
         assert_eq!(entry["name"], "m1");
         assert_eq!(entry["vendor"], "Custom");
-        assert_eq!(entry["url"], "http://127.0.0.1:11516/v1/");
+        assert_eq!(entry["url"], "http://127.0.0.1:11516/v1");
         assert_eq!(entry["apiKey"], "k");
         assert_eq!(entry["supportsToolCall"], true);
         assert_eq!(entry["supportsImages"], false);
@@ -648,12 +649,12 @@ mod tests {
 
     #[test]
     fn build_document_upsert_preserves_unknown_fields() {
-        // 模拟用户已手动配置过的条目（带 WorkBuddy 自加字段）
+        // 模拟用户已手动配置过的条目（带尾斜杠与 WorkBuddy 自加字段）
         let existing = vec![serde_json::json!({
             "id": "old-id",
             "name": "old-name",
             "vendor": "Custom",
-            "url": "http://127.0.0.1:11516/v1",
+            "url": "http://127.0.0.1:11516/v1/",
             "apiKey": "old-key",
             "supportsToolCall": false,
             "reasoning": { "defaultEffort": "high" },
@@ -676,7 +677,7 @@ mod tests {
         let existing = vec![serde_json::json!({
             "id": "qwen4-35b-a3b-fp8",
             "vendor": "Custom",
-            "url": "http://127.0.0.1:11516/v1/",
+            "url": "http://127.0.0.1:11516/v1",
             "apiKey": "old-key",
             "supportsReasoning": true,
             "supportsImages": true,
