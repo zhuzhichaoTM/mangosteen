@@ -174,7 +174,7 @@ mangosteen ui --no-open  # 只起服务（SSH / 无桌面环境）
 
 > `qwen4-35b-a3b` 慢下载优化：Strata 自管下载走 modelscope 单连接分块（无 aria2c 进程，实测 ~7 MB/s）；现由框架先用 `aria2c -x16 -s16` 从 hf-mirror 预取 3 个权重文件，按 Strata 格式写 `<file>.done`（`sha256 <hash>`），Strata 启动时直接复用本地权重、跳过重复下载，并提供进度上报与 SHA256 强校验。
 
-逐模型所需权重文件、大小、SHA256 与本地落位见 [`docs/MODEL-FILES-MANIFEST.md`](docs/MODEL-FILES-MANIFEST.md)；用 [`scripts/download-models.sh`](scripts/download-models.sh) 可通过 aria2c 一键多连接预取（`./scripts/download-models.sh --list` 查看体积）。
+逐模型所需权重文件、大小、SHA256 与本地落位见 [`docs/MODEL-FILES-MANIFEST.md`](docs/MODEL-FILES-MANIFEST.md)；用 [`scripts/download-models.sh`](scripts/download-models.sh) 可通过 aria2c 一键多连接预取（`./scripts/download-models.sh --list` 查看体积）。优云智算公共模型库 732 个仓库的功能归类与内置模板命中情况见 [`docs/COMPSHARE-MODEL-LIBRARY.md`](docs/COMPSHARE-MODEL-LIBRARY.md)（6/9 个内置模型可直接复用只读卷 `/model`）。
 
 完整规格、模板契约、部署实现与排障记录见 [`docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md`](docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md)。
 
