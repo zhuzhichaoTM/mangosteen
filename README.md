@@ -5,7 +5,7 @@
 Mangosteen 专注于解决本地资源不足的问题。你只需要说"我要跑这个模型"，它会自动：
 - 评估模型所需的 GPU 资源
 - 从多家云厂商中选择最优的 GPU 节点（价格、延迟、可用性、硬件四维打分）
-- 在该节点上自动化部署开源大模型（支持 llama.cpp 引擎）
+- 在该节点上自动化部署开源大模型（支持 llama.cpp / Strata / vLLM / ComfyUI 四类引擎）
 - 通过 SSH 隧道将推理服务映射到本地 OpenAI 兼容接口
 
 上层应用始终只面对一个 OpenAI 兼容接口。
@@ -121,6 +121,62 @@ mangosteen ui --no-open  # 只起服务（SSH / 无桌面环境）
 > 前端是**内嵌在二进制里的单文件 HTML**，不引 CDN、不引框架、没有构建步骤，
 > 所以离线与内网环境也能正常使用，发布件仍约 1.1 MB。
 
+---
+
+## 支持模型与显卡规格
+
+当前内置 **9 个 `default` 模型模板**，由 `crates/models/build.rs` 编译期自动发现；配套 **llama.cpp / Strata / vLLM / ComfyUI** 四类引擎插件。除 `minimax-h3`（ComfyUI 音视频工作流，豁免对话上下文）外，所有对话模型 **上下文窗口 ≥ 65536（64K 红线）**，并支持 OpenAI / Anthropic `tools + tool_choice=auto` Agent 工具调用、WorkBuddy 与 Claude Code 接入。
+
+标识图例：`✅ 已验证`（真机部署并经网关实测）｜`⏳ 待续验`（模板与算力已就绪，尚待真机跑通）｜`⬜ 未验证`｜`⏸ 豁免`。
+
+### 支持的多模型
+
+| 模型 ID | 引擎 | 默认上下文（按显存自动扩展） | 显存 / 内存 / 磁盘 | 系统盘档位 | 关键能力 | 验证状态 |
+|---|---|---|---|---|---|---|
+| `qwen3-0.6b-vllm-smoke` | vLLM | 65536（YaRN 32K→64K） | 12 / 4 / 4 GiB | 100G | 64K 冒烟、Agent 工具调用、WorkBuddy / Claude | ✅ 已验证 |
+| `qwen2.5-0.5b` | llama.cpp | 262144（YaRN 32K→256K） | 6 / 8 / 4.36 GiB | 100G | f16 KV、jinja、工具调用 | ✅ 已验证 |
+| `qwen3.8-27b` | llama.cpp | 65536 | 28 / 40 / 40 GiB | 100G | 多模态、外置 MTP 投机解码、工具调用 | ✅ 已验证 |
+| `qwen3.8-27b-uncensored` | llama.cpp | 65536 | 28 / 40 / 40 GiB | 100G | 多模态、内嵌 MTP 头、工具调用 | ✅ 已验证 |
+| `qwen3.6-35b-a3b` | Strata | 65536 → 262144 | 24 / 32 / 40 GiB | 100G | 35B MoE 分层加载、视觉、工具调用 | ✅ 已验证 |
+| `qwen4-35b-a3b` | Strata | 65536 → 262144 | 24 / 40 / 80 GiB | 139G | 35B MoE、aria2c 多连接预取 + `.done` 标记跳过 Strata 单连接下载、T2 预处理、工具调用 | ✅ 已验证 |
+| `qwen3.8-flash-next-125b` | Strata | 65536 | 24 / 64 / 80 GiB | 139G | 125B MoE 双分片、视觉、工具调用 | ✅ 已验证 |
+| `qwen4-35b-a3b-fp8` | vLLM | 131072 | 48 / 32 / 20 GiB（`/models` 外挂权重） | 100G | FP8 KV / indexer、工具调用、推理解析 | ⏳ 待续验 |
+| `minimax-h3` | ComfyUI | 4096（占位，不适用对话上下文） | 24 / 64 / 10 GiB（`/models` 外挂权重） | 100G | 7 条作者工作流、音视频生成 | ⏸ 豁免 64K 红线 |
+
+> 系统盘档位由模板 `resource_disk_bytes` 统一推导：默认 100G 盘中系统镜像与推理引擎依赖约占 50G，模型可用约 50G；超出部分按 39G 步长自动扩容（100G → 139G → 178G），仅在需要 139G 及以上时产生额外磁盘费用。`qwen4-35b-a3b-fp8` 与 `minimax-h3` 复用同构 UPFS 只读挂载卷 `/models` 的权重，无需本节点下载，因此落在默认 100G 档。
+
+### 可支持的 GPU 规格与验证标识
+
+以下为优云智算（compshare）当前可选规格；显存不足 64K 门槛的卡由 `resource_vram_bytes → min_vram_bytes` 在选卡阶段直接排除，不静默降档。若 `--gpu-model` 点名的显卡不满足上下文所需显存/内存/磁盘，部署会**主动报错返回**（列出具体缺口、按价格升序的可行规格与 `--gpu-model` 重试命令），不会创建计费节点；请按提示重新选择支持该上下文的规格。所有规格均可选 100G 默认盘或按需扩容至 139G。
+
+| GPU 型号 | 显存 | 规格（vCPU / 内存） | 参考时价 | 可承载模型（64K 起） | 已验证标识 |
+|---|---|---|---|---|---|
+| **RTX 3080Ti** | 12 GiB | 1x12c / 32g | ¥0.700/h（历史报价，当前以 `cloud cheapest` 为准） | `qwen3-0.6b-vllm-smoke` | ✅ **已验证** @ 64K（YaRN + Agent + WorkBuddy / Claude 全链路） |
+| **RTX 3090** | 24 GiB | 1x16c / 64g | ¥1.130/h | 24 GiB 门槛、内存 40/64 GiB 的 Strata 模型：`qwen4-35b-a3b`、`qwen3.8-flash-next-125b`（均 139G） | ✅ **已验证** @ 64K（`qwen4-35b-a3b`、`qwen3.8-flash-next-125b`，含 WorkBuddy / Agent 工具调用） |
+| **V100S** | 32 GiB | 1x10c / 64g | ¥1.340/h | llama.cpp / Strata 中显存门槛 ≤32 GiB 的模型；**vLLM 引擎黑名单排除**（CC 7.0 无内核） | ✅ **已验证** @ 64K / 256K（`qwen2.5-0.5b`、`qwen3.8-27b`） |
+| **RTX 4090** | 24 GiB | 1x14c / 32g、1x16c / 64g | ¥2.030–2.250/h | 24 GiB 门槛模型：`qwen3.6-35b-a3b`、`qwen4-35b-a3b`（139G）、`qwen3.8-flash-next-125b`（139G） | ⏳ 139G 节点已创建成功，模型 Ready 待续验 |
+| **RTX 4090-48G** | 48 GiB | 1x20c / 64g、1x16c / 96g | ¥3.270–3.610/h | 全部 8 个对话模型（含唯一满足 48 GiB 门槛的 `qwen4-35b-a3b-fp8`） | ✅ **已验证** @ 64K / 256K（`qwen3.8-27b-uncensored`、`qwen3.6-35b-a3b`） |
+| **RTX 5090** | 32 GiB | 1x14c / 48g、1x16c / 96g | ¥3.960–4.550/h | 32 GiB 门槛模型（不含需 48 GiB 的 `qwen4-35b-a3b-fp8`） | ⬜ 未验证 |
+
+> 历史测试卡 RTX 2080（11 GiB）曾完成 `qwen3-0.6b-vllm-smoke` 的 8K 冒烟闭环，但在 64K 红线后已被显存门槛排除；vLLM 0.31.0 另在引擎级排除 V100 / V100S / P40 / P100 / K80（CC ≤ 7.0，`torch 2.13+cu130` 无对应内核）。
+
+### 已验证的模型 × 显卡组合
+
+| 模型 | 已验证显卡 | 生效上下文 | 引擎 | 网关实测项 |
+|---|---|---|---|---|
+| `qwen3-0.6b-vllm-smoke` | RTX 3080Ti 12G | 65536 | vLLM | `/v1/models`、普通对话、60,014 prompt tokens 长输入、Agent 工具调用、`/v1/messages`、WorkBuddy / Claude 接入 ✅ |
+| `qwen2.5-0.5b` | V100S 32G | 262144 | llama.cpp | chat / tools / anthropic 全 200，工具调用 `get_weather({"city":"北京"})` ✅ |
+| `qwen3.8-27b` | V100S 32G | 65536 | llama.cpp | chat / tools / anthropic 全 200，工具调用正确 ✅ |
+| `qwen3.8-27b-uncensored` | RTX 4090-48G | 65536 | llama.cpp | chat / tools / anthropic 全 200，工具调用正确 ✅ |
+| `qwen3.6-35b-a3b` | RTX 4090-48G | 262144 | Strata | chat / tools / anthropic 全 200（1024 token 预算下工具调用正确）✅ |
+| `qwen3.8-flash-next-125b` | RTX 3090 24G | 65536 | Strata | `/v1/models`、普通对话、Agent 工具调用（`get_weather({"city":"北京"})`）、WorkBuddy 接入 ✅ |
+| `qwen4-35b-a3b` | RTX 3090 24G | 65536 | Strata | 会话质量评估 200、普通对话、Agent 工具调用（`get_weather({"city":"北京"})`）、WorkBuddy 接入 ✅ |
+
+> `qwen4-35b-a3b` 慢下载优化：Strata 自管下载走 modelscope 单连接分块（无 aria2c 进程，实测 ~7 MB/s）；现由框架先用 `aria2c -x16 -s16` 从 hf-mirror 预取 3 个权重文件，按 Strata 格式写 `<file>.done`（`sha256 <hash>`），Strata 启动时直接复用本地权重、跳过重复下载，并提供进度上报与 SHA256 强校验。
+
+完整规格、模板契约、部署实现与排障记录见 [`docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md`](docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md)。
+
+---
 
 ## 核心概念
 

@@ -353,13 +353,42 @@ impl EnginePlugin for StrataEngine {
                 for line in out.lines().filter(|l| l.contains("[strata-cleanup]")) {
                     eprintln!("{line}");
                 }
-                Ok(())
             }
             Err(e) => {
                 eprintln!("[strata-cleanup] 清理旧 quant 子目录失败（不阻断部署）：{e}");
-                Ok(())
             }
         }
+        // 框架已用 aria2c -x16 -s16 预取到 Strata 平铺目录（含 `.download.ok`），
+        // 按 Strata 的完成标记格式写 `<file>.done`（`sha256 <hash>`），
+        // 让 setup.py 直接复用本地权重、跳过 modelscope 单连接下载（实测 ~7MB/s）。
+        // 37GB 权重计算 sha256 需要数分钟，超时给足 600s；失败不阻断，
+        // Strata 会自行校验并按需补下缺失文件。
+        let mark = format!(
+            "D='{wd}/models/qwen4-35b-a3b'; \
+             [ -d \"$D\" ] || exit 0; \
+             for f in \"$D\"/*.gguf; do \
+               [ -f \"$f\" ] || continue; \
+               [ -s \"$f.download.ok\" ] || continue; \
+               [ -s \"$f.done\" ] && continue; \
+               h=$(sha256sum \"$f\" | awk '{{print $1}}'); \
+               [ -n \"$h\" ] || continue; \
+               printf 'sha256 %s\\n' \"$h\" > \"$f.done\"; \
+               echo \"[strata-prefetch] 完成标记: $(basename \"$f\") $h\"; \
+             done; \
+             echo marked",
+            wd = wd
+        );
+        match remote::ssh_exec(target, &mark, 600) {
+            Ok(out) => {
+                for line in out.lines().filter(|l| l.contains("[strata-prefetch]")) {
+                    eprintln!("{line}");
+                }
+            }
+            Err(e) => {
+                eprintln!("[strata-prefetch] 写入引擎完成标记失败（不阻断部署）：{e}");
+            }
+        }
+        Ok(())
     }
 
     /// 远端拉起：`strata launch --family ... --model ... --yes --no-tui`。

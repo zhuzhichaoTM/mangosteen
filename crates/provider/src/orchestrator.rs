@@ -61,18 +61,24 @@ pub type PickResult = (
 struct CreateCandidate {
     provider: String,
     spec_id: String,
+    region: String,
     price: f64,
 }
 
 impl CreateCandidate {
-    /// 日志标签：`provider · spec_id（¥x.xxx/h）`。
+    /// 日志标签：`provider · spec_id [region]（¥x.xxx/h）`。
     ///
-    /// 带上价格是刻意的——排障时最常问的就是「它为什么先试这个贵的」，
-    /// 价格直接印在日志里，一眼就能看出顺序对不对。
+    /// 带上价格与地域是刻意的——排障时最常问的就是「它为什么先试这个贵的」
+    /// 以及「创建打到了哪个可用区」，都直接印在日志里。
     fn label(&self) -> String {
+        let region = if self.region.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", self.region)
+        };
         format!(
-            "{} · {}（¥{:.3}/h）",
-            self.provider, self.spec_id, self.price
+            "{} · {}{}（¥{:.3}/h）",
+            self.provider, self.spec_id, region, self.price
         )
     }
 }

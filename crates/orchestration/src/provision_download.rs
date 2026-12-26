@@ -95,6 +95,11 @@ impl Orchestrator {
         // 插件下载可能长达数小时（vLLM FP8 整仓库 60GB+）且**不经过**
         // 下方 manifest 的进度回调——看门狗会误杀。起独立心跳线程按 30s
         // 周期 touch 台账，插件返回后停掉（与健康检查阶段心跳同模式）。
+        // 引擎自管权重（如 Strata qwen4 家族）：引擎内置下载器走 modelscope
+        // 单连接分块（实测 ~7 MB/s、37GB 需 ~40min，且无 aria2c 进程）。
+        // 由框架先用 aria2c -x16 -s16 多连接预取到引擎落盘目录并写引擎完成
+        // 标记（`.done`），引擎启动后跳过下载、直接进入 T2 预处理与加载。
+        let mut engine_managed_prefetch = false;
         if let Some(plugin) = mangosteen_engine::plugin::plugin_for(cloud_plan.engine.engine) {
             stage_enter(
                 sink,
@@ -102,19 +107,18 @@ impl Orchestrator {
                 "准备模型仓库（插件多态分发）".to_string(),
             );
             // 下载所有权由插件声明（通用能力，非引擎分支）：EngineManaged
-            // 表示引擎按名自管下载 + 预处理，框架跳过 manifest 下载阶段。
-            // 清理历史遗留布局也属于引擎自己的存储知识，交给插件执行。
+            // 表示引擎按名管理权重 + 预处理；框架仍负责高速预取与完成标记，
+            // 清理历史遗留布局属于引擎自己的存储知识，交给插件执行。
             if plugin.model_provisioning(&cloud_plan.engine.extra_args)
                 == mangosteen_engine::plugin::ModelProvisioning::EngineManaged
             {
                 plugin.prepare_engine_managed_model(ssh, workdir, &cloud_plan.engine.extra_args)?;
-                stage_done(
+                engine_managed_prefetch = true;
+                stage_enter(
                     sink,
                     DeployStage::Downloading,
-                    "模型下载由引擎自管（按名下载 + 预处理），框架仅做实例准备与健康检查"
-                        .to_string(),
+                    "引擎自管模型：框架 aria2c 多连接预取权重（跳过引擎单连接下载）".to_string(),
                 );
-                return Ok(());
             }
             let beat_id = id.to_string();
             let beat_state = self.state.clone();
@@ -392,6 +396,13 @@ impl Orchestrator {
                 stage: "模型下载".to_string(),
                 reason: format!("主模型文件不存在或为空：{}", cloud_plan.model_path),
             });
+        }
+        // 引擎自管模型：框架预取已完成，通知插件写引擎完成标记（Strata `.done`），
+        // 让引擎启动后直接复用本地权重，跳过其内置的单连接下载。
+        if engine_managed_prefetch {
+            if let Some(plugin) = mangosteen_engine::plugin::plugin_for(cloud_plan.engine.engine) {
+                plugin.prepare_engine_managed_model(ssh, workdir, &cloud_plan.engine.extra_args)?;
+            }
         }
         sink(
             DeployStage::Downloading,

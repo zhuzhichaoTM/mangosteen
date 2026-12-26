@@ -164,8 +164,18 @@ impl<T: Transport> CompshareDriver<T> {
     /// 返回 `Ok(None)` 表示可用区列表里查不到当前可用区（不阻断，交由创建时的
     /// 真实校验兜底）；`Ok(Some(zone))` 表示找到了对应可用区。
     pub fn check_zone_image_compat(&self) -> MnResult<Option<crate::compshare::model::ZoneInfo>> {
-        let r = self.client.zones_filtered(Some(&self.config.region))?;
-        let found = r.zones.into_iter().find(|z| z.zone == self.config.zone);
+        self.check_zone_image_compat_for(&self.client, &self.config.region, &self.config.zone)
+    }
+
+    /// 对指定地域/可用区的 scoped client 执行镜像兼容性检查。
+    fn check_zone_image_compat_for<U: Transport>(
+        &self,
+        client: &CompshareClient<U>,
+        region: &str,
+        zone: &str,
+    ) -> MnResult<Option<crate::compshare::model::ZoneInfo>> {
+        let r = client.zones_filtered(Some(region))?;
+        let found = r.zones.into_iter().find(|z| z.zone == zone);
         if let Some(z) = &found {
             // 配置里没有显式声明镜像类型，本项目的镜像均为平台系统镜像
             if !z.supports_image_type("System") {
@@ -176,8 +186,8 @@ impl<T: Transport> CompshareDriver<T> {
                         "可用区 {}/{}（{}）不支持系统镜像，创建实例会被厂商拒绝。\
                          该可用区为{}可用区，仅支持容器镜像；\
                          请改用虚机可用区（如 cn-wlcb-01 华北二A）。",
-                        self.config.region,
-                        self.config.zone,
+                        region,
+                        zone,
                         z.describe,
                         z.resource_kind()
                     ),
@@ -185,6 +195,40 @@ impl<T: Transport> CompshareDriver<T> {
             }
         }
         Ok(found)
+    }
+
+    /// 按候选规格所属地域派生 scoped client；与配置地域一致或未指定时返回 `None`。
+    ///
+    /// 优云 `CreateCompShareInstance` / `CheckCompShareResourceCapacity` 均按
+    /// `Region`/`Zone` 作用域执行；若候选规格在 `cn-bj2` 而驱动默认 `cn-wlcb`，
+    /// 直接复用默认 client 都会在错误可用区查库存并报 `[226604] 当前无库存`。
+    fn client_for_region(
+        &self,
+        region: Option<&str>,
+    ) -> MnResult<Option<(CompshareClient<&T>, String)>> {
+        let Some(region) = region.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        if region == self.config.region {
+            return Ok(None);
+        }
+        let zones = self.client.zones_filtered(Some(region))?.zones;
+        // 同一地域下可能同时存在容器可用区与虚机可用区（如 cn-bj2-03 为容器区、
+        // 不支持系统镜像）。优先选支持系统镜像的虚机可用区，避免误撞 226603。
+        let zone = zones
+            .iter()
+            .find(|z| z.region == region && z.supports_image_type("System"))
+            .or_else(|| zones.iter().find(|z| z.region == region))
+            .map(|z| z.zone.clone())
+            .ok_or_else(|| MnError::Provider {
+                provider: self.name.clone(),
+                code: "zone_not_found".to_string(),
+                message: format!("地域 {region} 未返回可用区信息，无法创建实例"),
+            })?;
+        let client = self
+            .client
+            .with_scope(self.client.transport(), region, &zone)?;
+        Ok(Some((client, zone)))
     }
 
     /// 自动创建到「可服务」状态：**库存检查 → 创建 → 等待 Running**。
@@ -246,45 +290,57 @@ impl<T: Transport> CompshareDriver<T> {
         }
     }
 
-    /// 创建前的库存检查。
+    /// 用给定地域作用域执行库存预检（与创建地域保持一致）。
     ///
     /// 厂商文档明确要求：判库存必须用本接口，不能用 Describe 类接口代替。
-    fn ensure_capacity(
+    fn ensure_capacity_with<U: Transport>(
         &self,
-        gpu_type: &str,
-        gpu: u32,
-        cpu: u32,
-        memory_gb: u64,
-        disk_size_gb: u32,
+        scope: &RegionScope<'_, U>,
+        p: &CapacityParams<'_>,
     ) -> MnResult<()> {
         let req = CapacityRequest {
-            gpu_type: gpu_type.to_string(),
+            gpu_type: p.gpu_type.to_string(),
             machine_type: self.config.machine_type.clone(),
             cpu_platform: self.config.cpu_platform.clone(),
             image_id: self.config.image_id.clone(),
             charge_type: self.config.charge_type.clone(),
             disk_type: self.config.disk_type.clone(),
-            disk_size_gb,
+            disk_size_gb: p.disk_size_gb,
         };
-        let resp = self.client.check_capacity(&req)?;
-        if resp.is_enough(gpu, cpu, memory_gb) {
+        let resp = scope.client.check_capacity(&req)?;
+        if resp.is_enough(p.gpu, p.cpu, p.memory_gb) {
             return Ok(());
         }
         Err(provider_error(
             &self.name,
             codes::RESOURCE_NOT_ENOUGH,
             &format!(
-                "规格 {gpu_type} {gpu}卡/{cpu}核/{memory_gb}GB 当前无库存\
+                "规格 {} {}卡/{}核/{}GB 当前无库存\
                  （可用区 {}/{}，镜像 {}）",
-                self.config.region, self.config.zone, self.config.image_id
+                p.gpu_type,
+                p.gpu,
+                p.cpu,
+                p.memory_gb,
+                scope.region,
+                scope.zone,
+                self.config.image_id
             ),
         ))
     }
 
     /// 查询单个实例的厂商原始结构。
     fn describe_raw(&self, id: &str) -> MnResult<UHost> {
+        self.describe_raw_with(&self.client, id)
+    }
+
+    /// 用给定作用域 client 查询单个实例的厂商原始结构。
+    fn describe_raw_with<U: Transport>(
+        &self,
+        client: &CompshareClient<U>,
+        id: &str,
+    ) -> MnResult<UHost> {
         let ids = [id.to_string()];
-        let resp = self.client.describe_instances(Some(&ids), PAGE_LIMIT, 0)?;
+        let resp = client.describe_instances(Some(&ids), PAGE_LIMIT, 0)?;
         // 服务端可能忽略过滤参数返回全部实例，这里再按 ID 精确匹配一次
         resp.uhost_set
             .into_iter()
@@ -793,7 +849,7 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
     }
 
     fn create(&self, spec_id: &str, name: Option<&str>) -> MnResult<Instance> {
-        self.create_inner(spec_id, name, None, None)
+        self.create_inner(spec_id, name, None, None, None)
     }
 
     /// 创建实例（带镜像覆写，2026-12-07）。
@@ -810,7 +866,7 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
         image_id: Option<&str>,
     ) -> MnResult<Instance> {
         let override_id = image_id.map(str::trim).filter(|s| !s.is_empty());
-        self.create_inner(spec_id, name, override_id, None)
+        self.create_inner(spec_id, name, override_id, None, None)
     }
 
     fn create_with_options(
@@ -819,9 +875,10 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
         name: Option<&str>,
         image_id: Option<&str>,
         disk_size_gb: Option<u32>,
+        region: Option<&str>,
     ) -> MnResult<Instance> {
         let override_id = image_id.map(str::trim).filter(|s| !s.is_empty());
-        self.create_inner(spec_id, name, override_id, disk_size_gb)
+        self.create_inner(spec_id, name, override_id, disk_size_gb, region)
     }
 
     fn start(&self, instance_id: &str) -> MnResult<Instance> {
@@ -1028,6 +1085,33 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
     }
 }
 
+/// 地域作用域：把 scoped client 与 region/zone 打包，供跨地域创建链路复用。
+struct RegionScope<'a, U: Transport> {
+    client: &'a CompshareClient<U>,
+    region: &'a str,
+    zone: &'a str,
+}
+
+/// 库存预检参数对象（遵守 C12：函数入参 ≤5）。
+struct CapacityParams<'a> {
+    gpu_type: &'a str,
+    gpu: u32,
+    cpu: u32,
+    memory_gb: u64,
+    disk_size_gb: u32,
+}
+
+/// 实例创建参数对象（遵守 C12：函数入参 ≤5）。
+struct CreateInnerParams<'a> {
+    name: Option<&'a str>,
+    image_override: Option<&'a str>,
+    disk_size_gb: u32,
+    gpu_type: &'a str,
+    gpu: u32,
+    cpu: u32,
+    memory_gb: u64,
+}
+
 impl<T: Transport> CompshareDriver<T> {
     /// 创建实例的公共实现。`image_override` 为 `Some` 时直接使用该镜像，
     /// `None` 时按 GPU 型号回落（`image_id_for_gpu`）。
@@ -1037,6 +1121,7 @@ impl<T: Transport> CompshareDriver<T> {
         name: Option<&str>,
         image_override: Option<&str>,
         disk_override: Option<u32>,
+        region: Option<&str>,
     ) -> MnResult<Instance> {
         let disk_size_gb = disk_override
             .filter(|&gb| gb >= self.config.disk_size_gb)
@@ -1048,10 +1133,49 @@ impl<T: Transport> CompshareDriver<T> {
                 self.config.gpu_types
             )));
         }
+        let p = CreateInnerParams {
+            name,
+            image_override,
+            disk_size_gb,
+            gpu_type: &gpu_type,
+            gpu,
+            cpu,
+            memory_gb,
+        };
 
+        // 候选规格可能属于非默认地域（如 cn-bj2 的 RTX 4090），
+        // 必须按该地域派生 scoped client，否则库存预检与创建都会打在
+        // 默认地域上并误报 `[226604] 该规格当前无库存`。
+        let scoped = self.client_for_region(region)?;
+        match &scoped {
+            Some((client, zone)) => self.create_inner_on(
+                &RegionScope {
+                    client,
+                    region: region.unwrap_or(""),
+                    zone,
+                },
+                &p,
+            ),
+            None => self.create_inner_on(
+                &RegionScope {
+                    client: &self.client,
+                    region: &self.config.region,
+                    zone: &self.config.zone,
+                },
+                &p,
+            ),
+        }
+    }
+
+    fn create_inner_on<U: Transport>(
+        &self,
+        scope: &RegionScope<'_, U>,
+        p: &CreateInnerParams<'_>,
+    ) -> MnResult<Instance> {
+        let client = scope.client;
         // 1. 可用区与镜像兼容性（避免走到创建才被 226603 拒绝）
         //    查不到可用区信息时不阻断——交由后续真实校验兜底。
-        self.check_zone_image_compat()?;
+        self.check_zone_image_compat_for(client, scope.region, scope.zone)?;
 
         // 2. 库存预检（可按配置关闭）
         //
@@ -1059,35 +1183,45 @@ impl<T: Transport> CompshareDriver<T> {
         // 单独查或直接创建都成功。关掉后由真实创建失败（226604）兜底，
         // 编排器据此换下一个候选——语义一致，但不会误杀可用节点。
         if self.config.require_stock {
-            self.ensure_capacity(&gpu_type, gpu, cpu, memory_gb, disk_size_gb)?;
+            self.ensure_capacity_with(
+                scope,
+                &CapacityParams {
+                    gpu_type: p.gpu_type,
+                    gpu: p.gpu,
+                    cpu: p.cpu,
+                    memory_gb: p.memory_gb,
+                    disk_size_gb: p.disk_size_gb,
+                },
+            )?;
         }
 
         // 3. 提交创建（自带随机密码：厂商自动生成的密码不通过 API 返回，
         //    拿不到就无法完成首次 SSH 免密配置）
         let login_password = generate_login_password();
         let req = CreateRequest {
-            gpu_type: gpu_type.clone(),
-            gpu,
-            cpu,
-            memory_mb: CompshareConfig::memory_mb(memory_gb),
+            gpu_type: p.gpu_type.to_string(),
+            gpu: p.gpu,
+            cpu: p.cpu,
+            memory_mb: CompshareConfig::memory_mb(p.memory_gb),
             // 镜像选择（2026-12-07 四层优先级）：显式覆写（模板 image_id /
             // CLI --image）> 默认 compshareImage-1t4xyz67cfmh（CUDA 13.2
             // 环境）；无覆写时 P40/V100S 老卡回落 compshareImage-1k99rzcvdg6j。
-            image_id: image_override
+            image_id: p
+                .image_override
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| image_id_for_gpu(&self.config.image_id, &gpu_type)),
+                .unwrap_or_else(|| image_id_for_gpu(&self.config.image_id, p.gpu_type)),
             machine_type: self.config.machine_type.clone(),
             cpu_platform: self.config.cpu_platform.clone(),
             charge_type: self.config.charge_type.clone(),
             disk_type: self.config.disk_type.clone(),
-            disk_size_gb,
-            name: Some(self.config.instance_name(name.unwrap_or(""))),
+            disk_size_gb: p.disk_size_gb,
+            name: Some(self.config.instance_name(p.name.unwrap_or(""))),
             remark: Some(self.config.remark.clone()),
             quantity: None,
             login_mode: Some("Password".to_string()),
             password_b64: Some(super::base64::encode(login_password.as_bytes())),
         };
-        let resp = self.client.create_instance(&req)?;
+        let resp = client.create_instance(&req)?;
         let id = resp
             .uhost_ids
             .first()
@@ -1102,16 +1236,16 @@ impl<T: Transport> CompshareDriver<T> {
         //    否则编排器拿不到 ID，回滚就无从谈起，实例会持续计费。
         //    describe 响应不含密码，这里必须把创建时设置的密码写回，
         //    供给流程的第一步（用密码装公钥）才有凭证可用。
-        let mut inst = match self.describe_raw(&id) {
+        let mut inst = match self.describe_raw_with(client, &id) {
             Ok(u) => mapping::to_instance(&self.name, &u, &self.config.image_id),
             Err(_) => self.placeholder_instance(PlaceholderInstanceParams {
                 id: &id,
-                gpu_type: &gpu_type,
-                gpu,
-                cpu,
-                memory_gb,
-                tag: name,
-                disk_size_gb,
+                gpu_type: p.gpu_type,
+                gpu: p.gpu,
+                cpu: p.cpu,
+                memory_gb: p.memory_gb,
+                tag: p.name,
+                disk_size_gb: p.disk_size_gb,
             }),
         };
         inst.network.ssh_password = Some(login_password);

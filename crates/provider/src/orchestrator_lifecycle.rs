@@ -259,7 +259,16 @@ impl CloudOrchestrator {
             );
         }
 
-        let (_best, ranked, _all) = self.pick(constraints)?;
+        let (_best, ranked, all) = self.pick(constraints)?;
+        // 用户点名了 GPU 型号，但该型号全部规格都被上下文资源门槛拒绝时，
+        // 主动报错返回，不进入创建流程；报错里给出具体缺口与可重新选择的最小规格。
+        reject_incompatible_gpu(
+            requested_gpu_owned.as_deref(),
+            constraints,
+            plan.engine.context_size,
+            &all,
+            &ranked,
+        )?;
         // 用户指定了 GPU 型号时（CLI `--gpu-model 3080Ti` / UI 选定卡型）：
         // **只在该型号的规格里创建**，且不受库存字段影响——优云的库存查询
         // 是模拟调度（对能开出来的机器也返回 false），「先过滤库存再创建」
@@ -282,6 +291,7 @@ impl CloudOrchestrator {
             .map(|c| CreateCandidate {
                 provider: c.provider.clone(),
                 spec_id: c.spec_id.clone(),
+                region: c.region.clone(),
                 price: c.price_per_hour,
             })
             .collect();
@@ -415,6 +425,141 @@ fn normalize_gpu_match_key(s: &str) -> String {
         .collect()
 }
 
+/// 所选 GPU 不满足上下文所需资源门槛时，主动报错并返回可重新选择的可行规格。
+///
+/// 触发条件：用户显式点名 `--gpu-model`（或 UI 选定卡型），平台上确实有该型号规格，
+/// 但全部被 `constraints`（显存/内存/磁盘/引擎黑名单/价格上限）拒绝。
+/// 此时**不创建任何云资源**，报错给出：
+/// 1. 具体缺口（例如「显存需 ≥24.0 GiB，该型号最大 12.0 GiB」）；
+/// 2. 按价格升序去重的最多 3 个可行规格，供用户重新选择；
+/// 3. 带 `--gpu-model <推荐型号>` 的重试命令。
+///
+/// 自动选卡（`requested_gpu = None`）或所选型号本身不存在时返回 `Ok(())`，
+/// 分别由 `pick` 与「没有匹配型号」分支负责报错。
+fn reject_incompatible_gpu(
+    requested_gpu: Option<&str>,
+    constraints: &SelectionConstraints,
+    context_size: u32,
+    all: &[(String, AvailableSpec)],
+    ranked: &[ScoredCandidate],
+) -> MnResult<()> {
+    let Some(want) = requested_gpu
+        .map(normalize_gpu_match_key)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let matched: Vec<&AvailableSpec> = all
+        .iter()
+        .filter(|(_, c)| normalize_gpu_match_key(&c.spec.gpu.model).contains(&want))
+        .map(|(_, c)| c)
+        .collect();
+    if matched.is_empty() {
+        return Ok(());
+    }
+    // 该型号有满足全部硬约束的规格 → 允许继续创建
+    if ranked
+        .iter()
+        .any(|c| normalize_gpu_match_key(&c.gpu_model).contains(&want))
+    {
+        return Ok(());
+    }
+
+    let gib = (1u64 << 30) as f64;
+    let best = matched
+        .iter()
+        .max_by_key(|c| {
+            (
+                c.spec.gpu.total_vram_bytes(),
+                c.spec.memory_bytes,
+                c.spec.disk_bytes,
+            )
+        })
+        .expect("matched 非空");
+    let mut gaps = Vec::new();
+    if best.spec.gpu.total_vram_bytes() < constraints.min_vram_bytes {
+        gaps.push(format!(
+            "显存不足（需 ≥{:.1} GiB，该型号最大 {:.1} GiB）",
+            constraints.min_vram_bytes as f64 / gib,
+            best.spec.gpu.total_vram_bytes() as f64 / gib
+        ));
+    }
+    if best.spec.memory_bytes < constraints.min_memory_bytes {
+        gaps.push(format!(
+            "内存不足（需 ≥{:.1} GiB，该型号最大 {:.1} GiB）",
+            constraints.min_memory_bytes as f64 / gib,
+            best.spec.memory_bytes as f64 / gib
+        ));
+    }
+    if best.spec.disk_bytes < constraints.min_disk_bytes {
+        gaps.push(format!(
+            "磁盘不足（需 ≥{:.1} GiB，该型号最大 {:.1} GiB）",
+            constraints.min_disk_bytes as f64 / gib,
+            best.spec.disk_bytes as f64 / gib
+        ));
+    }
+    let gpu_norm = normalize_gpu_match_key(&best.spec.gpu.model).to_ascii_uppercase();
+    if constraints
+        .excluded_gpu_models
+        .iter()
+        .any(|x| normalize_gpu_match_key(x).to_ascii_uppercase() == gpu_norm)
+    {
+        gaps.push("该推理引擎不支持此 GPU 型号（已列入黑名单）".to_string());
+    }
+    if let Some(max) = constraints.max_price_per_hour {
+        if best.price.per_hour_cny > max {
+            gaps.push(format!(
+                "时价 ¥{:.3}/h 超出 --max-price ¥{:.2}/h",
+                best.price.per_hour_cny, max
+            ));
+        }
+    }
+    if gaps.is_empty() {
+        gaps.push("不满足当前节点约束".to_string());
+    }
+
+    let mut reason = format!(
+        "GPU 型号 `{}` 无法承载上下文 {context_size} tokens 的资源要求，已主动拒绝创建节点：{}。",
+        requested_gpu.unwrap_or_default(),
+        gaps.join("；")
+    );
+
+    // 可行规格按价格升序去重（同型号只保留最便宜的一条），最多给 3 条建议
+    let mut suggestions: Vec<&ScoredCandidate> = Vec::new();
+    for c in ranked.iter().filter(|c| c.price_per_hour > 0.0) {
+        if suggestions.iter().any(|s| s.gpu_model == c.gpu_model) {
+            continue;
+        }
+        suggestions.push(c);
+        if suggestions.len() == 3 {
+            break;
+        }
+    }
+    if suggestions.is_empty() {
+        reason.push_str(
+            " 当前约束下没有可行规格，请放宽 --max-price 或降低上下文要求后重新选择。",
+        );
+    } else {
+        reason.push_str(" 请重新选择支持该上下文的 GPU 规格：");
+        for c in &suggestions {
+            reason.push_str(&format!(
+                "\n  - {}（{} / {}）：显存 {:.1} GiB、内存 {:.1} GiB、¥{:.3}/h",
+                c.gpu_model,
+                c.spec_id,
+                c.region,
+                c.vram_bytes as f64 / gib,
+                c.memory_bytes.unwrap_or(0) as f64 / gib,
+                c.price_per_hour
+            ));
+        }
+        reason.push_str(&format!(
+            "\n 重新部署：mangosteen deploy <模型> --gpu-model {}",
+            suggestions[0].gpu_model
+        ));
+    }
+    Err(MnError::NoViableCandidate { reason })
+}
+
 #[cfg(test)]
 mod gpu_match_tests {
     use super::normalize_gpu_match_key;
@@ -428,5 +573,122 @@ mod gpu_match_tests {
         assert!(!spec.contains(&normalize_gpu_match_key("RTX3090")));
         assert!(normalize_gpu_match_key("RTX 3090")
             .contains(&normalize_gpu_match_key("RTX3090")));
+    }
+}
+
+#[cfg(test)]
+mod gpu_context_guard_tests {
+    use super::reject_incompatible_gpu;
+    use mangosteen_core::cloud::{AvailableSpec, InstanceSpec, PriceQuote};
+    use mangosteen_core::policy::{ScoredCandidate, SelectionConstraints};
+    use mangosteen_core::MnError;
+
+    const GIB: u64 = 1 << 30;
+
+    fn spec(gpu: &str, spec_id: &str, vram_gib: u64, mem_gib: u64, price: f64) -> AvailableSpec {
+        AvailableSpec {
+            spec_id: spec_id.to_string(),
+            spec: InstanceSpec {
+                cpu_cores: 12,
+                memory_bytes: mem_gib * GIB,
+                disk_bytes: 100 * GIB,
+                gpu: mangosteen_core::cloud::GpuSpec {
+                    model: gpu.to_string(),
+                    count: 1,
+                    vram_bytes: vram_gib * GIB,
+                },
+                image: String::new(),
+            },
+            price: PriceQuote {
+                per_hour_cny: price,
+                billing_granularity_secs: 0,
+                spot_release_allowed: false,
+                note: None,
+            },
+            region: "cn-wlcb".to_string(),
+            stock: Some(1),
+            extra: Default::default(),
+        }
+    }
+
+    fn scored(c: &AvailableSpec) -> ScoredCandidate {
+        ScoredCandidate {
+            provider: "compshare".to_string(),
+            spec_id: c.spec_id.clone(),
+            gpu_model: c.spec.gpu.model.clone(),
+            region: c.region.clone(),
+            price_per_hour: c.price.per_hour_cny,
+            latency_ms: None,
+            vram_bytes: c.spec.gpu.total_vram_bytes(),
+            score_price: 0.0,
+            score_latency: 0.0,
+            score_availability: 0.0,
+            score_hardware: 0.0,
+            score_total: 0.0,
+            tier: None,
+            memory_bytes: Some(c.spec.memory_bytes),
+            cpu_cores: Some(c.spec.cpu_cores),
+            disk_bytes: Some(c.spec.disk_bytes),
+        }
+    }
+
+    fn constraints() -> SelectionConstraints {
+        SelectionConstraints {
+            min_vram_bytes: 24 * GIB,
+            min_memory_bytes: 40 * GIB,
+            min_disk_bytes: 80 * GIB,
+            ..SelectionConstraints::default()
+        }
+    }
+
+    #[test]
+    fn offending_gpu_reports_gaps_and_suggestions() {
+        let all = vec![
+            ("compshare".into(), spec("RTX 3080TI", "3080Ti/1x12c/32g", 12, 32, 0.7)),
+            ("compshare".into(), spec("RTX 3090", "3090/1x16c/64g", 24, 64, 1.13)),
+            ("compshare".into(), spec("V100S", "V100S/1x10c/64g", 32, 64, 1.34)),
+        ];
+        let cons = constraints();
+        let ranked: Vec<ScoredCandidate> = all
+            .iter()
+            .filter(|(_, c)| cons.admits("compshare", c))
+            .map(|(_, c)| scored(c))
+            .collect();
+        let err = reject_incompatible_gpu(Some("3080TI"), &cons, 65536, &all, &ranked)
+            .expect_err("3080Ti 不满足 64K 门槛，必须主动报错");
+        let MnError::NoViableCandidate { reason } = err else {
+            panic!("应为 NoViableCandidate");
+        };
+        assert!(reason.contains("65536"), "{reason}");
+        assert!(reason.contains("显存不足"), "{reason}");
+        assert!(reason.contains("内存不足"), "{reason}");
+        assert!(reason.contains("RTX 3090"), "{reason}");
+        assert!(reason.contains("¥1.130/h"), "{reason}");
+        assert!(reason.contains("--gpu-model RTX 3090"), "{reason}");
+        assert!(!reason.contains("RTX 3080TI（"), "{reason}");
+    }
+
+    #[test]
+    fn satisfying_gpu_is_allowed() {
+        let all = vec![
+            ("compshare".into(), spec("RTX 3080TI", "3080Ti/1x12c/32g", 12, 32, 0.7)),
+            ("compshare".into(), spec("RTX 3090", "3090/1x16c/64g", 24, 64, 1.13)),
+        ];
+        let cons = constraints();
+        let ranked: Vec<ScoredCandidate> = all
+            .iter()
+            .filter(|(_, c)| cons.admits("compshare", c))
+            .map(|(_, c)| scored(c))
+            .collect();
+        assert!(reject_incompatible_gpu(Some("RTX3090"), &cons, 65536, &all, &ranked).is_ok());
+        assert!(reject_incompatible_gpu(None, &cons, 65536, &all, &ranked).is_ok());
+    }
+
+    #[test]
+    fn unknown_gpu_defers_to_existing_branch() {
+        let all = vec![("compshare".into(), spec("RTX 3090", "3090/1x16c/64g", 24, 64, 1.13))];
+        let cons = constraints();
+        let ranked = vec![scored(&all[0].1)];
+        assert!(reject_incompatible_gpu(Some("P40"), &cons, 65536, &all, &ranked).is_ok());
     }
 }

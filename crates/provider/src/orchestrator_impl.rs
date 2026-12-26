@@ -101,9 +101,15 @@ impl CloudOrchestrator {
             .cloned()
             .ok_or_else(|| MnError::NoViableCandidate {
                 reason: format!(
-                    "{} 个候选规格均不满足约束（最低显存 {:.1} GiB）",
+                    "{} 个候选规格均不满足上下文所需资源约束（最低显存 {:.1} GiB、内存 {:.1} GiB、磁盘 {:.1} GiB{}）；请重新选择更大显存的 GPU 或放宽价格上限",
                     candidates.len(),
-                    constraints.min_vram_bytes as f64 / (1u64 << 30) as f64
+                    constraints.min_vram_bytes as f64 / (1u64 << 30) as f64,
+                    constraints.min_memory_bytes as f64 / (1u64 << 30) as f64,
+                    constraints.min_disk_bytes as f64 / (1u64 << 30) as f64,
+                    constraints
+                        .max_price_per_hour
+                        .map(|p| format!("，价格上限 ¥{p:.2}/h"))
+                        .unwrap_or_default()
                 ),
             })?;
         Ok((best, ranked, candidates))
@@ -167,6 +173,7 @@ impl CloudOrchestrator {
             .map(|(p, s)| CreateCandidate {
                 provider: p.clone(),
                 spec_id: s.spec_id.clone(),
+                region: s.region.clone(),
                 price: s.price.per_hour_cny,
             })
             .collect();
@@ -231,6 +238,7 @@ impl CloudOrchestrator {
                     name,
                     requested_image_id,
                     requested_disk_size_gb,
+                    Some(&cand.region),
                 ) {
                     Ok(i) => {
                         eprintln!("[cloud] ✓ 已创建 {label} → {}", i.id);

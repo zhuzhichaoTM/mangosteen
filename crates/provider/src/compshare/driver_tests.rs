@@ -1100,7 +1100,7 @@ fn create_with_options_requests_expanded_disk() {
     ]);
     let d = driver(v);
     let inst = d
-        .create_with_options("4090/1x16c/64g", Some("11435"), None, Some(139))
+        .create_with_options("4090/1x16c/64g", Some("11435"), None, Some(139), None)
         .unwrap();
     assert_eq!(inst.id, "uhost-bigdisk");
     assert_eq!(inst.spec.disk_bytes, 139 * 1024 * 1024 * 1024);
@@ -1125,5 +1125,59 @@ fn create_with_options_requests_expanded_disk() {
     assert!(
         cap.contains("Size=139"),
         "库存预检口径必须与创建一致：{cap}"
+    );
+}
+
+#[test]
+fn create_with_options_uses_candidate_region_scope() {
+    let zones = r#"{"RetCode":0,"ZoneInfo":[
+        {"Region":"cn-wlcb","RegionId":1000039,"Zone":"cn-wlcb-01","ZoneId":10027,
+         "Describe":"华北二A","IsPod":false,"UnsupportedImageTypes":[]},
+        {"Region":"cn-bj2","RegionId":1000040,"Zone":"cn-bj2-03","ZoneId":10030,
+         "Describe":"华北一C","IsPod":true,"UnsupportedImageTypes":["System"]},
+        {"Region":"cn-bj2","RegionId":1000040,"Zone":"cn-bj2-01","ZoneId":10028,
+         "Describe":"华北一B","IsPod":false,"UnsupportedImageTypes":[]}
+    ]}"#;
+    let v = FakeVendor::new(vec![
+        ("DescribeCompShareSupportZone", zones.to_string()),
+        (
+            "CheckCompShareResourceCapacity",
+            r#"{"RetCode":0,"Specs":[{"Gpu":1,"Cpu":14,"Mem":32,"ResourceEnough":true}]}"#
+                .to_string(),
+        ),
+        (
+            "CreateCompShareInstance",
+            r#"{"RetCode":0,"UHostIds":["uhost-bj2"]}"#.to_string(),
+        ),
+        (
+            "DescribeCompShareInstance",
+            instance_json("uhost-bj2", "Running"),
+        ),
+    ]);
+    let d = driver(v);
+    let inst = d
+        .create_with_options("4090/1x14c/32g", Some("11435"), None, None, Some("cn-bj2"))
+        .unwrap();
+    assert_eq!(inst.id, "uhost-bj2");
+    let calls = d.client().transport().calls();
+    let create = calls
+        .iter()
+        .find(|c| c.contains("CreateCompShareInstance"))
+        .unwrap();
+    let cap = calls
+        .iter()
+        .find(|c| c.contains("CheckCompShareResourceCapacity"))
+        .unwrap();
+    assert!(
+        create.contains("Region=cn-bj2"),
+        "创建请求必须打到候选规格所在地域：{create}"
+    );
+    assert!(
+        cap.contains("Region=cn-bj2"),
+        "库存预检必须与创建同地域：{cap}"
+    );
+    assert!(
+        create.contains("Zone=cn-bj2-01"),
+        "必须优先选支持系统镜像的虚机可用区，而非容器区 cn-bj2-03：{create}"
     );
 }

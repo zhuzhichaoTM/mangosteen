@@ -5,9 +5,9 @@ pub const TEMPLATE: &str = r#"template: default
 model_id: qwen3.8-flash-next-125b
 engine: strata
 source: https://hf-mirror.com/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
-model: qwen/iq2_xs/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf, qwen/iq2_xs/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00002-of-00002.gguf
+model: IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf, IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00002-of-00002.gguf
 auxiliary_models:
-  - qwen/iq2_xs/mmproj-Qwen3.8-Flash-Next-BF16.gguf (视觉编码器，可选)
+  - mmproj-Qwen3.8-Flash-Next-BF16.gguf (视觉编码器，可选)
 family: qwen
 model_quant: iq2_xs
 context: 65536
@@ -49,6 +49,7 @@ model_params:
   file_size_bytes: 73000000000
 # ---- 节点选择所需资源信息（通用推理预估，不绑定具体推理引擎）----
 # 分层加载：显存 24 GiB 覆盖 KV + 热层即可；内存 64 GiB 覆盖全量权重。
+# int8 KV ≈ 160 KiB/token，64K 需 10 GiB KV + 热层/计算缓冲，12 GiB 卡放不下 → 排除。
 # 磁盘：IQ2_XS 权重约 73GB + mmproj 与引擎缓存，按 80 GiB 申报；
 # 100G 盘扣 50G 系统/引擎依赖后模型可用仅 50G，归属 139G 扩容档
 # （模型可用 89G，需额外付费），由建节点流程统一推导申请。

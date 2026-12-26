@@ -11,7 +11,7 @@ source: https://hf-mirror.com/unsloth/Qwen4-35B-A3B-GGUF
 model: UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 auxiliary_models:
   - UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf (分片2/2，n-gram/MTP 层)
-  - mmproj-F16.gguf (视觉编码器，可选)
+  - mmproj-BF16.gguf (视觉编码器，可选)
 family: qwen4-35b-a3b
 model_quant: ud-q4_k_xl
 context: 65536
@@ -64,7 +64,7 @@ pub const SLOT: &str = "default";
 pub const DISPLAY: &str = "default";
 /// 该模型全部下载文件的 SHA256（(文件名小写, 哈希)），供 `builtin_file_sha256` 聚合。
 pub const HASHES: &[(&str, &str)] = &[
-    ("qwen4-35b-a3b-ud-q4_k_xl-00001-of-00002.gguf", "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"),
+    ("qwen4-35b-a3b-ud-q4_k_xl-00001-of-00002.gguf", "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"),
     ("qwen4-35b-a3b-ud-q4_k_xl-00002-of-00002.gguf", "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
-    ("mmproj-f16.gguf", "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"),
+    ("mmproj-bf16.gguf", "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"),
 ];

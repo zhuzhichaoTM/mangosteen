@@ -36,7 +36,7 @@
 | 3 | `qwen3.8-27b-uncensored` | `llama_cpp` | GGUF Q4_K_M（内嵌 MTP 头）+ mmproj | 65536（native 131072） | 28 / 40 / 40 GiB | 多模态 + 内嵌 MTP（无外置 draft） | 内置 |
 | 4 | `qwen3.6-35b-a3b` | `strata` | GGUF UD-Q4_K_XL + mmproj-F16 | 65536（档位 106K–131K） | 24 / 32 / 40 GiB | Strata 三级存储、`int8` KV、MTP、视觉 | 内置 |
 | 5 | `qwen3.8-flash-next-125b` | `strata` | GGUF IQ2_XS 双分片 + mmproj-BF16 | 65536（档位 98K–131K） | 24 / 64 / 80 GiB | 125B MoE 分层加载，分片必需 | 内置 |
-| 6 | `qwen4-35b-a3b` | `strata` | GGUF UD-Q4_K_XL 双分片 + mmproj-F16 | 65536（档位 106K–131K） | 24 / 40 / 80 GiB | Strata 自管下载 + T2 预处理（EngineManaged） | 内置 |
+| 6 | `qwen4-35b-a3b` | `strata` | GGUF UD-Q4_K_XL 双分片 + mmproj-BF16 | 65536（档位 106K–131K） | 24 / 40 / 80 GiB | 框架 aria2c 预取 + `.done` 标记 + Strata T2 预处理（EngineManaged） | 内置 |
 | 7 | `qwen4-35b-a3b-fp8` | `vllm` | FP8 权重复用系统外挂 `/models`（不下载） | 131072（native 1M） | 48 / 32 / 20 GiB | vLLM nightly、FP8 KV/indexer、工具/推理解析 | 内置 |
 | 8 | `minimax-h3` | `comfyui` | 内嵌 bundle 自管 121.72 GB 权重 + 6 附加模型 | 4096（占位，不适用对话上下文） | 24 / 64 / 10 GiB | 7 条作者工作流、音视频生成、UPFS 复用 | 内置 |
 | 9 | `qwen3-0.6b-vllm-smoke` | `vllm` | HF 整仓库 Qwen3-0.6B BF16（~1.5 GB） | 65536（YaRN 32K→64K） | 12 / 4 / 4 GiB | vLLM 端到端冒烟测试、WorkBuddy/Claude 双向接入 | 内置 |
@@ -45,6 +45,11 @@
 其余 8 个内置模型的模板顶层 `context` 均 ≥65536；`apply_gpu_profile` 已统一不改 `context`，
 `gpu_profiles` 中所有 <65536 的低显存档位（8g/12g/24g 等）已移除，对应显存不足的 GPU 卡由
 `resource_vram_bytes` → `SelectionConstraints.min_vram_bytes` 在选卡阶段直接排除，不再静默降档。
+若用户通过 `--gpu-model` / 部署弹窗点名的显卡不满足上下文所需显存、内存、磁盘或引擎黑名单约束，
+`orchestrator_lifecycle.rs::reject_incompatible_gpu` 在**创建任何云资源之前**主动返回
+`MnError::NoViableCandidate`，报错列出具体缺口、按价格升序去重的最多 3 个可行规格及
+`--gpu-model <推荐型号>` 重试命令，用户据此重新选择支持该上下文的 GPU 大小；
+自动选卡无候选时 `CloudOrchestrator::pick` 同样返回显存/内存/磁盘/价格上限的完整约束说明。
 
 实例选定后由 `provision_download.rs` 调用 `mangosteen_models::auto_context_tier` 按真实显存
 （`vram * 0.85` 安全系数）在 `[65536, 131072, 262144]` 中取最大可承载档位：64K 保底，
@@ -145,9 +150,9 @@ llama.cpp 3 个靠 `jinja: on` + Qwen chat template 内建工具格式；Strata 
 ### 2.6 `qwen4-35b-a3b`（Strata · 引擎自管下载 + T2 预处理）
 
 - 模板：`crates/models/src/qwen4_35b_a3b.rs`，schema：`QwenFlashNextSchema`。
-- 来源：`https://hf-mirror.com/unsloth/Qwen4-35B-A3B-GGUF`；主文件 `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`，`auxiliary_models` 列分片 2（n-gram/MTP 层）与 `mmproj-F16.gguf`（3 个 SHA256 登记）。
+- 来源：`https://hf-mirror.com/unsloth/Qwen4-35B-A3B-GGUF`；主文件 `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`，`auxiliary_models` 列分片 2（n-gram/MTP 层）与 Strata 实际使用的 `mmproj-BF16.gguf`（3 个 SHA256 登记；分片 1 已按 HF LFS 实值修正为 `df7f699d…`）。
 - Strata 声明：`family: qwen4-35b-a3b`、`model_quant: ud-q4_k_xl`、`kv: int8`、`vision: on`、`context: 65536`。
-- **所有权特例**：`StrataEngine::model_provisioning` 检测到 `--family` 以 `qwen4` 开头时返回 `ModelProvisioning::EngineManaged`，编排层框架跳过 manifest 下载，由 `strata launch` 自管下载 + T2 预处理（split / iq_pack / profile）；`prepare_engine_managed_model` 清理历史 quant 子目录与 `.part` 残片。
+- **所有权特例与下载优化**：`StrataEngine::model_provisioning` 检测到 `--family` 以 `qwen4` 开头时返回 `ModelProvisioning::EngineManaged`。原实现让 `strata launch` 用内置 modelscope 单连接分块器自管下载（无 aria2c 进程、无阶段进度、实测 ~7 MB/s 且整体 30+ 分钟）。现编排层 `download_all_node_models` 对该分支仍走统一 manifest（`aria2c -x16 -s16` + hf-mirror + `.download.ok` + SHA256 强校验），下载完成后由 `StrataEngine::prepare_engine_managed_model` 为每个平铺 GGUF 写 `<file>.done`（内容 `sha256 <hash>`），Strata 启动时识别完成标记直接跳过下载，仅执行 T2 预处理（split / iq_pack / profile）；同时清理历史 quant 子目录与 `.part` 残片。
 - **启动参数特例**：`adapt_launch_args` 对 qwen4 no-op（保留 `--family/--model`，不切 `--model-path`）；`model_download_dir` 返回平铺目录 `{workdir}/models/qwen4-35b-a3b`（Strata 0.2.28 布局）。
 - `gpu_profiles`：`default / 24g / 32g / 48g / 80g / P40 / V100S`（64K 红线后已移除 8g/12g 低显存档位，24 GiB 以下卡由 `resource_vram_bytes=24 GiB` 选卡排除）；context 恒为 65536，实例选定后按显存自动扩展。
 - 资源口径：磁盘 `resource_disk_bytes=80 GiB`（Strata 实测需 ~67 GB 可用空间放权重 + 独立引擎 638MB 解包与缓存）→ 归属 **139G 扩容档**（模型可用 ~89G，需额外付费）。
@@ -264,7 +269,7 @@ MODEL_ID / SLOT / DISPLAY / TEMPLATE / HASHES
 | TLS | 支持（恒启用，自签 CN=`llama-server`） | 不支持（HTTP） | 不支持（HTTP） | 不支持（HTTP） |
 | API Key 模式 | `File`（`--api-key-file`，600 文件） | `Env`（`--api-key-env STRATA_API_KEY`） | `File`（600 文件 → `VLLM_API_KEY` env） | `None` |
 | 模型路径能力 | `supports_model_path=true` | `false`（自管布局） | `true`（整仓库目录） | `false`（引擎自管） |
-| 模型下载所有权 | Framework（manifest） | qwen4=EngineManaged，其余 Framework | Framework，但覆写 `download_model` 整仓库预取 | Framework，但覆写 `download_model` 执行 bundle install（保 30s 心跳） |
+| 模型下载所有权 | Framework（manifest） | qwen4=EngineManaged（框架 aria2c 预取 + `.done` 标记），其余 Framework | Framework，但覆写 `download_model` 整仓库预取 | Framework，但覆写 `download_model` 执行 bundle install（保 30s 心跳） |
 | 引擎安装 | 预编译包（新卡 CUDA 13.2 / P40·V100S 老包） | 官方 `install.sh` → `{workdir}/strata-bin` | 专属镜像预装或 `uv` 安装（常规 ≥0.31.0 / nightly py312 venv） | 内嵌 bundle 上传解包 + `install.sh` |
 | 默认镜像 | — | — | `compshareImage-1t4y5aeosple` | 模板 `compshareImage-1t1vuerl80np` |
 
@@ -280,7 +285,7 @@ MODEL_ID / SLOT / DISPLAY / TEMPLATE / HASHES
 
 - **启动**：`strata launch <extra_args> --context <plan.context_size> --port <port> --data-dir <workdir> --yes --no-tui --access local --parallel 1 [--feed <url>] [--api-key-env STRATA_API_KEY]`；剥离模板 `--context`，以 `LocalPlan.context_size` 为唯一真源；`--api-key-env` 保证密钥不进 argv。脚本落盘执行而非 SSH 内联，避免转义问题；幂等检查带 Bearer（防 401 误重启）。
 - **引擎安装**：`STRATA_BIN_DIR={workdir}/strata-bin`、`STRATA_DATA_DIR={workdir}/strata-data` 执行官方 install.sh（校验脚本 shebang 与体积），落在 deploy 用户可写目录。
-- **存储布局与复用**：`model_download_dir` 按 family/quant 生成 `{workdir}/models/<family>/<quant>`（qwen4 平铺到 `models/qwen4-35b-a3b`）；`adapt_launch_args` 在预下载命中时移除 `--family/--model` 并追加 `--model-path <目录>`（避免 Strata 重新拉几十 GB）；qwen4 分支 no-op 保留 family/model 让 Strata 按名自管。
+- **存储布局与复用**：`model_download_dir` 按 family/quant 生成 `{workdir}/models/<family>/<quant>`（qwen4 平铺到 `models/qwen4-35b-a3b`）；`adapt_launch_args` 在预下载命中时移除 `--family/--model` 并追加 `--model-path <目录>`（避免 Strata 重新拉几十 GB）；qwen4 分支 no-op 保留 family/model，由 `prepare_engine_managed_model` 为框架 aria2c 预取的每个 GGUF 写 `<file>.done`（`sha256 <hash>`），Strata 识别后跳过内置单连接下载，直接 T2 预处理。
 - **就绪预算**：主分片 ≥20 GiB 给 1800s（qwen4 全量校验 + T2 预处理 + 分层加载实测 ~7min）并按 30s 切片上报进度；其它沿用基类分档。
 - **停止**：`strata launch --stop` + 进程名兜底；`preflight_model_check` 和 `tls_ready` 恒放行/恒 false（自管存储、无 TLS）。
 
@@ -336,7 +341,7 @@ provider 解析节点状态与 `service_target`，engine 在节点上执行引�
 | **Assessing** | `Orchestrator::evaluate`：解析模型元数据、评估资源需求；CLI 先选模板正文（设置页 → 内置默认）并覆写 `--image/--duration/--accept`，带上 `model_id` 与 `config_template_text` |
 | **Searching / 选点** | `mangosteen cloud cheapest`（价格序）或 `cloud pick`（价格 40 / 延迟 15 / 库存 30 / 硬件 15 四维打分）；provider 查规格/库存/价格，镜像按四层优先级确定；GPU 型号归一化后在 `apply_selection` 回填 `CloudPlan` |
 | **Configuring（prepare）** | `template_plan::spec_from_template` → `mangosteen_models::resolve` → `ModelDeploySpec`；`scheduler::build_cloud_plan` 生成 `CloudPlan`（引擎、资源、端口、下载 URL、辅助清单、任务级 API Key、专属镜像、`engine_download_url` 与按模板推导的 `requested_disk_size_gb`）；provider 引导 deploy 用户与密钥通道、执行引擎包预下载钩子（禁 root SSH 登录放在部署成功后）；按 GPU 应用 `gpu_profiles`；分配本地隧道端口 |
-| **Downloading** | `download_all_node_models`：先问插件 `model_provisioning` —— `EngineManaged` 跳过框架下载；否则调用插件覆写的 `download_model`（vLLM 整仓库 / ComfyUI bundle install，附 30s 台账心跳），或走通用 manifest（主模型 + 辅助清单，按 `required` 决定失败阻断或跳过）；通用下载由 `RemoteModelDownloader` 多候选 HEAD 测速择优、`.download.ok` + 非空 + GGUF 魔数 + 可选 SHA256 校验，进度按 5% 粒度上报 |
+| **Downloading** | `download_all_node_models`：先问插件 `model_provisioning` —— `EngineManaged` 先由插件清理旧布局，仍走统一 manifest 用 `aria2c -x16 -s16` 预取权重，完成后再调插件写引擎完成标记（Strata `.done`）；其余分支调用插件覆写的 `download_model`（vLLM 整仓库 / ComfyUI bundle install，附 30s 台账心跳）或通用 manifest（主模型 + 辅助清单，按 `required` 决定失败阻断或跳过）；通用下载由 `RemoteModelDownloader` 多候选 HEAD 测速择优、`.download.ok` + 非空 + GGUF 魔数 + 可选 SHA256 校验，进度按 5% 粒度上报 |
 | **Launching** | `commit_cloud_inner`：`adapt_launch_args`（Strata 复用预下载）→ `cloud_launch_config`（`EnginePlugin::launch_config` + API Key 优先级）→ 自定义节点显存预检（仅 `supports_model_path=true`）→ TLS 探测回写台账 → `start_node_engine` → **先远端就绪轮询** `probe_ready`（防隧道空闲被回收；预算按 `effective_model_size` 取远端实测大小，缺失/0 时回落模板声明权重）→ 建本地 SSH 隧道 → 本地隧道健康检查（切片轮询 + 心跳）→ 失败时 `start_diagnostics` + `rollback_failed_cloud` |
 | **Validating** | 向 `127.0.0.1:<local_port>/v1/chat/completions` 发对话测试（3 次，60s 超时），不通过只记 warning 不回滚 |
 | **Tunneling / Ready** | sshd 加固（部署成功后禁 root 密码/密钥登录，失败仅安全降级）→ 隧道复核 10s → `DeploymentStatus::Ready` → 写回节点信息与 TLS 标记；`runprobe` 接管持续探活 |
@@ -412,8 +417,8 @@ Anthropic `POST /v1/messages`；上下文 ≥65536（`minimax-h3` 豁免）；48
 | `qwen3.8-27b` | V100S 32G / 100G | 65536 | chat / tools / anthropic 全 200，工具调用正确 | ✅ 通过 |
 | `qwen3.8-27b-uncensored` | RTX 4090-48G / 100G | 65536 | chat / tools / anthropic 全 200，工具调用正确 | ✅ 通过 |
 | `qwen3.6-35b-a3b` | RTX 4090-48G / 100G | 65536 → 262144（自动扩展） | chat / tools / anthropic 全 200；1024 token 预算下工具调用正确（128 token 全耗在 reasoning） | ✅ 通过 |
-| `qwen4-35b-a3b` | 4090 24G / 139G | 65536 → 262144（自动扩展） | 100G 盘旧档位因 Strata 需 ~67GB 可用、实际 55GB free 失败；139G 盘新档位已创建 `uhost-1zcxmfor1g49`，基础包安装遇网络瞬断重试阶段被中断，实例已停机 | ⏳ 待续验 |
-| `qwen3.8-flash-next-125b` | 80 GiB → 139G 档 | 65536 起 | 模板刷新后归属 139G 扩容档，尚未真机部署 | ⏳ 待续验 |
+| `qwen4-35b-a3b` | RTX 3090 24G / 139G（¥1.130/h） | 65536 | 会话质量评估 HTTP 200、普通对话与 Agent 工具调用 `get_weather({"city":"北京"})` 正确、`mangosteen connect agent workbuddy` 写入 61440/4096 + `supportsToolCall=true`；优化后 aria2c 预取三权重 + `.done` 标记跳过 Strata 下载再次验证通过 | ✅ 通过 |
+| `qwen3.8-flash-next-125b` | RTX 3090 24G / 139G（¥1.130/h） | 65536 | `/v1/models`、普通对话（72.9 tok/s）、Agent 工具调用 `get_weather({"city":"北京"})` 正确、WorkBuddy 写入 61440/4096 + `supportsToolCall=true`；修正模板中误加的 `qwen/iq2_xs/` 路径前缀后真机通过 | ✅ 通过 |
 | `qwen4-35b-a3b-fp8` | `/models` 外挂 / 100G | 131072 起 | 复用系统外挂权重、磁盘需求下调至 20 GiB 后归属 100G 档，尚未真机部署 | ⏳ 待续验 |
 | `minimax-h3` | `/models` 外挂 / 100G | 4096（占位） | 用户明确豁免 64K 对话上下文红线 | ⏸ 豁免 |
 
