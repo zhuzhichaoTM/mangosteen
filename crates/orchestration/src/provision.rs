@@ -73,6 +73,7 @@ pub(crate) struct PrepareVendorNodeParams<'a> {
 mod provision_commit;
 mod provision_core;
 mod provision_download;
+mod provision_shared_model;
 
 /// 生成任务级 API Key（safety 分支，改动点 2）——自由函数版。
 ///

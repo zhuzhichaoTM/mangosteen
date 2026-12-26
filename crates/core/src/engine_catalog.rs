@@ -330,6 +330,10 @@ pub fn clear_for_test() {
 mod tests {
     use super::*;
 
+    /// `clear_for_test()` 操作进程级全局 catalog，两个用例并行执行会互相清空，
+    /// 导致 `display_name` 随机回落为裸 id（偶发 flaky），用互斥锁串行化。
+    static TEST_CATALOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     static TEST_ENGINE: EngineDescriptor = EngineDescriptor {
         id: EngineId::from_static("test_engine"),
         display_name: "Test Engine",
@@ -347,6 +351,7 @@ mod tests {
 
     #[test]
     fn descriptor_drives_all_metadata() {
+        let _guard = TEST_CATALOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_for_test();
         install_one(&TEST_ENGINE);
         let id = EngineId::new("test_engine");
@@ -362,6 +367,7 @@ mod tests {
 
     #[test]
     fn unknown_id_is_open_but_not_supported() {
+        let _guard = TEST_CATALOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_for_test();
         let id = EngineId::new("brand_new_engine");
         assert_eq!(id.as_str(), "brand_new_engine");

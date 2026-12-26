@@ -89,6 +89,15 @@ impl Orchestrator {
         } = p;
         use crate::progress::{DeployStage, StageOutcome};
 
+        // 平台共享模型卷 /model 优先（参考 qwen4-35b-a3b-fp8 零下载机制）：
+        // 命中即回写全部模型路径并短路下载阶段，llama.cpp / Strata / vLLM
+        // 统一受益，避免重复下载几十 GB 权重；未命中则原样走下方下载链路。
+        if super::provision_shared_model::try_reuse_shared_model_volume(
+            ssh, workdir, cloud_plan, sink,
+        )? {
+            return Ok(());
+        }
+
         // 插件多态分发：插件返回 Some(path) 表示模型已就位（如 vLLM 整仓库
         // 预取），短路默认 manifest 流程。默认 Ok(None) 走原流程。
         //

@@ -50,6 +50,7 @@ pub mod llama_cpp;
 pub mod node;
 pub mod plugin;
 pub mod remote;
+pub mod shared_model;
 pub mod strata;
 pub mod vllm;
 
@@ -66,6 +67,10 @@ pub use plugin::{
     builtin_plugin, builtin_plugin_by_name, plugin_for, plugin_for_name, EngineBuildContext,
     EngineDownloadParams, EnginePlugin, EngineRegistration, EngineRegistry, HttpsProbeParams,
     BUILTIN_REGISTRATIONS,
+};
+pub use shared_model::{
+    probe_shared_model, repo_relative_path, shared_model_candidates, SharedAuxSpec, SharedModelHit,
+    SharedModelProbeParams,
 };
 pub use strata::StrataEngine;
 pub use vllm::VllmEngine;

@@ -42,6 +42,7 @@ use mangosteen_core::{MnError, MnResult};
 
 use crate::plugin::{
     EngineBuildContext, EngineDownloadParams, EnginePlugin, EngineRegistration, ModelProvisioning,
+    SharedModelReadyParams,
 };
 use crate::remote::{self, SshTarget};
 
@@ -389,6 +390,41 @@ impl EnginePlugin for StrataEngine {
             }
         }
         Ok(())
+    }
+
+    /// 命中平台共享卷 `/model` 后的 qwen4 零下载落地：
+    /// 在 Strata 平铺目录 `{wd}/models/qwen4-35b-a3b/` 下建立指向 `/model`
+    /// 真实权重的只读软链（不复制、不下载），并复用引擎完成标记流程
+    /// 写 `.download.ok` / `.done`，让 Strata `--data-dir` 直接复用权重、
+    /// 跳过 modelscope 单连接下载。
+    fn prepare_shared_model(&self, params: SharedModelReadyParams<'_>) -> MnResult<()> {
+        if !is_qwen4_family(params.extra_args) {
+            return Ok(());
+        }
+        let wd = params.workdir.trim_end_matches('/');
+        let mut script = format!("D='{wd}/models/qwen4-35b-a3b'; mkdir -p \"$D\"; ");
+        let mut paths: Vec<&str> = vec![params.main];
+        paths.extend(params.aux.iter().filter_map(|p| p.as_deref()));
+        for p in &paths {
+            let q = crate::shared_model::sh_quote(p);
+            script.push_str(&format!(
+                "SRC={q}; \
+                 if [ -e \"$SRC\" ]; then \
+                   B=$(basename \"$SRC\"); \
+                   ln -sfn \"$SRC\" \"$D/$B\"; \
+                   printf 'ok\\n' > \"$D/$B.download.ok\"; \
+                 fi; "
+            ));
+        }
+        script.push_str("echo shared-linked");
+        remote::ssh_exec(params.target, &script, 60)?;
+        eprintln!(
+            "[strata-shared] 命中平台共享模型卷，已建立 {} 个只读软链：{}",
+            paths.len(),
+            params.shared_dir
+        );
+        // 复用清理 + `.done` 标记逻辑（软链指向真实只读权重，sha256 一致）
+        self.prepare_engine_managed_model(params.target, params.workdir, params.extra_args)
     }
 
     /// 远端拉起：`strata launch --family ... --model ... --yes --no-tui`。

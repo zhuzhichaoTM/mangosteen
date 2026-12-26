@@ -36,8 +36,8 @@
 | 3 | `qwen3.8-27b-uncensored` | `llama_cpp` | GGUF Q4_K_M（内嵌 MTP 头）+ mmproj | 65536（native 131072） | 28 / 40 / 40 GiB | 多模态 + 内嵌 MTP（无外置 draft） | 内置 |
 | 4 | `qwen3.6-35b-a3b` | `strata` | GGUF UD-Q4_K_XL + mmproj-F16 | 65536（档位 106K–131K） | 24 / 32 / 40 GiB | Strata 三级存储、`int8` KV、MTP、视觉 | 内置 |
 | 5 | `qwen3.8-flash-next-125b` | `strata` | GGUF IQ2_XS 双分片 + mmproj-BF16 | 65536（档位 98K–131K） | 24 / 64 / 80 GiB | 125B MoE 分层加载，分片必需 | 内置 |
-| 6 | `qwen4-35b-a3b` | `strata` | GGUF UD-Q4_K_XL 双分片 + mmproj-BF16 | 65536（档位 106K–131K） | 24 / 40 / 80 GiB | 框架 aria2c 预取 + `.done` 标记 + Strata T2 预处理（EngineManaged） | 内置 |
-| 7 | `qwen4-35b-a3b-fp8` | `vllm` | FP8 权重复用系统外挂 `/models`（不下载） | 131072（native 1M） | 48 / 32 / 20 GiB | vLLM nightly、FP8 KV/indexer、工具/推理解析 | 内置 |
+| 6 | `qwen4-35b-a3b` | `strata` | GGUF UD-Q4_K_XL 双分片 + mmproj-BF16（共享卷命中时只读软链零下载，否则 aria2c 预取） | 65536（档位 106K–131K） | 24 / 40 / 80 GiB | 共享卷零下载 / `.done` 标记 + Strata T2 预处理（EngineManaged） | 内置 |
+| 7 | `qwen4-35b-a3b-fp8` | `vllm` | FP8 整仓库（共享卷 `/model` 优先，零下载） | 131072（native 1M） | 48 / 32 / 20 GiB | vLLM nightly、FP8 KV/indexer、工具/推理解析 | 内置 |
 | 8 | `minimax-h3` | `comfyui` | 内嵌 bundle 自管 121.72 GB 权重 + 6 附加模型 | 4096（占位，不适用对话上下文） | 24 / 64 / 10 GiB | 7 条作者工作流、音视频生成、UPFS 复用 | 内置 |
 | 9 | `qwen3-0.6b-vllm-smoke` | `vllm` | HF 整仓库 Qwen3-0.6B BF16（~1.5 GB） | 65536（YaRN 32K→64K） | 12 / 4 / 4 GiB | vLLM 端到端冒烟测试、WorkBuddy/Claude 双向接入 | 内置 |
 
@@ -79,8 +79,11 @@ llama.cpp 3 个靠 `jinja: on` + Qwen chat template 内建工具格式；Strata 
 `ceil((需求 − 50) / 39)` 推导，写入 `CloudPlan.requested_disk_size_gb`，
 经 `ProviderDriver::create_with_options` 贯穿 `CheckCompShareResourceCapacity` 库存预检与
 `CreateCompShareInstance.Disks.0.Size` 创建请求，保证库存口径与创建口径一致。
-`minimax-h3` 与 `qwen4-35b-a3b-fp8` 已支持直接读取系统外挂只读卷 `/models`（同构 UPFS 共享权重库）
-获取权重，无需本节点下载，仅申报本地可写缓存/依赖空间，因此均落在默认 100G 档。
+按 2026-12-27 公共模型库归档，6/9 个内置模型可命中同构 UPFS 只读共享权重卷 `/model`
+（`/model/ModelScope|HuggingFace|Sinapisai/<repo>`）：`qwen3-0.6b-vllm-smoke`、
+`qwen3.8-27b`、`qwen3.8-27b-uncensored`、`qwen4-35b-a3b`、`qwen4-35b-a3b-fp8`
+与引擎自管的 `minimax-h3`，均通过通用零下载探测复用共享权重；`minimax-h3` 与
+`qwen4-35b-a3b-fp8` 仅申报本地可写缓存/依赖空间，落在默认 100G 档（见 §5.5）。
 
 | 磁盘档位 | 模型可用空间 | 归属模型（`resource_disk_bytes`） |
 |---|---|---|
@@ -269,7 +272,8 @@ MODEL_ID / SLOT / DISPLAY / TEMPLATE / HASHES
 | TLS | 支持（恒启用，自签 CN=`llama-server`） | 不支持（HTTP） | 不支持（HTTP） | 不支持（HTTP） |
 | API Key 模式 | `File`（`--api-key-file`，600 文件） | `Env`（`--api-key-env STRATA_API_KEY`） | `File`（600 文件 → `VLLM_API_KEY` env） | `None` |
 | 模型路径能力 | `supports_model_path=true` | `false`（自管布局） | `true`（整仓库目录） | `false`（引擎自管） |
-| 模型下载所有权 | Framework（manifest） | qwen4=EngineManaged（框架 aria2c 预取 + `.done` 标记），其余 Framework | Framework，但覆写 `download_model` 整仓库预取 | Framework，但覆写 `download_model` 执行 bundle install（保 30s 心跳） |
+| 模型下载所有权 | Framework（manifest） | qwen4=EngineManaged（共享卷命中时只读软链，否则框架 aria2c 预取 + `.done` 标记），其余 Framework | Framework，但覆写 `download_model` 整仓库预取 | Framework，但覆写 `download_model` 执行 bundle install（保 30s 心跳） |
+| 共享卷 `/model` 零下载 | 通用探测命中→直接读 `/model` 路径 | 通用探测命中→非 qwen4 直接读 `/model`，qwen4 经 `prepare_shared_model` 建只读软链 | 通用探测命中→`vllm serve /model/.../<repo>`（插件探测兜底） | `install.sh` 内嵌 UPFS 复用逻辑（无 `download_url`，不进通用探测） |
 | 引擎安装 | 预编译包（新卡 CUDA 13.2 / P40·V100S 老包） | 官方 `install.sh` → `{workdir}/strata-bin` | 专属镜像预装或 `uv` 安装（常规 ≥0.31.0 / nightly py312 venv） | 内嵌 bundle 上传解包 + `install.sh` |
 | 默认镜像 | — | — | `compshareImage-1t4y5aeosple` | 模板 `compshareImage-1t1vuerl80np` |
 
@@ -285,7 +289,7 @@ MODEL_ID / SLOT / DISPLAY / TEMPLATE / HASHES
 
 - **启动**：`strata launch <extra_args> --context <plan.context_size> --port <port> --data-dir <workdir> --yes --no-tui --access local --parallel 1 [--feed <url>] [--api-key-env STRATA_API_KEY]`；剥离模板 `--context`，以 `LocalPlan.context_size` 为唯一真源；`--api-key-env` 保证密钥不进 argv。脚本落盘执行而非 SSH 内联，避免转义问题；幂等检查带 Bearer（防 401 误重启）。
 - **引擎安装**：`STRATA_BIN_DIR={workdir}/strata-bin`、`STRATA_DATA_DIR={workdir}/strata-data` 执行官方 install.sh（校验脚本 shebang 与体积），落在 deploy 用户可写目录。
-- **存储布局与复用**：`model_download_dir` 按 family/quant 生成 `{workdir}/models/<family>/<quant>`（qwen4 平铺到 `models/qwen4-35b-a3b`）；`adapt_launch_args` 在预下载命中时移除 `--family/--model` 并追加 `--model-path <目录>`（避免 Strata 重新拉几十 GB）；qwen4 分支 no-op 保留 family/model，由 `prepare_engine_managed_model` 为框架 aria2c 预取的每个 GGUF 写 `<file>.done`（`sha256 <hash>`），Strata 识别后跳过内置单连接下载，直接 T2 预处理。
+- **存储布局与复用**：`model_download_dir` 按 family/quant 生成 `{workdir}/models/<family>/<quant>`（qwen4 平铺到 `models/qwen4-35b-a3b`）；`adapt_launch_args` 在预下载命中时移除 `--family/--model` 并追加 `--model-path <目录>`（避免 Strata 重新拉几十 GB）；qwen4 分支 no-op 保留 family/model，由 `prepare_engine_managed_model` 为框架 aria2c 预取的每个 GGUF 写 `<file>.done`（`sha256 <hash>`），Strata 识别后跳过内置单连接下载，直接 T2 预处理。命中 `/model` 共享卷时由 `prepare_shared_model` 在平铺目录建立指向只读权重的软链 + `.download.ok`，并复用 `.done` 标记，实现零下载。
 - **就绪预算**：主分片 ≥20 GiB 给 1800s（qwen4 全量校验 + T2 预处理 + 分层加载实测 ~7min）并按 30s 切片上报进度；其它沿用基类分档。
 - **停止**：`strata launch --stop` + 进程名兜底；`preflight_model_check` 和 `tls_ready` 恒放行/恒 false（自管存储、无 TLS）。
 
@@ -293,7 +297,7 @@ MODEL_ID / SLOT / DISPLAY / TEMPLATE / HASHES
 
 - **启动**：`vllm serve <model_dir> ... --max-model-len <plan.context_size> --served-model-name <alias> --host <bind_host> --port <port>`；`--max-model-len` 统一从 plan 注入；`vllm_args` 白名单过滤 `extra_args`（丢弃 GPU 档位注入的 llama.cpp/Strata flag，避免 argparse 拒绝启动）。
 - **引擎准备**：`ensure_python_dev_headers` 用户级解包 `libpython3.X-dev` + `usercustomize.py` 覆盖 sysconfig（Triton/torch.compile JIT 需要 `Python.h`，无 root）；常规要求 ≥0.31.0 经 `uv`（清华源）安装，nightly/预发布用 uv 管理的 CPython 3.12 独立 venv（`vllm-venv312`，wheel 仅 cp311-abi3），全程不用 pip。
-- **整仓库预取**：优先命中平台共享模型盘 `/model/HuggingFace/<repo>` 或 `/model/ModelScope/<repo>`；否则用 `hf download` 按「镜像 → 官方源」循环回落（防 429 限流，断点续传），幂等短路与终检按 `model.safetensors.index.json` 声明分片数比对非空 `.safetensors` 数量，预算 4 小时。
+- **整仓库预取**：平台共享盘探测已提升为编排层通用前置阶段（§5.5），插件内 `shared_model_probe_script` 作为兜底保留；命中则 `vllm serve /model/.../<repo>` 零下载；否则用 `hf download` 按「镜像 → 官方源」循环回落（防 429 限流，断点续传），幂等短路与终检按 `model.safetensors.index.json` 声明分片数比对非空 `.safetensors` 数量，预算 4 小时。
 - **鉴权与探活**：写 `.vllm_api_key`（600）→ 脚本内 `VLLM_API_KEY` env（0.31.0 无 `--api-key-file`）；HTTP `/health`；就绪预算 ≥20 GiB 给 900s，小模型 300s（覆盖 torch.compile + FlashInfer JIT 冷启动）。
 
 ### 4.5 ComfyUI 插件（`comfyui.rs` + `comfyui_bundle.rs`）
@@ -341,7 +345,7 @@ provider 解析节点状态与 `service_target`，engine 在节点上执行引�
 | **Assessing** | `Orchestrator::evaluate`：解析模型元数据、评估资源需求；CLI 先选模板正文（设置页 → 内置默认）并覆写 `--image/--duration/--accept`，带上 `model_id` 与 `config_template_text` |
 | **Searching / 选点** | `mangosteen cloud cheapest`（价格序）或 `cloud pick`（价格 40 / 延迟 15 / 库存 30 / 硬件 15 四维打分）；provider 查规格/库存/价格，镜像按四层优先级确定；GPU 型号归一化后在 `apply_selection` 回填 `CloudPlan` |
 | **Configuring（prepare）** | `template_plan::spec_from_template` → `mangosteen_models::resolve` → `ModelDeploySpec`；`scheduler::build_cloud_plan` 生成 `CloudPlan`（引擎、资源、端口、下载 URL、辅助清单、任务级 API Key、专属镜像、`engine_download_url` 与按模板推导的 `requested_disk_size_gb`）；provider 引导 deploy 用户与密钥通道、执行引擎包预下载钩子（禁 root SSH 登录放在部署成功后）；按 GPU 应用 `gpu_profiles`；分配本地隧道端口 |
-| **Downloading** | `download_all_node_models`：先问插件 `model_provisioning` —— `EngineManaged` 先由插件清理旧布局，仍走统一 manifest 用 `aria2c -x16 -s16` 预取权重，完成后再调插件写引擎完成标记（Strata `.done`）；其余分支调用插件覆写的 `download_model`（vLLM 整仓库 / ComfyUI bundle install，附 30s 台账心跳）或通用 manifest（主模型 + 辅助清单，按 `required` 决定失败阻断或跳过）；通用下载由 `RemoteModelDownloader` 多候选 HEAD 测速择优、`.download.ok` + 非空 + GGUF 魔数 + 可选 SHA256 校验，进度按 5% 粒度上报 |
+| **Downloading** | `download_all_node_models`：① 先经 `provision_shared_model::try_reuse_shared_model_volume` 探测平台共享卷 `/model`，命中则回写全部路径并短路（零下载，§5.5）；② 再问插件 `model_provisioning` —— `EngineManaged` 先由插件清理旧布局，仍走统一 manifest 用 `aria2c -x16 -s16` 预取权重，完成后再调插件写引擎完成标记（Strata `.done`）；③ 其余分支调用插件覆写的 `download_model`（vLLM 整仓库 / ComfyUI bundle install，附 30s 台账心跳）或通用 manifest（主模型 + 辅助清单，按 `required` 决定失败阻断或跳过）；通用下载由 `RemoteModelDownloader` 多候选 HEAD 测速择优、`.download.ok` + 非空 + GGUF 魔数 + 可选 SHA256 校验，进度按 5% 粒度上报 |
 | **Launching** | `commit_cloud_inner`：`adapt_launch_args`（Strata 复用预下载）→ `cloud_launch_config`（`EnginePlugin::launch_config` + API Key 优先级）→ 自定义节点显存预检（仅 `supports_model_path=true`）→ TLS 探测回写台账 → `start_node_engine` → **先远端就绪轮询** `probe_ready`（防隧道空闲被回收；预算按 `effective_model_size` 取远端实测大小，缺失/0 时回落模板声明权重）→ 建本地 SSH 隧道 → 本地隧道健康检查（切片轮询 + 心跳）→ 失败时 `start_diagnostics` + `rollback_failed_cloud` |
 | **Validating** | 向 `127.0.0.1:<local_port>/v1/chat/completions` 发对话测试（3 次，60s 超时），不通过只记 warning 不回滚 |
 | **Tunneling / Ready** | sshd 加固（部署成功后禁 root 密码/密钥登录，失败仅安全降级）→ 隧道复核 10s → `DeploymentStatus::Ready` → 写回节点信息与 TLS 标记；`runprobe` 接管持续探活 |
@@ -375,6 +379,50 @@ API Key 优先级：`[cloud] api_key` 配置 > 台账 `plan.api_key`（部署计
   真机验证：停止 `qwen3.6-35b-a3b` 后实例 `uhost-1zcu9yi1ywf0` 保持 `running`，仅端口 8083 推理进程停止。
 - **远端端口探测**：`engine/src/node.rs::ports_busy` 在 `ss` / `netstat` 缺失时增加 `/proc/net/tcp` 与 `/proc/net/tcp6` 的 LISTEN (`0A`) 十六进制端口检测，弥补引擎只绑内网 IP 时 `127.0.0.1` 探活失败的漏判。
 - **Strata 首启就绪预算**：`provision_commit.rs::effective_model_size` 在 `remote_file_size` 返回 `Ok(0)`（权重尚未下载，`cloud_plan.model_path` 不存在）或 `Err` 时回落到模板声明的 `file_size_bytes`，再兜底 24 GiB；避免就绪预算落到最低档 60s 误杀几十 GB 的首次下载。两处轮询（远端就绪轮询与 health check）口径统一，并补充单测 `effective_model_size_falls_back_when_remote_file_not_downloaded`。
+
+### 5.5 共享模型卷 `/model` 零下载流程（2026-12-27 全引擎通用）
+
+参考 `qwen4-35b-a3b-fp8` 的共享盘命中逻辑，把 `/model` 复用提升为引擎无关的通用前置阶段，避免同一个几十 GB 权重在节点系统盘上重复下载：
+
+```text
+download_all_node_models（provision_download.rs）
+  └─ provision_shared_model::try_reuse_shared_model_volume
+       ├─ shared_model_candidates(download_url)  → /model/ModelScope|HuggingFace|Sinapisai/<owner>/<repo>、/model/<owner>/<repo>
+       ├─ mangosteen_engine::shared_model::probe_shared_model（远端 bash 逐文件校验）
+       │    ├─ 主文件：-s 非空；整仓库目录：model.safetensors.index.json 分片数与非空 .safetensors 一致
+       │    ├─ required 辅助分片：必须全部非空（如 35B 分片2/2、125B 00002）
+       │    └─ 可选辅助（mmproj / MTP）：命中则输出路径，缺失不阻断
+       ├─ 命中 → apply_shared_model_hit 回写 model_path / engine.model_path / mmproj_path / draft_model_path / auxiliary_downloads
+       ├─ 命中 → plugin.prepare_shared_model（Strata qwen4 在 --data-dir 平铺目录建只读软链 + .download.ok/.done；其余引擎默认空实现）
+       └─ 上报 Downloading Done 并 return Ok(())：零下载短路
+       └─ 未命中 → 原样回落插件下载 / aria2c manifest 链路
+```
+
+关键实现文件：
+
+| 文件 | 职责 |
+|---|---|
+| `crates/engine/src/shared_model.rs` | 仓库标识推导、候选目录生成、远端探测脚本、`SharedModelHit` 解析与 SSH 探测 |
+| `crates/engine/src/plugin.rs` | 新增 `SharedModelReadyParams` 与 `EnginePlugin::prepare_shared_model` 默认钩子 |
+| `crates/engine/src/strata.rs` | 覆写 `prepare_shared_model`：qwen4 家族只读软链 + 复用 `.done` 标记 |
+| `crates/orchestration/src/provision_shared_model.rs` | 编排层入口、路径回写纯函数 `apply_shared_model_hit` 与单测 |
+| `crates/orchestration/src/provision_download.rs` | 下载阶段最前置调用，命中即短路 |
+
+**9 个内置模型的可获取与零下载矩阵**（依据 [`COMPSHARE-MODEL-LIBRARY.md`](COMPSHARE-MODEL-LIBRARY.md) 的 732 仓库归档）：
+
+| 模型 | 模型库命中 | 零下载路径 | 回退下载 |
+|---|---|---|---|
+| `qwen3-0.6b-vllm-smoke` | ✅ `/model/ModelScope/Qwen/Qwen3-0.6B` | `vllm serve /model/.../Qwen3-0.6B` | `hf download` |
+| `qwen3.8-27b` | ✅ `/model/ModelScope/unsloth/Qwen3.8-27B-GGUF` | `llama-server --model /model/.../Qwen3.8-27B-UD-Q4_K_M.gguf`（mmproj/MTP 同目录映射） | aria2c manifest |
+| `qwen3.8-27b-uncensored` | ✅ `/model/HuggingFace/JonathanColetti/Qwen3.8-27B-Uncensored-GGUF` | `llama-server --model /model/.../Qwen3.8-27B-Uncensored-Q4_K_M.gguf` | aria2c manifest |
+| `qwen4-35b-a3b` | ✅ `/model/ModelScope/unsloth/Qwen4-35B-A3B-GGUF` | Strata `--data-dir` 平铺目录建只读软链（含 `UD-Q4_K_XL` 分片2/2） | aria2c 预取 + `.done` |
+| `qwen4-35b-a3b-fp8` | ✅ `/model/ModelScope/Qwen/Qwen4-35B-A3B-FP8` | `vllm serve /model/.../Qwen4-35B-A3B-FP8` | `hf download` |
+| `minimax-h3` | ✅ `/model/ModelScope/Comfy-Org/MiniMax-H3` | ComfyUI bundle `install.sh` 内嵌 UPFS 复用（无 `download_url`） | 引擎自管 |
+| `qwen2.5-0.5b` | ❌ GGUF 仓库未入库 | — | aria2c manifest |
+| `qwen3.6-35b-a3b` | ❌ GGUF 仓库未入库 | — | aria2c 预取 + `.done` |
+| `qwen3.8-flash-next-125b` | ❌ IQ2_XS 仓库未入库 | — | aria2c 预取 + `.done` |
+
+> 判定口径是**逐文件校验**而非「目录存在即命中」：云端 `/model` 实际挂载内容、可用区与文件清单以节点现场为准；若共享卷缺少模板所需文件（如量化档位不同、可选辅助缺失），自动回落既有下载链路，不静默使用残缺权重。
 
 ---
 

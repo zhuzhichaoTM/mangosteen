@@ -3,7 +3,7 @@ use mangosteen_core::estimate::KvCacheType;
 use mangosteen_core::plan::{CloudPlan, LocalPlan};
 use mangosteen_models::ModelDeploySpec;
 
-fn plan(context_size: u32, context_explicit: bool) -> CloudPlan {
+pub(super) fn plan(context_size: u32, context_explicit: bool) -> CloudPlan {
     let engine = LocalPlan {
         model_path: "/m".into(),
         context_size,

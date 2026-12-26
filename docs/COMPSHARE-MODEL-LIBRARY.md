@@ -39,14 +39,14 @@
 | `qwen3.8-27b` | `unsloth/Qwen3.8-27B-GGUF` | ✅ 精确命中（ModelScope） | `/models/ModelScope/unsloth/Qwen3.8-27B-GGUF` | 18.47 GiB | 17.57 GiB | 可直接复用；同系列另有 FP8 / NVFP4 / EXL3 / abliterated 等变体 |
 | `qwen3.8-27b-uncensored` | `JonathanColetti/Qwen3.8-27B-Uncensored-GGUF` | ✅ 精确命中（HuggingFace） | `/models/HuggingFace/JonathanColetti/Qwen3.8-27B-Uncensored-GGUF` | 213.81 GiB | 16.52 GiB | 可直接复用；同系列另有 AEON-ULTIMATE-UNCENSORED-NVFP4 |
 | `qwen3.6-35b-a3b` | `unsloth/Qwen3.6-35B-A3B-GGUF` | ❌ 未命中 GGUF 仓库 | —（仅有 `Qwen/Qwen3.6-35B-A3B-FP8` 34.92 GiB） | — | 21.66 GiB | 仍需 aria2c 下载 UD-Q4_K_XL GGUF；FP8 变体需另行适配模板 |
-| `qwen4-35b-a3b` | `unsloth/Qwen4-35B-A3B-GGUF` | ✅ 精确命中（ModelScope） | `/models/ModelScope/unsloth/Qwen4-35B-A3B-GGUF` | 932.87 GiB | 34.59 GiB | 可直接复用 UD-Q4_K_XL 三文件；库内另含 Basalt / NVFP4 / Dflash2 等 |
+| `qwen4-35b-a3b` | `unsloth/Qwen4-35B-A3B-GGUF` | ✅ 精确命中（ModelScope） | `/models/ModelScope/unsloth/Qwen4-35B-A3B-GGUF` | 932.87 GiB | 34.59 GiB | 可直接复用 UD-Q4_K_XL 三文件（Strata 平铺目录建只读软链，零下载）；库内另含 Basalt / NVFP4 / Dflash2 等 |
 | `qwen3.8-flash-next-125b` | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` | ❌ 未命中 IQ2_XS GGUF | —（仅有 `Qwen/Qwen3.8-Flash-Next-FP8` 172.82 GiB、`RadixArk/Qwen3.8-Flash-Next-NVFP4` 125.96 GiB） | — | 64.20 GiB | 仍需 aria2c 下载 IQ2_XS 双分片；FP8/NVFP4 为不同引擎路径 |
 | `qwen4-35b-a3b-fp8` | `Qwen/Qwen4-35B-A3B-FP8` | ✅ 精确命中（ModelScope） | `/models/ModelScope/Qwen/Qwen4-35B-A3B-FP8` | 56.07 GiB | 56.07 GiB | 与模板清单字节数一致，外挂卷零下载 |
 | `minimax-h3` | `Comfy-Org/MiniMax-H3` | ✅ 精确命中（ModelScope 489.12 GiB + HuggingFace 3.96 GiB） | `/models/ModelScope/Comfy-Org/MiniMax-H3` | 489.12 GiB | 约 121.7 GB（10 个权威权重） | 已实际挂载为只读 UPFS `/model`，零下载，22 个软链接入 ComfyUI |
 
-**结论：6/9 个内置模型在模型库中精确命中仓库**（含 2 个已走 `/models` 外挂卷的模型），其中 6 个可直接从 `/model` 只读卷复用权重、免除节点下载；剩余 3 个（`qwen2.5-0.5b`、`qwen3.6-35b-a3b`、`qwen3.8-flash-next-125b`）所需 GGUF 量化仓库尚未入库，仍需通过 [`scripts/download-models.sh`](../scripts/download-models.sh) 用 aria2c 下载。
+**结论：6/9 个内置模型在模型库中精确命中仓库**，已全部接入 [`docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md`](MODELS-AND-DEPLOYMENT-ARCHIVE.md) §5.5 的**全引擎通用 `/model` 零下载流程**：部署时由 `provision_shared_model` 从 `download_url` 推导仓库候选目录，逐文件核验主权重与必需辅助分片后直接读取 `/model`（Strata qwen4 家族建只读软链），命中即短路下载阶段；剩余 3 个（`qwen2.5-0.5b`、`qwen3.6-35b-a3b`、`qwen3.8-flash-next-125b`）所需 GGUF 量化仓库尚未入库，自动回落 aria2c 下载链路，也可通过 [`scripts/download-models.sh`](../scripts/download-models.sh) 预取。
 
-> 注意：模型库按**仓库级**入库，平台预置的完整档位可能包含模板未使用的量化；命中后仍建议在节点上按 `docs/MODEL-FILES-MANIFEST.md` 的文件名/大小做一次核验，再决定是否跳过 aria2c 预取。
+> 注意：模型库按**仓库级**入库，平台预置的完整档位可能包含模板未使用的量化；通用探测会按 `docs/MODEL-FILES-MANIFEST.md` 的文件名做逐文件非空/分片数核验，只有模板所需文件齐全才跳过下载，否则自动回落，不会静默使用残缺权重。
 
 ## 四、完整模型明细（732 条）
 

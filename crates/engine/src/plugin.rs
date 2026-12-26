@@ -110,6 +110,24 @@ pub struct EngineDownloadParams<'a> {
     pub gpu_model: Option<&'a str>,
 }
 
+/// 命中平台共享模型卷 `/model` 后的引擎侧落地参数（军规十一：入参 ≤5）。
+///
+/// 普通引擎（llama.cpp / vLLM）无需动作，直接把 `CloudPlan` 路径指向
+/// `/model` 下的真实权重；引擎自管存储（Strata qwen4 家族按 `--data-dir`
+/// 发现权重）通过此钩子建立只读软链与完成标记，实现零下载复用。
+#[derive(Debug, Clone, Copy)]
+pub struct SharedModelReadyParams<'a> {
+    pub target: &'a crate::remote::SshTarget,
+    pub workdir: &'a str,
+    pub extra_args: &'a [String],
+    /// 命中的共享卷目录（如 `/model/ModelScope/unsloth/Qwen4-35B-A3B-GGUF`）。
+    pub shared_dir: &'a str,
+    /// 主权重绝对路径（可能是文件，也可能是 vLLM 整仓库目录）。
+    pub main: &'a str,
+    /// 辅助权重绝对路径，与下载清单顺序一致（未命中为 `None`）。
+    pub aux: &'a [Option<String>],
+}
+
 pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
     /// 引擎自述元数据（军规二 · 唯一真相源）。
     ///
@@ -238,6 +256,16 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
         extra_args: &[String],
     ) -> MnResult<()> {
         let _ = (target, workdir, extra_args);
+        Ok(())
+    }
+
+    /// 命中平台共享模型卷 `/model` 后的引擎侧准备（多态，2026-12-27）。
+    ///
+    /// 默认空实现：启动路径直接指向 `/model` 下真实权重即可零下载。
+    /// 引擎自管存储（如 Strata qwen4 家族仅认 `--data-dir` 平铺布局）
+    /// 覆写此方法建立只读软链与引擎完成标记，避免引擎重新下载。
+    fn prepare_shared_model(&self, params: SharedModelReadyParams<'_>) -> MnResult<()> {
+        let _ = params;
         Ok(())
     }
 
