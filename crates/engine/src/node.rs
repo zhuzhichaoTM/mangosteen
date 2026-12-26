@@ -347,8 +347,10 @@ pub fn ports_busy(
     let script = format!(
         "busy=''; \
          for p in {port_list}; do \
+           hex=$(printf '%04X' \"$p\"); \
            if (command -v ss >/dev/null 2>&1 && ss -lnt 2>/dev/null | grep -q ':%p '); then busy=\"$busy %p\"; \
            elif (command -v netstat >/dev/null 2>&1 && netstat -lnt 2>/dev/null | grep -q ':%p '); then busy=\"$busy %p\"; \
+           elif grep -qi \":${{hex}} .* 0A \" /proc/net/tcp /proc/net/tcp6 2>/dev/null; then busy=\"$busy %p\"; \
            elif (echo >/dev/tcp/127.0.0.1/$p) 2>/dev/null; then busy=\"$busy %p\"; \
            fi; \
          done; echo \"BUSY:$busy\""

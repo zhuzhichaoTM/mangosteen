@@ -2,6 +2,22 @@
 use super::*;
 
 impl Orchestrator {
+    /// 就绪预算用的模型权重大小：远端实际文件大小优先，缺失/0 时回落到
+    /// 模板声明的 `file_size_bytes`，再兜底 24 GiB。
+    ///
+    /// `remote_file_size` 对不存在的路径返回 `Ok(0)`，所以不能只靠
+    /// `unwrap_or` 兜底——Strata 首启权重落在自己的 data-dir，
+    /// 0 字节会让引擎预算落到 60s 而误杀首次下载。
+    fn effective_model_size(remote: MnResult<u64>, declared: u64) -> u64 {
+        remote.ok().filter(|&size| size > 0).unwrap_or({
+            if declared > 0 {
+                declared
+            } else {
+                24 * 1024 * 1024 * 1024
+            }
+        })
+    }
+
     pub(crate) fn commit_cloud_inner(
         &self,
         prepared: PreparedCloud,
@@ -179,12 +195,15 @@ impl Orchestrator {
                     p.tls_enabled(cloud_plan.tls && ready)
                 })
                 .unwrap_or(false);
-            // 远端就绪预算由引擎插件按模型规模差异化（小 1min / 中 3min / 大 5min）。
-            // 远端文件大小若获取失败（SSH 通道受限等），按大模型（24 GiB，300s）保守估计，
-            // 避免预算过短导致模型还在加载时被误判超时。
-            let model_size =
-                mangosteen_engine::remote::remote_file_size(&ssh, &cloud_plan.model_path)
-                    .unwrap_or(24 * 1024 * 1024 * 1024);
+            // 远端就绪预算由引擎插件按模型规模差异化（小 1min / 中 3min / 大 30min）。
+            // 关键：Strata 首启把权重下载到自己的 data-dir，`cloud_plan.model_path`
+            // 在下载完成前并不存在，`remote_file_size` 返回 `Ok(0)`（而非 Err）；
+            // 若直接拿 0 算预算会落到 60s，37GB 权重还在下载就被误判超时。
+            // 因此远端大小缺失/为 0 时，以模板声明的 `file_size_bytes` 为准。
+            let model_size = Self::effective_model_size(
+                mangosteen_engine::remote::remote_file_size(&ssh, &cloud_plan.model_path),
+                plan.model.file_size_bytes,
+            );
             // 就绪探测方案由引擎插件统一决定（命令模板 / 预算 / 是否需要 API Key），
             // provision 层只负责循环执行命令模板，直到 ready 或超时。
             // llama.cpp：HTTPS + API Key（自签证书 --insecure + --resolve）；
@@ -373,9 +392,12 @@ impl Orchestrator {
         // Strata 不支持 TLS → http；llama.cpp 支持 TLS 且证书就绪 → https。
         let health_path =
             mangosteen_engine::engine_capabilities(cloud_plan.engine.engine).health_path;
-        // health check 阶段：模型大小获取失败时按 24GiB 保守估计（300s）。
-        let model_size = mangosteen_engine::remote::remote_file_size(&ssh, &cloud_plan.model_path)
-            .unwrap_or(24 * 1024 * 1024 * 1024);
+        // health check 阶段：与远端就绪轮询同一口径，远端文件尚未下载时
+        // 以模板声明的权重大小为准，避免 60s 预算误杀 Strata 首启下载。
+        let model_size = Self::effective_model_size(
+            mangosteen_engine::remote::remote_file_size(&ssh, &cloud_plan.model_path),
+            plan.model.file_size_bytes,
+        );
         // 健康检查：Strata 用 /v1/models（HTTP，无 TLS），llama.cpp 用 /health（可能 HTTPS）
         // 通过 capabilities.api_key_mode 判断是否需要 Bearer Token
         let api_key = cloud_plan.engine.api_key.as_deref();
@@ -706,5 +728,35 @@ impl Orchestrator {
         let _ = self
             .state
             .set_status(id, DeploymentStatus::Failed, Some(note));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_model_size_falls_back_when_remote_file_not_downloaded() {
+        let declared = 36_239_364_384_u64;
+        // Strata 首启权重在自身 data-dir，cloud_plan.model_path 还不存在 → Ok(0)
+        assert_eq!(
+            Orchestrator::effective_model_size(Ok(0), declared),
+            declared,
+            "远端大小为 0 时必须用模板声明权重，否则 Strata 预算落到 60s"
+        );
+        assert_eq!(
+            Orchestrator::effective_model_size(Err(MnError::bad_request("ssh")), declared),
+            declared
+        );
+        let smaller = 1_500_000_000_u64;
+        assert_eq!(
+            Orchestrator::effective_model_size(Ok(smaller), declared),
+            smaller,
+            "远端已有真实文件时应优先用实测大小"
+        );
+        assert_eq!(
+            Orchestrator::effective_model_size(Ok(0), 0),
+            24 * 1024 * 1024 * 1024
+        );
     }
 }

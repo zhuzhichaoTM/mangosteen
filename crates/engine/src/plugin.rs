@@ -828,12 +828,11 @@ mod tests {
         // 带key 也应能通（服务端不校验鉴权）
         assert!(strata.probe_local("127.0.0.1", port, Some("k"), false, None));
         // 不可达端口：两者都必须 false，不能 panic / 阻塞
-        let dead = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        drop(std::net::TcpListener::bind(("127.0.0.1", dead)).unwrap());
+        // 只绑一次再释放：二次 bind 同端口存在 TOCTOU 竞态，
+        // 并发测试或本机网关可能在该窗口抢走端口导致 AddrInUse 误报。
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
         assert!(!llama.probe_local("127.0.0.1", dead, None, false, None));
         assert!(!strata.probe_local("127.0.0.1", dead, None, false, None));
     }

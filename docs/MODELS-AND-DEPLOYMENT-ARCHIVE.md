@@ -36,9 +36,9 @@
 | 3 | `qwen3.8-27b-uncensored` | `llama_cpp` | GGUF Q4_K_M（内嵌 MTP 头）+ mmproj | 65536（native 131072） | 28 / 40 / 40 GiB | 多模态 + 内嵌 MTP（无外置 draft） | 内置 |
 | 4 | `qwen3.6-35b-a3b` | `strata` | GGUF UD-Q4_K_XL + mmproj-F16 | 65536（档位 106K–131K） | 24 / 32 / 40 GiB | Strata 三级存储、`int8` KV、MTP、视觉 | 内置 |
 | 5 | `qwen3.8-flash-next-125b` | `strata` | GGUF IQ2_XS 双分片 + mmproj-BF16 | 65536（档位 98K–131K） | 24 / 64 / 80 GiB | 125B MoE 分层加载，分片必需 | 内置 |
-| 6 | `qwen4-35b-a3b` | `strata` | GGUF UD-Q4_K_XL 双分片 + mmproj-F16 | 65536（档位 106K–131K） | 24 / 40 / 65 GiB | Strata 自管下载 + T2 预处理（EngineManaged） | 内置 |
-| 7 | `qwen4-35b-a3b-fp8` | `vllm` | HF 整仓库 FP8 safetensors（~60 GB） | 131072（native 1M） | 48 / 32 / 100 GiB | vLLM nightly、FP8 KV/indexer、工具/推理解析 | 内置 |
-| 8 | `minimax-h3` | `comfyui` | 内嵌 bundle 自管 121.72 GB 权重 + 6 附加模型 | 4096（占位，不适用对话上下文） | 24 / 64 / 100 GiB | 7 条作者工作流、音视频生成、UPFS 复用 | 内置 |
+| 6 | `qwen4-35b-a3b` | `strata` | GGUF UD-Q4_K_XL 双分片 + mmproj-F16 | 65536（档位 106K–131K） | 24 / 40 / 80 GiB | Strata 自管下载 + T2 预处理（EngineManaged） | 内置 |
+| 7 | `qwen4-35b-a3b-fp8` | `vllm` | FP8 权重复用系统外挂 `/models`（不下载） | 131072（native 1M） | 48 / 32 / 20 GiB | vLLM nightly、FP8 KV/indexer、工具/推理解析 | 内置 |
+| 8 | `minimax-h3` | `comfyui` | 内嵌 bundle 自管 121.72 GB 权重 + 6 附加模型 | 4096（占位，不适用对话上下文） | 24 / 64 / 10 GiB | 7 条作者工作流、音视频生成、UPFS 复用 | 内置 |
 | 9 | `qwen3-0.6b-vllm-smoke` | `vllm` | HF 整仓库 Qwen3-0.6B BF16（~1.5 GB） | 65536（YaRN 32K→64K） | 12 / 4 / 4 GiB | vLLM 端到端冒烟测试、WorkBuddy/Claude 双向接入 | 内置 |
 
 **64K 上下文窗口红线 + 显存感知动态扩展（2026-12-26 裁决）**：除 `minimax-h3`（ComfyUI 音视频工作流，非对话 LLM）外，
@@ -68,6 +68,23 @@ llama.cpp 3 个靠 `jinja: on` + Qwen chat template 内建工具格式；Strata 
 `resource_disk_bytes` 写死「已知事实」，部署横幅、节点选择、约束判定读同一份数字；
 未写时回落引擎插件估算或 `file_size * 2` 兜底（见 `scheduler.rs::build_cloud_plan`）。
 
+**系统盘档位统一推导（2026-12-26 用户裁决，不做模型特判）**：唯一真源是模板里的
+`resource_disk_bytes`。默认节点系统盘 100 GB，其中系统镜像与推理引擎依赖占用约 50 GB，
+模型实际可用约 50 GB；超出部分按 39 GB 扩容步长（100 → 139 → 178 …）以
+`ceil((需求 − 50) / 39)` 推导，写入 `CloudPlan.requested_disk_size_gb`，
+经 `ProviderDriver::create_with_options` 贯穿 `CheckCompShareResourceCapacity` 库存预检与
+`CreateCompShareInstance.Disks.0.Size` 创建请求，保证库存口径与创建口径一致。
+`minimax-h3` 与 `qwen4-35b-a3b-fp8` 已支持直接读取系统外挂只读卷 `/models`（同构 UPFS 共享权重库）
+获取权重，无需本节点下载，仅申报本地可写缓存/依赖空间，因此均落在默认 100G 档。
+
+| 磁盘档位 | 模型可用空间 | 归属模型（`resource_disk_bytes`） |
+|---|---|---|
+| 100G（默认，不额外付费） | ~50 GB | `qwen3-0.6b-vllm-smoke` 4 GiB、`qwen2.5-0.5b` 4.36 GiB、`minimax-h3` 10 GiB（`/models` 外挂）、`qwen4-35b-a3b-fp8` 20 GiB（`/models` 外挂）、`qwen3.6-35b-a3b` 40 GiB、`qwen3.8-27b` 40 GiB、`qwen3.8-27b-uncensored` 40 GiB |
+| 139G（扩容，额外付费） | ~89 GB | `qwen4-35b-a3b` 80 GiB（Strata 实测需 ~67 GB 可用 + 引擎解包缓存）、`qwen3.8-flash-next-125b` 80 GiB（IQ2_XS 双分片 ~73 GB + mmproj/缓存） |
+
+> `qwen4-35b-a3b-fp8` 早期按整仓库下载申报 100 GiB，已按「复用 `/models` 外挂权重」事实下调为
+> 20 GiB；`minimax-h3` 同步下调为 10 GiB。二者不再误触发 139G 扩容计费。
+
 引擎分布：**llama.cpp 3 个、Strata 3 个、vLLM 2 个、ComfyUI 1 个**。
 除内置模板外，用户可通过设置页或 `mangosteen models add <模型> --slot <槽位> --file <YAML>`
 注册任意自定义 model_id 与模板正文；只有**既不在 `model_whitelist`
@@ -95,7 +112,8 @@ llama.cpp 3 个靠 `jinja: on` + Qwen chat template 内建工具格式；Strata 
 - 参数：`context=65536`、`gpu_layers=99`、`parallel=1`、`batch=2048`、`ubatch=512`、`cache_k/v=q8_0`、`flash_attn=on`、`image_max_tokens=1024`、`mtmd_batch_max_tokens=512`、`cache_reuse=256`、`jinja=on`、`metrics=on`。
 - 投机解码：`speculative.type=draft-mtp`、`speculative.draft_model_path=MTP/mtp-Qwen3.8-27B-Q4_0.gguf`、`draft_gpu_layers=99`、`draft_n_max=2`、`draft_cache_k/v=q8_0`。
 - 多模态：`multimodal.mmproj=mmproj-BF16.gguf`。
-- `gpu_profiles`：`default / 12g / 24g / 32g / 48g / 80g / P40`。12g 部分卸载 28 层 + 8192 ctx；P40 用 `q4_0` KV + 关 FA + batch 512。
+- `gpu_profiles`：`default / 32g / 48g / 80g / P40`（64K 红线后已移除 <64K 的 12g/24g 低显存档位，显存不足的卡由 `resource_vram_bytes=28 GiB` 在选卡阶段排除）；P40 用 `q4_0` KV + 关 FA + batch 512，context 恒为 65536。
+- 磁盘：`resource_disk_bytes=40 GiB`，归属 100G 盘档。
 - 部署示例：`mangosteen deploy qwen3.8-27b --gpu-model RTX3090 --watch`。
 
 ### 2.3 `qwen3.8-27b-uncensored`（llama.cpp · 内嵌 MTP 头）
@@ -103,14 +121,15 @@ llama.cpp 3 个靠 `jinja: on` + Qwen chat template 内建工具格式；Strata 
 - 模板：`crates/models/src/qwen38_27b_uncensored.rs`，schema：`Qwen38Schema`（与 default 共用解析逻辑）。
 - 来源：`https://hf-mirror.com/JonathanColetti/Qwen3.8-27B-Uncensored-GGUF`；主文件 `Qwen3.8-27B-Uncensored-Q4_K_M.gguf` + 辅助 `mmproj-Qwen3.8-27B-Uncensored-F16.gguf`（2 个 SHA256 全登记）。
 - 与 default 的差异：**不使用外置草稿模型**，主权重自带 Qwen3.8 原生内嵌 MTP 头；仅声明 `speculative.type=draft-mtp`、`draft_n_max=2`，引擎据此发射 `--spec-type draft-mtp --spec-draft-n-max 2`，层数/KV 精度跟随主模型。
-- 其余参数与 `gpu_profiles` 同 default 表；资源预编码同为 28/40/40 GiB。
+- 其余参数与 `gpu_profiles` 同 default 表；资源预编码同为 28/40/40 GiB，归属 100G 盘档。
 
 ### 2.4 `qwen3.6-35b-a3b`（Strata · 三级存储 MoE）
 
 - 模板：`crates/models/src/qwen36_35b_a3b.rs`，schema：`QwenFlashNextSchema`。
 - 来源：`https://hf-mirror.com/unsloth/Qwen3.6-35B-A3B-GGUF`，主文件 `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf` + 可选 `mmproj-F16.gguf`（2 个 SHA256 登记）。
 - Strata 声明：`engine: strata`、`family: qwen36`、`model_quant: ud-q4_k_xl`、`kv: int8`、`vision: on`、`parallel: 1`、`context: 65536`。
-- `gpu_profiles`：`default / 12g / 24g / 32g / 48g / 80g / P40 / V100S`。12g 档 45056 ctx 且 `mtp=off vision=off`；P40（Pascal 无 bf16）106496 ctx 且关 MTP/视觉；32g+ 达 native 131072。
+- `gpu_profiles`：`default / 24g / 32g / 48g / 80g / P40 / V100S`（64K 红线后已移除 12g 低显存档位，24 GiB 以下卡由 `resource_vram_bytes=24 GiB` 选卡排除）；P40（Pascal 无 bf16）关 MTP/视觉，context 恒为 65536（实例选定后可按显存自动扩展至 131072/262144）。
+- 磁盘：`resource_disk_bytes=40 GiB`，归属 100G 盘档。
 - 模型规格：`params_b=35, n_layers=64, n_heads=32, n_kv_heads=8, embedding_dim=5120, native_context=131072`。
 - 部署示例：`mangosteen deploy qwen3.6-35b-a3b --gpu-model RTX3090 --watch`。
 
@@ -120,8 +139,8 @@ llama.cpp 3 个靠 `jinja: on` + Qwen chat template 内建工具格式；Strata 
 - 来源：`https://hf-mirror.com/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF`；`model:` 逗号分隔两个分片 `qwen/iq2_xs/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf` 与 `...00002-of-00002.gguf`，辅助 `qwen/iq2_xs/mmproj-Qwen3.8-Flash-Next-BF16.gguf`（3 个 SHA256 登记）。
 - **下载 URL 保留仓库相对路径，落盘名取 basename**；分片 2 作为 `AuxFile.required=true`（下载失败阻断部署），mmproj 为 `required=false`。
 - Strata 声明：`family: qwen`、`model_quant: iq2_xs`、`kv: int8`、`mtp: on`、`vision: on`、`parallel: 1`、`context: 65536`。
-- `gpu_profiles`：`default / 12g / 24g / 32g / 48g / 80g / P40 / V100S`；24g 档 98304 ctx 且关 MTP/视觉，32g+ 满配 131072。
-- 资源口径：显存仅覆盖专家热缓存 + KV（24 GiB），内存 64 GiB 承载全量权重，磁盘 80 GiB。
+- `gpu_profiles`：`default / 24g / 32g / 48g / 80g / P40 / V100S`（64K 红线后已移除 12g 低显存档位）；24g 档关 MTP/视觉，context 恒为 65536，显存足够时自动扩展。
+- 资源口径：显存仅覆盖专家热缓存 + KV（24 GiB），内存 64 GiB 承载全量权重，磁盘 `resource_disk_bytes=80 GiB` → 归属 **139G 扩容档**（模型可用 ~89G，需额外付费）。
 
 ### 2.6 `qwen4-35b-a3b`（Strata · 引擎自管下载 + T2 预处理）
 
@@ -130,22 +149,23 @@ llama.cpp 3 个靠 `jinja: on` + Qwen chat template 内建工具格式；Strata 
 - Strata 声明：`family: qwen4-35b-a3b`、`model_quant: ud-q4_k_xl`、`kv: int8`、`vision: on`、`context: 65536`。
 - **所有权特例**：`StrataEngine::model_provisioning` 检测到 `--family` 以 `qwen4` 开头时返回 `ModelProvisioning::EngineManaged`，编排层框架跳过 manifest 下载，由 `strata launch` 自管下载 + T2 预处理（split / iq_pack / profile）；`prepare_engine_managed_model` 清理历史 quant 子目录与 `.part` 残片。
 - **启动参数特例**：`adapt_launch_args` 对 qwen4 no-op（保留 `--family/--model`，不切 `--model-path`）；`model_download_dir` 返回平铺目录 `{workdir}/models/qwen4-35b-a3b`（Strata 0.2.28 布局）。
-- `gpu_profiles`：`default / 8g / 12g / 24g / 32g / 48g / 80g / P40 / V100S`；8g（RTX 2080）32K ctx 且关视觉/MTP，实测 ~7.2 GiB 显存可跑。
+- `gpu_profiles`：`default / 24g / 32g / 48g / 80g / P40 / V100S`（64K 红线后已移除 8g/12g 低显存档位，24 GiB 以下卡由 `resource_vram_bytes=24 GiB` 选卡排除）；context 恒为 65536，实例选定后按显存自动扩展。
+- 资源口径：磁盘 `resource_disk_bytes=80 GiB`（Strata 实测需 ~67 GB 可用空间放权重 + 独立引擎 638MB 解包与缓存）→ 归属 **139G 扩容档**（模型可用 ~89G，需额外付费）。
 - 详细实测记录见 [`QWEN4-35B-A3B-STRATA-ADAPTATION.md`](QWEN4-35B-A3B-STRATA-ADAPTATION.md) 与 [`QWEN4-35B-A3B-STRATA-ARCHIVE.md`](QWEN4-35B-A3B-STRATA-ARCHIVE.md)。
 
 ### 2.7 `qwen4-35b-a3b-fp8`（vLLM · FP8 整仓库）
 
 - 模板：`crates/models/src/qwen4_35b_a3b_fp8.rs`，schema：`Qwen4VllmSchema`。
-- 来源：`https://hf-mirror.com/Qwen/Qwen4-35B-A3B-FP8`；**下载单位是仓库而非文件**，`download_url = source/repository`，`model_file = Qwen4-35B-A3B-FP8`，`aux_files` 为空，`HASHES` 为空（完整性由 `huggingface_hub` 与分片数终检保证）。
+- 来源：`https://hf-mirror.com/Qwen/Qwen4-35B-A3B-FP8`；**下载单位是仓库而非文件**，`download_url = source/repository`，`model_file = Qwen4-35B-A3B-FP8`，`aux_files` 为空，`HASHES` 为空（完整性由 `huggingface_hub` 与分片数终检保证）。2026-12-26 起支持直接读取系统外挂只读卷 `/models`（同构 UPFS 共享权重库）复用权重，无需本节点下载。
 - 镜像：`image_id: compshareImage-1t4y5aeosple`（预装 torch/vLLM 依赖）；版本要求 `vllm>=0.36.0.dev0`（nightly，仅本模型生效，不抬高全局 `VLLM_MIN_VERSION=0.31.0`）。
 - 关键参数：`context=131072`、`max_num_seqs=16`、`max_num_batched_tokens=8192`、`enable_prefix_caching=on`、`enable_chunked_prefill=on`、`gpu_memory_utilization=0.95`、`kv_cache_dtype=fp8`、`attention_config_indexer_kv_dtype=fp8`、`disable_flashinfer_autotune=on`、`trust_remote_code=on`、`enable_auto_tool_choice=on`、`tool_call_parser=qwen4`、`reasoning_parser=qwen4`。FP8 checkpoint 自带量化元数据，**不传 `--quantization`**。
-- 资源口径：60.17 GB 中 GPU 常驻权重 39.7 GB、20.5 GB N-gram/PLE 嵌入表自动放锁页主机内存，48 GB 单卡（如 RTX 4090-48G SM89）即可承载；内存 ≥32 GiB，磁盘 100 GiB。
+- 资源口径：60.17 GB 中 GPU 常驻权重 39.7 GB、20.5 GB N-gram/PLE 嵌入表自动放锁页主机内存，48 GB 单卡（如 RTX 4090-48G SM89）即可承载；内存 ≥32 GiB，磁盘 `resource_disk_bytes=20 GiB`（仅 vLLM 依赖与临时缓存，权重复用 `/models` 外挂卷）→ 归属 100G 盘档。
 - 详细设计见 [`QWEN4-35B-A3B-VLLM-DEPLOYMENT.md`](QWEN4-35B-A3B-VLLM-DEPLOYMENT.md)。
 
 ### 2.8 `minimax-h3`（ComfyUI · 7 工作流一键复刻）
 
 - 模板：`crates/models/src/minimax_h3.rs`，schema：`ComfyUISchema`。
-- **引擎自管权重**：模板声明 `model_provisioning: engine_managed`，不设 `model:` / `repository:`；权重与 18 个插件全部由编译期内嵌的 `crates/engine/assets/h3-replica/deploy-bundle.tar.gz`（6 MB / 39 文件，SHA256 固化在 `comfyui_bundle.rs`）自管，对应 10 个权威必需权重 121.72 GB + 6 个附加模型，支持同构 UPFS 只读共享权重库零下载复用。
+- **引擎自管权重**：模板声明 `model_provisioning: engine_managed`，不设 `model:` / `repository:`；权重与 18 个插件全部由编译期内嵌的 `crates/engine/assets/h3-replica/deploy-bundle.tar.gz`（6 MB / 39 文件，SHA256 固化在 `comfyui_bundle.rs`）自管，对应 10 个权威必需权重 121.72 GB + 6 个附加模型，支持同构 UPFS 只读共享权重库 `/models` 零下载复用；磁盘 `resource_disk_bytes=10 GiB`（仅本地可写缓存）→ 归属 100G 盘档。
 - 专属镜像：`image_id: compshareImage-1t1vuerl80np`（CUDA 13.2 + PyTorch 2.13.0 + Python 3.12）；远端固定端口 `8188`（descriptor `fixed_port=Some(8188)`），网关经 SSH 隧道映射为 `127.0.0.1:<本地端口>/`。
 - CLI 透传：`--duration 5|10|15`（`h3_duration`）与 `--accept`（`h3_accept`）由 CLI 直接覆写模板正文标量，经 schema 变成 `--h3-duration N` / `--h3-accept` 传给插件，零结构体改动。
 - `h3_launcher.py` 按 CUDA capability 自动选择 triton/eager（sm_86，3090）或 CUDA 全速（sm_89，4090）；`--accept` 时先拉起 ComfyUI 再跑 7 工作流全量出片验收。
@@ -315,9 +335,9 @@ provider 解析节点状态与 `service_target`，engine 在节点上执行引�
 |---|---|
 | **Assessing** | `Orchestrator::evaluate`：解析模型元数据、评估资源需求；CLI 先选模板正文（设置页 → 内置默认）并覆写 `--image/--duration/--accept`，带上 `model_id` 与 `config_template_text` |
 | **Searching / 选点** | `mangosteen cloud cheapest`（价格序）或 `cloud pick`（价格 40 / 延迟 15 / 库存 30 / 硬件 15 四维打分）；provider 查规格/库存/价格，镜像按四层优先级确定；GPU 型号归一化后在 `apply_selection` 回填 `CloudPlan` |
-| **Configuring（prepare）** | `template_plan::spec_from_template` → `mangosteen_models::resolve` → `ModelDeploySpec`；`scheduler::build_cloud_plan` 生成 `CloudPlan`（引擎、资源、端口、下载 URL、辅助清单、任务级 API Key、专属镜像与 `engine_download_url`）；provider 引导 deploy 用户与密钥通道、执行引擎包预下载钩子（禁 root SSH 登录放在部署成功后）；按 GPU 应用 `gpu_profiles`；分配本地隧道端口 |
+| **Configuring（prepare）** | `template_plan::spec_from_template` → `mangosteen_models::resolve` → `ModelDeploySpec`；`scheduler::build_cloud_plan` 生成 `CloudPlan`（引擎、资源、端口、下载 URL、辅助清单、任务级 API Key、专属镜像、`engine_download_url` 与按模板推导的 `requested_disk_size_gb`）；provider 引导 deploy 用户与密钥通道、执行引擎包预下载钩子（禁 root SSH 登录放在部署成功后）；按 GPU 应用 `gpu_profiles`；分配本地隧道端口 |
 | **Downloading** | `download_all_node_models`：先问插件 `model_provisioning` —— `EngineManaged` 跳过框架下载；否则调用插件覆写的 `download_model`（vLLM 整仓库 / ComfyUI bundle install，附 30s 台账心跳），或走通用 manifest（主模型 + 辅助清单，按 `required` 决定失败阻断或跳过）；通用下载由 `RemoteModelDownloader` 多候选 HEAD 测速择优、`.download.ok` + 非空 + GGUF 魔数 + 可选 SHA256 校验，进度按 5% 粒度上报 |
-| **Launching** | `commit_cloud_inner`：`adapt_launch_args`（Strata 复用预下载）→ `cloud_launch_config`（`EnginePlugin::launch_config` + API Key 优先级）→ 自定义节点显存预检（仅 `supports_model_path=true`）→ TLS 探测回写台账 → `start_node_engine` → **先远端就绪轮询** `probe_ready`（防隧道空闲被回收）→ 建本地 SSH 隧道 → 本地隧道健康检查（切片轮询 + 心跳）→ 失败时 `start_diagnostics` + `rollback_failed_cloud` |
+| **Launching** | `commit_cloud_inner`：`adapt_launch_args`（Strata 复用预下载）→ `cloud_launch_config`（`EnginePlugin::launch_config` + API Key 优先级）→ 自定义节点显存预检（仅 `supports_model_path=true`）→ TLS 探测回写台账 → `start_node_engine` → **先远端就绪轮询** `probe_ready`（防隧道空闲被回收；预算按 `effective_model_size` 取远端实测大小，缺失/0 时回落模板声明权重）→ 建本地 SSH 隧道 → 本地隧道健康检查（切片轮询 + 心跳）→ 失败时 `start_diagnostics` + `rollback_failed_cloud` |
 | **Validating** | 向 `127.0.0.1:<local_port>/v1/chat/completions` 发对话测试（3 次，60s 超时），不通过只记 warning 不回滚 |
 | **Tunneling / Ready** | sshd 加固（部署成功后禁 root 密码/密钥登录，失败仅安全降级）→ 隧道复核 10s → `DeploymentStatus::Ready` → 写回节点信息与 TLS 标记；`runprobe` 接管持续探活 |
 
@@ -326,6 +346,30 @@ provider 解析节点状态与 `service_target`，engine 在节点上执行引�
 （默认 CUDA 13.2 镜像 `compshareImage-1t4xyz67cfmh`；P40/V100S 老卡回落 `compshareImage-1k99rzcvdg6j`）。
 
 API Key 优先级：`[cloud] api_key` 配置 > 台账 `plan.api_key`（部署计划生成时由 openssl/urandom 生成并持久化）> 临时随机。
+
+### 5.3 系统盘容量推导与节点创建（2026-12-26 统一设计）
+
+```text
+模板 resource_disk_bytes
+  → scheduler::nominal_disk_size_gb_for（100G 扣 50G 系统/引擎依赖，超出按 39G 步长扩容）
+  → CloudPlan.requested_disk_size_gb
+  → CloudOrchestrator::create_first_running_with_options
+  → ProviderDriver::create_with_options
+  → CompshareDriver::create_inner（disk_size_gb 同时传入
+      CheckCompShareResourceCapacity 库存预检与 CreateCompShareInstance.Disks.0.Size）
+```
+
+驱动侧 `disk_override` 低于配置默认 100G 时忽略，保证不会缩盘；`PlaceholderInstanceParams` 同步携带实际盘容，
+避免台账 `spec.disk_bytes` 与真实实例不一致。新增模型只改模板 `resource_disk_bytes`，无需任何模型特判。
+
+### 5.4 共享实例保护与就绪预算修复（2026-12-26 真机暴露并修复）
+
+- **共享实例保护**：`lifecycle_stop.rs::engine_ports_to_check` 收集固定端口 `8080/8081` 与同实例所有活跃部署真实分配的动态引擎端口（如 `8083/8085`）；`stop()` / `stop_service()` 的关机判据改为
+  `!busy_ports.is_empty() || !others.is_empty()`——只要同实例还有其它活跃部署记录就绝不 `power_off`。
+  修复前硬编码只查 8080/8081，停止任一动态端口部署会误关整台共享实例，连带中断同机其它模型。
+  真机验证：停止 `qwen3.6-35b-a3b` 后实例 `uhost-1zcu9yi1ywf0` 保持 `running`，仅端口 8083 推理进程停止。
+- **远端端口探测**：`engine/src/node.rs::ports_busy` 在 `ss` / `netstat` 缺失时增加 `/proc/net/tcp` 与 `/proc/net/tcp6` 的 LISTEN (`0A`) 十六进制端口检测，弥补引擎只绑内网 IP 时 `127.0.0.1` 探活失败的漏判。
+- **Strata 首启就绪预算**：`provision_commit.rs::effective_model_size` 在 `remote_file_size` 返回 `Ok(0)`（权重尚未下载，`cloud_plan.model_path` 不存在）或 `Err` 时回落到模板声明的 `file_size_bytes`，再兜底 24 GiB；避免就绪预算落到最低档 60s 误杀几十 GB 的首次下载。两处轮询（远端就绪轮询与 health check）口径统一，并补充单测 `effective_model_size_falls_back_when_remote_file_not_downloaded`。
 
 ---
 
@@ -343,6 +387,7 @@ API Key 优先级：`[cloud] api_key` 配置 > 台账 `plan.api_key`（部署计
 `mangosteen connect agent workbuddy` / `connect agent claude` 只连接**部署成功（Ready）且运行中（Active）**的模型，避免把已停止的历史模型写进客户端配置导致「连接成功但一发消息就报模型不可用」。写前备份、0600 原子写；`--print` 仅预览不落盘。
 
 - **WorkBuddy**：写入 `~/.workbuddy/models.json`（JSON 数组，含 `id / name / vendor=Custom / url / apiKey / maxInputTokens / maxOutputTokens / supportsToolCall / supportsImages / supportsReasoning / useCustomProtocol`）。`connect.rs::workbuddy_token_budget` 按内置模板 `context` 自动推导 `maxInputTokens = context - 4096`、`maxOutputTokens = 4096`（64K → 61440 / 4096），保证 `prompt_tokens + max_tokens ≤ max_model_len`。已有未知字段在 upsert 时保留；`supportsReasoning` / `supportsImages` 保留既有值。WorkBuddy 侧因产品特性 `CustomModelIdPrefix` 会给自定义模型统一加 `custom-local:` 前缀，这是客户端命名策略，请求仍走条目里的 `url`。
+- **同网关多模型 upsert（2026-12-26 修复）**：`connect.rs::build_document` 的合并键从 `vendor + url` 改为 `vendor + url + id`。此前多个模型共用同一网关 `http://127.0.0.1:11516/v1` 时，后一个模型会命中前一个条目并覆盖，最终 `models.json` 只剩最后一个模型；现同网关每个 `model_id` 独立成条，单测 `build_document_keeps_multiple_models_on_same_gateway` 守护。
 - **Claude Code**：写入 `~/.claude/settings.json` 的 `env` 块 4 个键（`ANTHROPIC_BASE_URL` 用裸 origin `http://127.0.0.1:<port>`，不带 `/v1`；`ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL`）。Claude Code 走网关 `/v1/messages`（Anthropic Messages API），由 `protocol::normalize_anthropic_to_openai` 转成 OpenAI 请求并转发，支持 `tools` / `tool_choice` 与流式响应，上下文溢出映射为 400 `invalid_request_error` 触发 auto-compaction。
 
 **接入排障（2026-12-26 于 `qwen3-0.6b-vllm-smoke` 实测确认）**：
@@ -352,6 +397,31 @@ API Key 优先级：`[cloud] api_key` 配置 > 台账 `plan.api_key`（部署计
 3. **工具调用解析器必须启用**：WorkBuddy / Claude Code 会话会携带 `tools` + `tool_choice=auto`（WorkBuddy 带 45 个工具定义）。vLLM 未配置 `--enable-auto-tool-choice --tool-call-parser <parser>` 时返回 **400**（`"auto" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set`）。Qwen3 系列用 `hermes`（vLLM 0.31.0 合法值，见 `ToolParserManager.list_registered()`），模板已声明。
 4. **能力标记须与真实模型一致**：从其他模型条目改名复用时容易残留 `onlyReasoning` / `reasoning` / `supportsImages: true` 等字段，需按实际能力修正（纯文本小模型应设 `supportsImages=false`、`supportsReasoning=false` 并移除 `onlyReasoning`/`reasoning`）。
 5. 排查顺序：`mangosteen connect agent workbuddy --print` 核对将写入的字段 → 查 `~/Library/Application Support/mangosteen/logs/audit-YYYYMMDD.log` 中 `/v1/...` 的状态码（405 查尾斜杠、400 查 `max_tokens` 或工具调用解析器）→ 修改后重启 WorkBuddy 或在设置页重载模型列表。
+
+### 6.2 剩余模型逐模型验证矩阵（2026-12-26）
+
+验证口径：网关 `127.0.0.1:11516` 上统一检查 `GET /v1/models`、`POST /v1/chat/completions`、
+`tools + tool_choice=auto`（期望 `get_weather({"city": "北京"})`、`finish_reason: tool_calls`）、
+Anthropic `POST /v1/messages`；上下文 ≥65536（`minimax-h3` 豁免）；48G 卡仅留给
+`qwen4-35b-a3b-fp8`，其余采用 4090 24G（¥2.250/h）或更低价有货规格。
+
+| 模型 | 节点 / 盘档 | 生效上下文 | 网关验证结果 | 结论 |
+|---|---|---|---|---|
+| `qwen3-0.6b-vllm-smoke` | 3080Ti 12G / 100G | 65536 | `/v1/models`、chat、60,014 prompt tokens 长输入、tools、`/v1/messages`、WorkBuddy/Claude 写入全通过 | ✅ 通过 |
+| `qwen2.5-0.5b` | V100S 32G / 100G | 262144（自动扩展） | chat / tools / anthropic 全 200，工具调用正确 | ✅ 通过 |
+| `qwen3.8-27b` | V100S 32G / 100G | 65536 | chat / tools / anthropic 全 200，工具调用正确 | ✅ 通过 |
+| `qwen3.8-27b-uncensored` | RTX 4090-48G / 100G | 65536 | chat / tools / anthropic 全 200，工具调用正确 | ✅ 通过 |
+| `qwen3.6-35b-a3b` | RTX 4090-48G / 100G | 65536 → 262144（自动扩展） | chat / tools / anthropic 全 200；1024 token 预算下工具调用正确（128 token 全耗在 reasoning） | ✅ 通过 |
+| `qwen4-35b-a3b` | 4090 24G / 139G | 65536 → 262144（自动扩展） | 100G 盘旧档位因 Strata 需 ~67GB 可用、实际 55GB free 失败；139G 盘新档位已创建 `uhost-1zcxmfor1g49`，基础包安装遇网络瞬断重试阶段被中断，实例已停机 | ⏳ 待续验 |
+| `qwen3.8-flash-next-125b` | 80 GiB → 139G 档 | 65536 起 | 模板刷新后归属 139G 扩容档，尚未真机部署 | ⏳ 待续验 |
+| `qwen4-35b-a3b-fp8` | `/models` 外挂 / 100G | 131072 起 | 复用系统外挂权重、磁盘需求下调至 20 GiB 后归属 100G 档，尚未真机部署 | ⏳ 待续验 |
+| `minimax-h3` | `/models` 外挂 / 100G | 4096（占位） | 用户明确豁免 64K 对话上下文红线 | ⏸ 豁免 |
+
+> 验证期间先后修复：WorkBuddy 多模型同网关覆盖、`lifecycle_stop` 共享实例误关机、
+> `ports_busy` 缺 `/proc/net/tcp` 探测、`provision_commit` Strata 首启 60s 预算误判，
+> 以及本机 `config.toml` 残留旧内置模板副本覆盖新 64K 模板（已备份
+> `config.toml.bak-pre-sync-builtin-20261226` 并逐槽位清理）。
+> 最终多模型同时 Ready 后的 `connect agent workbuddy/claude` 复验与实例计费收尾见后续记录。
 
 ---
 

@@ -47,6 +47,33 @@ use mangosteen_core::{MnError, MnResult};
 
 use crate::assess::{Assessor, DeploymentRequest, Evaluated};
 
+/// 按模型模板声明的 `resource_disk_bytes` 统一推导建节点时的系统盘容量。
+///
+/// 唯一真源是模板里的磁盘需求，不做任何模型 ID 特判：
+/// - 默认系统盘 100 GB，其中系统与推理引擎依赖占用约 50 GB，
+///   模型实际可用约 50 GB（`DEFAULT_DISK_GB - SYSTEM_DEPS_DISK_GB`）；
+/// - 模板需求 ≤ 50 GB → 沿用默认 100 GB（`None`，不产生额外费用）；
+/// - 模板需求 > 50 GB → 以 39 GB 为扩容步长（100 → 139 → 178 ...），
+///   按 `ceil((需求 - 50) / 39)` 计算需要扩容的块数，作为
+///   `CreateCompShareInstance.Disks.0.Size` 传入。139 GB 档模型可用约 89 GB。
+const DEFAULT_DISK_GB: u32 = 100;
+const SYSTEM_DEPS_DISK_GB: u32 = 50;
+const DISK_EXPANSION_STEP_GB: u32 = 39;
+
+fn nominal_disk_size_gb_for(required_disk_bytes: u64) -> Option<u32> {
+    if required_disk_bytes == 0 {
+        return None;
+    }
+    let required_gb = required_disk_bytes as f64 / 1e9;
+    let model_budget_gb = (DEFAULT_DISK_GB - SYSTEM_DEPS_DISK_GB) as f64;
+    if required_gb <= model_budget_gb {
+        return None;
+    }
+    let extra_blocks =
+        ((required_gb - model_budget_gb) / DISK_EXPANSION_STEP_GB as f64).ceil() as u32;
+    Some(DEFAULT_DISK_GB + extra_blocks.max(1) * DISK_EXPANSION_STEP_GB)
+}
+
 /// 决策结果。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decision {
@@ -526,6 +553,10 @@ impl Scheduler {
                     .default_image_id
                     .map(str::to_string)
             }),
+            // 盘容严格按模板 `resource_disk_bytes` 统一推导，不做模型特判：
+            // 默认 100G 盘扣 50G 系统/引擎依赖后模型可用 50G，
+            // 超出部分按 39G 步长扩容，避免大权重节点下载/解包中途盘满。
+            requested_disk_size_gb: nominal_disk_size_gb_for(required_disk),
             // 引擎名称与下载地址（2026-11-27 新增）：部署时引擎插件用
             engine_name: req.engine.as_ref().map(|e| e.id().to_string()),
             // 引擎安装要求串覆盖（模板 `vllm_requirement:`）：仅模型确实
@@ -651,6 +682,21 @@ pub(crate) fn model_file_name(model: &str) -> String {
 mod tests {
     use super::*;
     use crate::assess::ComputeTarget;
+
+    #[test]
+    fn nominal_disk_size_gb_derived_from_template_requirement() {
+        // 100G 盘扣掉 50G 系统/引擎依赖，模型可用 50G；未超则用默认值不额外付费
+        assert_eq!(nominal_disk_size_gb_for(0), None);
+        assert_eq!(nominal_disk_size_gb_for(20 * 1024 * 1024 * 1024), None);
+        assert_eq!(nominal_disk_size_gb_for(40 * 1024 * 1024 * 1024), None);
+        // 80 GiB (85.9 GB) → 超 50G，1 个 39G 扩容块 → 139G
+        assert_eq!(nominal_disk_size_gb_for(80 * 1024 * 1024 * 1024), Some(139));
+        // 100 GiB (107.4 GB) → (107.4-50)/39 = 1.47 → 2 块 → 178G
+        assert_eq!(
+            nominal_disk_size_gb_for(100 * 1024 * 1024 * 1024),
+            Some(178)
+        );
+    }
     use mangosteen_core::estimate::{AssessRequest, Assessment, KvCacheType, ResourceRequirement};
     use mangosteen_core::hardware::{Accelerator, AcceleratorVendor, HardwareProfile, HostProfile};
     use mangosteen_core::model::{ModelSpec, Quantization};
@@ -1011,6 +1057,7 @@ mod tests {
             node_ip: None,
             requested_spec_id: None,
             requested_image_id: None,
+            requested_disk_size_gb: None,
             requested_gpu_model: None,
             node_ssh_port: None,
             node_ssh_user: None,

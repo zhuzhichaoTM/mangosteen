@@ -447,9 +447,12 @@ fn build_document(
             "supportsReasoning": false,
             "useCustomProtocol": false,
         });
+        // 合并键必须包含 `id`：同一网关 URL 下可同时挂载多个模型，
+        // 否则第二次循环会命中第一条并覆盖，最终只剩最后一个模型。
         match arr.iter_mut().find(|e| {
             e["vendor"].as_str() == Some("Custom")
                 && e["url"].as_str().map(|u| u.trim_matches('/')) == Some(norm.as_str())
+                && e["id"].as_str() == Some(model_id.as_str())
         }) {
             Some(slot) => {
                 // `supportsReasoning` / `supportsImages` 取决于上游模型与解析器，
@@ -669,7 +672,7 @@ mod tests {
     fn build_document_upsert_preserves_unknown_fields() {
         // 模拟用户已手动配置过的条目（带尾斜杠与 WorkBuddy 自加字段）
         let existing = vec![serde_json::json!({
-            "id": "old-id",
+            "id": "new-model",
             "name": "old-name",
             "vendor": "Custom",
             "url": "http://127.0.0.1:11516/v1/",
@@ -680,7 +683,7 @@ mod tests {
         })];
         let doc = build_document(Some(existing), &["new-model".to_string()], "new-key", 11516);
         let arr = doc.as_array().unwrap();
-        assert_eq!(arr.len(), 1, "upsert 不应新增重复条目（url 归一化匹配）");
+        assert_eq!(arr.len(), 1, "同 id + 同 url 应原地 upsert，不新增重复条目");
         assert_eq!(arr[0]["apiKey"], "new-key");
         assert_eq!(arr[0]["supportsToolCall"], true);
         assert_eq!(
@@ -721,6 +724,26 @@ mod tests {
             "已确认的视觉能力不应被 upsert 降级"
         );
         assert_eq!(arr[0]["reasoning"]["defaultEffort"], "high");
+    }
+
+    #[test]
+    fn build_document_keeps_multiple_models_on_same_gateway() {
+        let doc = build_document(
+            None,
+            &[
+                "qwen2.5-0.5b".to_string(),
+                "qwen3-0.6b-vllm-smoke".to_string(),
+                "qwen4-35b-a3b-fp8".to_string(),
+            ],
+            "k",
+            11516,
+        );
+        let arr = doc.as_array().unwrap();
+        assert_eq!(arr.len(), 3, "同网关多模型必须各自成条，不能互相覆盖");
+        assert_eq!(arr[0]["id"], "qwen2.5-0.5b");
+        assert_eq!(arr[1]["id"], "qwen3-0.6b-vllm-smoke");
+        assert_eq!(arr[2]["id"], "qwen4-35b-a3b-fp8");
+        assert!(arr.iter().all(|e| e["url"] == "http://127.0.0.1:11516/v1"));
     }
 
     #[test]

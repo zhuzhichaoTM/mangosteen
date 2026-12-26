@@ -470,6 +470,22 @@ pub trait ProviderDriver: Send + Sync {
         self.create(spec_id, name)
     }
 
+    /// 创建实例（镜像 + 系统盘容量覆写，2026-12-26）。
+    ///
+    /// 盘容由部署计划按模板 `resource_disk_bytes` 统一推导（见
+    /// `scheduler.rs::nominal_disk_size_gb_for`），不做模型特判；
+    /// `None` = 沿用驱动默认盘容，等价 `create_with_image`。
+    fn create_with_options(
+        &self,
+        spec_id: &str,
+        name: Option<&str>,
+        image_id: Option<&str>,
+        disk_size_gb: Option<u32>,
+    ) -> MnResult<Instance> {
+        let _ = disk_size_gb;
+        self.create_with_image(spec_id, name, image_id)
+    }
+
     /// 启动实例。
     fn start(&self, instance_id: &str) -> MnResult<Instance>;
 

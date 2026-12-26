@@ -48,6 +48,8 @@ model_params:
   file_size_bytes: 20000000000
 # ---- 节点选择所需资源信息（通用推理预估，不绑定具体推理引擎）----
 # 分层加载：显存只需覆盖 KV Cache + 热层，24 GiB 即可；内存覆盖全量权重。
+# 磁盘：35B Q4 权重 ~20GB + Strata 引擎解包与临时缓存，按 40 GiB 申报；
+# 100G 盘扣 50G 系统/引擎依赖后模型可用 50G，归属 100G 盘档（无需扩容付费）。
 resource_vram_bytes: 25769803776
 resource_memory_bytes: 34359738368
 resource_disk_bytes: 42949672960

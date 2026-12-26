@@ -26,8 +26,10 @@ h3_accept: false
 # 节点选择所需资源信息（3090 / 4090 均为 24 GiB 显存）
 resource_vram_bytes: 25769803776
 resource_memory_bytes: 68719476736
-# 权重由同构 UPFS 只读外挂卷提供（见 README §11.9），本地系统盘 100 GiB 足够
-resource_disk_bytes: 107374182400
+# 磁盘：权重直接读取系统外挂只读卷 `/models`（同构 UPFS 共享权重库，
+#   见 README §11.9），无需本节点额外下载；本地仅 ~10 GiB 可写缓存。
+# 100G 盘档位中系统/ComfyUI 依赖约 50G，模型可用 50G，无需扩容付费。
+resource_disk_bytes: 10737418240
 "#;
 
 pub const MODEL_ID: &str = "minimax-h3";

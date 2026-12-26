@@ -36,6 +36,8 @@ gpu_profiles:
 # ---- 节点选择所需资源信息（通用推理预估，不绑定具体推理引擎）----
 # 全量显存驻留：27B Q4_K_M 权重约 16 GiB + KV Cache(q8_0, 65536 ctx) 约 10 GiB；
 # 显存必须 ≥24 GiB，推荐 28 GiB 以上；内存 40 GiB 覆盖权重 mmap + 主机侧 KV。
+# 磁盘：27B Q4_K_M 权重 ~18GB + llama.cpp 引擎与缓存，按 40 GiB 申报；
+# 100G 盘扣 50G 系统/引擎依赖后模型可用 50G，归属 100G 盘档（无需扩容付费）。
 resource_vram_bytes: 30064771072
 resource_memory_bytes: 42949672960
 resource_disk_bytes: 42949672960

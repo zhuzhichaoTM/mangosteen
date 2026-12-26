@@ -280,6 +280,7 @@ fn plan() -> CloudPlan {
         remote_model: None,
         node_ip: None,
         requested_image_id: None,
+        requested_disk_size_gb: None,
         requested_spec_id: None,
         requested_gpu_model: None,
         node_ssh_port: None,

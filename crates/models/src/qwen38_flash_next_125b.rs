@@ -49,6 +49,9 @@ model_params:
   file_size_bytes: 73000000000
 # ---- 节点选择所需资源信息（通用推理预估，不绑定具体推理引擎）----
 # 分层加载：显存 24 GiB 覆盖 KV + 热层即可；内存 64 GiB 覆盖全量权重。
+# 磁盘：IQ2_XS 权重约 73GB + mmproj 与引擎缓存，按 80 GiB 申报；
+# 100G 盘扣 50G 系统/引擎依赖后模型可用仅 50G，归属 139G 扩容档
+# （模型可用 89G，需额外付费），由建节点流程统一推导申请。
 resource_vram_bytes: 25769803776
 resource_memory_bytes: 68719476736
 resource_disk_bytes: 85899345920

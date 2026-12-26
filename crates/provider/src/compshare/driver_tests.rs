@@ -1083,3 +1083,47 @@ fn net_optimizer_per_region() {
     // 未知地域回退到全局值
     assert!(r.optimized_in("cn-unknown"));
 }
+
+#[test]
+fn create_with_options_requests_expanded_disk() {
+    let v = FakeVendor::new(vec![
+        ("CheckCompShareResourceCapacity", CAPACITY_OK.to_string()),
+        (
+            "CreateCompShareInstance",
+            r#"{"RetCode":0,"UHostIds":["uhost-bigdisk"]}"#.to_string(),
+        ),
+        (
+            "DescribeCompShareInstance",
+            instance_json("uhost-bigdisk", "Running")
+                .replace("TotalDiskSpace\":100", "TotalDiskSpace\":139"),
+        ),
+    ]);
+    let d = driver(v);
+    let inst = d
+        .create_with_options("4090/1x16c/64g", Some("11435"), None, Some(139))
+        .unwrap();
+    assert_eq!(inst.id, "uhost-bigdisk");
+    assert_eq!(inst.spec.disk_bytes, 139 * 1024 * 1024 * 1024);
+    let body = d
+        .client()
+        .transport()
+        .calls()
+        .into_iter()
+        .find(|c| c.contains("CreateCompShareInstance"))
+        .unwrap();
+    assert!(
+        body.contains("Size=139"),
+        "创建请求必须申请 139G 盘：{body}"
+    );
+    let cap = d
+        .client()
+        .transport()
+        .calls()
+        .into_iter()
+        .find(|c| c.contains("CheckCompShareResourceCapacity"))
+        .unwrap();
+    assert!(
+        cap.contains("Size=139"),
+        "库存预检口径必须与创建一致：{cap}"
+    );
+}

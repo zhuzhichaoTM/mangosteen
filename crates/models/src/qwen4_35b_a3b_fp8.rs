@@ -55,10 +55,12 @@ model_params:
 # 显存：GPU 常驻 FP8 权重 39.7GB + KV/激活/CUDA graph 余量，48GB 单卡可承载；
 #   64K 上下文 + util 0.95 下预算 ~45.6GB。
 # 内存：N-gram PLE 嵌入表 20.5GB 放锁页主机内存（不占显存），需 ≥32GB。
-# 磁盘：FP8 checkpoint ~60GB + vLLM uv 依赖，平台上限 100GB。
+# 磁盘：FP8 权重直接读取系统外挂只读卷 `/models`（同构 UPFS 共享
+#   权重库），无需本节点下载；本地仅需 ~20 GiB 的 vLLM 依赖与临时缓存。
+# 100G 盘档位中系统与 vLLM 依赖约 50G，模型可用 50G，无需扩容付费。
 resource_vram_bytes: 51539607552
 resource_memory_bytes: 34359738368
-resource_disk_bytes: 107374182400
+resource_disk_bytes: 21474836480
 "#;
 
 /// 模型标识（与部署页下拉框一致）。

@@ -375,6 +375,11 @@ pub struct CloudPlan {
     /// （CUDA + 预装 vLLM），创建实例时必须用它，不能用通用 CUDA 镜像。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_image_id: Option<String>,
+    /// 创建节点时申请的系统盘容量（GB）。由模板 `resource_disk_bytes`
+    /// 扣除 100G 盘中的 50G 系统/引擎依赖后按 39G 步长统一推导，不做
+    /// 模型特判；`None` = 沿用驱动默认盘容（100G）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_disk_size_gb: Option<u32>,
     /// 部署引擎名称（如 `llama.cpp` / `Strata`），部署时下载/启动对应引擎。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_name: Option<String>,
@@ -554,6 +559,7 @@ mod tests {
             download_bytes: None,
             remote_model: None,
             requested_image_id: None,
+            requested_disk_size_gb: None,
             node_ip: None,
             requested_spec_id: None,
             requested_gpu_model: None,
@@ -615,6 +621,7 @@ mod tests {
             download_bytes: None,
             remote_model: None,
             requested_image_id: None,
+            requested_disk_size_gb: None,
             node_ip: None,
             requested_spec_id: None,
             requested_gpu_model: None,
@@ -687,6 +694,7 @@ mod tests {
                 remote_model: None,
                 node_ip: None,
                 requested_image_id: None,
+                requested_disk_size_gb: None,
                 requested_spec_id: None,
                 requested_gpu_model: None,
                 node_ssh_port: None,

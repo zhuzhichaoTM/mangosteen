@@ -2,6 +2,39 @@
 use super::*;
 
 impl Orchestrator {
+    /// 收集停止实例前需要探测的引擎端口：历史固定端口 8080/8081 +
+    /// 同一云实例上所有活跃部署真实分配的动态端口（8083/8085…）。
+    ///
+    /// 端口与模型强绑定、全局唯一；只查 8080/8081 会漏判动态端口，
+    /// 导致共享实例被误关机，连带中断同机其它模型推理。
+    fn engine_ports_to_check(&self, record: &DeploymentRecord) -> Vec<u16> {
+        let mut ports = vec![8080_u16, 8081_u16];
+        let ComputeOrigin::Cloud {
+            provider: p2,
+            instance_id: i2,
+        } = &record.plan.origin;
+        if i2.is_empty() {
+            return ports;
+        }
+        if let Ok(active) = self.state.list_active() {
+            for rec in active {
+                let Some(cur) = rec.plan.cloud.as_ref() else {
+                    continue;
+                };
+                let ComputeOrigin::Cloud {
+                    provider: p1,
+                    instance_id: i1,
+                } = &rec.plan.origin;
+                if (p1 == p2 || p1.is_empty() || p2.is_empty()) && i1 == i2 {
+                    ports.push(cur.engine_port);
+                }
+            }
+        }
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    }
+
     /// 停止部署（释放本地进程 / 销毁云端实例）。
     ///
     /// 这是「实例删除由系统自行处理」的最终落点：删除节点、重复收敛与
@@ -83,10 +116,10 @@ impl Orchestrator {
 
                     // 1) 台账检查：同实例是否还有其他部署（提示用）
                     let others = self.other_deployments_on_instance(&provider, instance_id, id);
-                    // 2) 端口占用检查（关实例的唯一判据，用户策略）：
-                    //    引擎端口 8080/8081 都空闲 → 关实例；
-                    //    任一被占 → 实例保留（可能有其他模型在推理）。
-                    const ENGINE_PORTS: [u16; 2] = [8080, 8081];
+                    // 2) 端口占用检查：探测固定端口 8080/8081 +
+                    //    同实例所有活跃部署真实分配的引擎端口；
+                    //    且同实例仍有其它活跃部署记录时一律禁止关机。
+                    let ports_to_check = self.engine_ports_to_check(&record);
                     let busy_ports = if node_running {
                         match self.cloud().as_ref() {
                             Some(o) => {
@@ -94,7 +127,7 @@ impl Orchestrator {
                                     o,
                                     &provider,
                                     instance_id,
-                                    &ENGINE_PORTS,
+                                    &ports_to_check,
                                 ) {
                                     Ok(v) => v,
                                     // SSH 不可达（实例已关机等）：无法探测，
@@ -112,7 +145,8 @@ impl Orchestrator {
                         Vec::new()
                     };
 
-                    if !busy_ports.is_empty() {
+                    // 同实例仍有其它活跃部署时一律禁止关机，不依赖端口探测准确性。
+                    if !busy_ports.is_empty() || !others.is_empty() {
                         // 端口被占：只停本部署进程的模型，实例保留。
                         // eprintln 直达终端：CLI 随后会打印「已停止」，
                         // 必须让用户看到「实例仍在运行/计费」的事实
@@ -379,12 +413,12 @@ impl Orchestrator {
                 let engine_port = cloud_ref.map(|c| c.engine_port).unwrap_or(8080);
                 let others = self.other_deployments_on_instance(&provider, instance_id, id);
                 let mut warnings = Vec::new();
-                const ENGINE_PORTS: [u16; 2] = [8080, 8081];
+                let ports_to_check = self.engine_ports_to_check(&record);
                 let busy_ports = match crate::engine_ops::engine_ports_busy(
                     o,
                     &provider,
                     instance_id,
-                    &ENGINE_PORTS,
+                    &ports_to_check,
                 ) {
                     Ok(v) => v,
                     // SSH 不可达（实例已关机等）：无法探测，视为无占用。
@@ -393,7 +427,10 @@ impl Orchestrator {
                         Vec::new()
                     }
                 };
-                if !busy_ports.is_empty() {
+                // 双保险：只要同实例还有其它活跃部署记录，就绝不 power_off，
+                // 不依赖远端端口探测是否准确（ss/netstat 可能未安装、引擎可能
+                // 只绑内网 IP 导致 127.0.0.1 探活失败）。
+                if !busy_ports.is_empty() || !others.is_empty() {
                     let mut ws = warnings;
                     // 只按端口停本部署进程；端口与模型强绑定全局唯一，
                     // 不会误伤同节点其它模型的进程

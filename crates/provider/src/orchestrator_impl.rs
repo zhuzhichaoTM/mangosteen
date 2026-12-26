@@ -204,6 +204,19 @@ impl CloudOrchestrator {
         engine_port: Option<u16>,
         requested_image_id: Option<&str>,
     ) -> MnResult<(String, Instance)> {
+        self.create_first_running_with_options(ordered, name, engine_port, requested_image_id, None)
+    }
+
+    /// 镜像 + 系统盘容量覆写版：盘容由模板 `resource_disk_bytes` 统一推导，
+    /// `None` 时沿用驱动默认盘容。
+    fn create_first_running_with_options(
+        &self,
+        ordered: &[CreateCandidate],
+        name: Option<&str>,
+        engine_port: Option<u16>,
+        requested_image_id: Option<&str>,
+        requested_disk_size_gb: Option<u32>,
+    ) -> MnResult<(String, Instance)> {
         let mut last_err: Option<MnError> = None;
         let mut tried: Vec<String> = Vec::new();
 
@@ -213,7 +226,12 @@ impl CloudOrchestrator {
             tried.push(label.clone());
 
             let mut instance =
-                match driver.create_with_image(&cand.spec_id, name, requested_image_id) {
+                match driver.create_with_options(
+                    &cand.spec_id,
+                    name,
+                    requested_image_id,
+                    requested_disk_size_gb,
+                ) {
                     Ok(i) => {
                         eprintln!("[cloud] ✓ 已创建 {label} → {}", i.id);
                         i

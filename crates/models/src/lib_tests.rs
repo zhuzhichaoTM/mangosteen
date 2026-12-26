@@ -1002,7 +1002,8 @@ fn qwen4_35b_a3b_fp8_declares_nightly_and_fp8_kv_without_cpu_offload() {
         .extra_args
         .windows(2)
         .any(|w| w == ["--reasoning-parser", "qwen4"]));
-    assert_eq!(spec.resource_disk_bytes, Some(100 << 30));
+    // 权重复用系统模型库，无需本节点下载；仅需 vLLM 依赖与临时缓存 20 GiB
+    assert_eq!(spec.resource_disk_bytes, Some(20 << 30));
     assert_eq!(
         spec.context, 131072,
         "4090-48G 实测 128K 可运行且 KV 利用率更高"

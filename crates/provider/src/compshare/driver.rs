@@ -86,6 +86,7 @@ pub(crate) struct PlaceholderInstanceParams<'a> {
     pub cpu: u32,
     pub memory_gb: u64,
     pub tag: Option<&'a str>,
+    pub disk_size_gb: u32,
 }
 
 impl<T: Transport> std::fmt::Debug for CompshareDriver<T> {
@@ -248,7 +249,14 @@ impl<T: Transport> CompshareDriver<T> {
     /// 创建前的库存检查。
     ///
     /// 厂商文档明确要求：判库存必须用本接口，不能用 Describe 类接口代替。
-    fn ensure_capacity(&self, gpu_type: &str, gpu: u32, cpu: u32, memory_gb: u64) -> MnResult<()> {
+    fn ensure_capacity(
+        &self,
+        gpu_type: &str,
+        gpu: u32,
+        cpu: u32,
+        memory_gb: u64,
+        disk_size_gb: u32,
+    ) -> MnResult<()> {
         let req = CapacityRequest {
             gpu_type: gpu_type.to_string(),
             machine_type: self.config.machine_type.clone(),
@@ -256,7 +264,7 @@ impl<T: Transport> CompshareDriver<T> {
             image_id: self.config.image_id.clone(),
             charge_type: self.config.charge_type.clone(),
             disk_type: self.config.disk_type.clone(),
-            disk_size_gb: self.config.disk_size_gb,
+            disk_size_gb,
         };
         let resp = self.client.check_capacity(&req)?;
         if resp.is_enough(gpu, cpu, memory_gb) {
@@ -340,6 +348,7 @@ impl<T: Transport> CompshareDriver<T> {
             cpu,
             memory_gb,
             tag,
+            disk_size_gb,
         } = p;
         Instance {
             id: id.to_string(),
@@ -354,7 +363,7 @@ impl<T: Transport> CompshareDriver<T> {
                 },
                 cpu_cores: cpu,
                 memory_bytes: units::gb_to_bytes(memory_gb),
-                disk_bytes: units::gb_to_bytes(u64::from(self.config.disk_size_gb)),
+                disk_bytes: units::gb_to_bytes(u64::from(disk_size_gb)),
                 image: self.config.image_id.clone(),
             },
             network: mangosteen_core::cloud::NetworkEndpoint::default(),
@@ -784,7 +793,7 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
     }
 
     fn create(&self, spec_id: &str, name: Option<&str>) -> MnResult<Instance> {
-        self.create_inner(spec_id, name, None)
+        self.create_inner(spec_id, name, None, None)
     }
 
     /// 创建实例（带镜像覆写，2026-12-07）。
@@ -801,7 +810,18 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
         image_id: Option<&str>,
     ) -> MnResult<Instance> {
         let override_id = image_id.map(str::trim).filter(|s| !s.is_empty());
-        self.create_inner(spec_id, name, override_id)
+        self.create_inner(spec_id, name, override_id, None)
+    }
+
+    fn create_with_options(
+        &self,
+        spec_id: &str,
+        name: Option<&str>,
+        image_id: Option<&str>,
+        disk_size_gb: Option<u32>,
+    ) -> MnResult<Instance> {
+        let override_id = image_id.map(str::trim).filter(|s| !s.is_empty());
+        self.create_inner(spec_id, name, override_id, disk_size_gb)
     }
 
     fn start(&self, instance_id: &str) -> MnResult<Instance> {
@@ -1016,7 +1036,11 @@ impl<T: Transport> CompshareDriver<T> {
         spec_id: &str,
         name: Option<&str>,
         image_override: Option<&str>,
+        disk_override: Option<u32>,
     ) -> MnResult<Instance> {
+        let disk_size_gb = disk_override
+            .filter(|&gb| gb >= self.config.disk_size_gb)
+            .unwrap_or(self.config.disk_size_gb);
         let (gpu_type, gpu, cpu, memory_gb) = mapping::parse_spec_id(spec_id)?;
         if !self.config.allows_gpu(&gpu_type) {
             return Err(MnError::bad_request(format!(
@@ -1035,7 +1059,7 @@ impl<T: Transport> CompshareDriver<T> {
         // 单独查或直接创建都成功。关掉后由真实创建失败（226604）兜底，
         // 编排器据此换下一个候选——语义一致，但不会误杀可用节点。
         if self.config.require_stock {
-            self.ensure_capacity(&gpu_type, gpu, cpu, memory_gb)?;
+            self.ensure_capacity(&gpu_type, gpu, cpu, memory_gb, disk_size_gb)?;
         }
 
         // 3. 提交创建（自带随机密码：厂商自动生成的密码不通过 API 返回，
@@ -1056,7 +1080,7 @@ impl<T: Transport> CompshareDriver<T> {
             cpu_platform: self.config.cpu_platform.clone(),
             charge_type: self.config.charge_type.clone(),
             disk_type: self.config.disk_type.clone(),
-            disk_size_gb: self.config.disk_size_gb,
+            disk_size_gb,
             name: Some(self.config.instance_name(name.unwrap_or(""))),
             remark: Some(self.config.remark.clone()),
             quantity: None,
@@ -1087,6 +1111,7 @@ impl<T: Transport> CompshareDriver<T> {
                 cpu,
                 memory_gb,
                 tag: name,
+                disk_size_gb,
             }),
         };
         inst.network.ssh_password = Some(login_password);

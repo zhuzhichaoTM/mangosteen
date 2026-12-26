@@ -792,8 +792,8 @@ impl ModelTemplateSchema for Qwen4VllmSchema {
             draft_cache_v: None,
             spec_type: None,
             extra_args,
-            // vLLM FP8 资源预算由模板预编码（显存 48GB / 内存 32GB N-gram
-            // 锁页 / 磁盘 120GB），避免被 llama.cpp 显存公式误估。
+            // vLLM 资源预算由模板 `resource_*_bytes` 预编码，
+            // 避免被 llama.cpp 显存公式误估。
             resource_vram_bytes: raw.get_u64("resource_vram_bytes"),
             resource_memory_bytes: raw.get_u64("resource_memory_bytes"),
             resource_disk_bytes: raw.get_u64("resource_disk_bytes"),

@@ -299,11 +299,12 @@ impl CloudOrchestrator {
         }
         prefer_requested_spec(&mut ordered, plan.requested_spec_id.as_deref());
 
-        let (provider, mut instance) = self.create_first_running_with_image(
+        let (provider, mut instance) = self.create_first_running_with_options(
             &ordered,
             Some(&plan.engine_port.to_string()),
             Some(plan.engine_port),
             plan.requested_image_id.as_deref(),
+            plan.requested_disk_size_gb,
         )?;
         let driver = self.registry.get(&provider)?;
         eprintln!(

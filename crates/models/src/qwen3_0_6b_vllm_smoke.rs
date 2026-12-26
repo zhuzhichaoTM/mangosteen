@@ -50,6 +50,7 @@ model_params:
 # 3080Ti 12G 真机实测通过（KV 可用 8.12GiB）；<12G 卡由 min_vram_bytes 排除。
 resource_vram_bytes: 12884901888
 resource_memory_bytes: 4294967296
+# 磁盘：0.6B BF16 权重 ~1.5GB + vLLM 缓存 4 GiB；归属 100G 盘档（无需扩容付费）。
 resource_disk_bytes: 4294967296
 "#;
 
