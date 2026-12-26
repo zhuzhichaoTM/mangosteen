@@ -21,20 +21,17 @@ parallel: 1
 # ---- GPU 自适应启动参数（gpu_profiles）----
 # 键：归一化 GPU 名（精确，优先）或显存档位 12g/24g/32g/48g/80g（向上取档）；default 兜底。
 # 值：空格分隔 key=value；未列字段沿用模板顶层值。
-# 35B 4bit 权重 ~33 GiB，显存只需覆盖 KV + 热层（strata 分层加载），内存覆盖全量权重：
-#   8 GiB 卡（2080）：KV 预算极小 → 32768，关视觉/MTP 省显存
-#   12 GiB 卡：40960，关视觉/MTP
-#   24 GiB+：106496/131072，开 MTP+视觉
+# 35B 4bit 权重 ~33 GiB，显存只需覆盖 KV + 热层（strata 分层加载），内存覆盖全量权重。
+# 64K 上下文红线：8g/12g 档位无法承载 64K，已移除并由 resource_vram_bytes 排除；
+# 24 GiB+ 档位承载 64K~131072，开 MTP+视觉。context 恒以模板顶层 65536 为准。
 gpu_profiles:
-  default: context=65536 parallel=1 kv=int8 mtp=on vision=on
-  8g: context=32768 parallel=1 kv=int8 mtp=off vision=off
-  12g: context=40960 parallel=1 kv=int8 mtp=off vision=off
-  24g: context=106496 parallel=1 kv=int8 mtp=on vision=on
-  32g: context=131072 parallel=1 kv=int8 mtp=on vision=on
-  48g: context=131072 parallel=1 kv=int8 mtp=on vision=on
-  80g: context=131072 parallel=2 kv=int8 mtp=on vision=on
-  P40: context=106496 parallel=1 kv=int8 mtp=off vision=off
-  V100S: context=131072 parallel=1 kv=int8 mtp=on vision=on
+  default: parallel=1 kv=int8 mtp=on vision=on
+  24g: parallel=1 kv=int8 mtp=on vision=on
+  32g: parallel=1 kv=int8 mtp=on vision=on
+  48g: parallel=1 kv=int8 mtp=on vision=on
+  80g: parallel=2 kv=int8 mtp=on vision=on
+  P40: parallel=1 kv=int8 mtp=off vision=off
+  V100S: parallel=1 kv=int8 mtp=on vision=on
 alias: qwen4-35b-a3b
 # ---- 模型规格参数（用于节点选择与评估，去 GGUF 依赖）----
 # 来源：unsloth/Qwen4-35B-A3B-GGUF 官方 README（qwen4exp 架构，混合线性+稀疏注意力）
@@ -48,8 +45,9 @@ model_params:
   native_context: 1048576
   file_size_bytes: 36239364384
 # ---- 节点选择所需资源信息（通用推理预估，不绑定具体推理引擎）----
-# 分层加载：显存只需覆盖 KV Cache + 热层，8 GiB 即可；内存覆盖全量权重（40 GiB 节点）。
-resource_vram_bytes: 8589934592
+# 分层加载：显存覆盖 KV Cache + 热层；64K 上下文需 >=24 GiB（排除 8/12G 卡），
+# 内存覆盖全量权重（40 GiB 节点）。
+resource_vram_bytes: 25769803776
 resource_memory_bytes: 42949672960
 resource_disk_bytes: 69793218560
 "#;

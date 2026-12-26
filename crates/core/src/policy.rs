@@ -189,6 +189,10 @@ pub struct SelectionConstraints {
     /// 地域白名单。空表示不限。
     #[serde(default)]
     pub allowed_regions: Vec<String>,
+    /// 引擎内核不支持的 GPU 型号黑名单（归一化后大小写不敏感匹配）。
+    /// 例如 vLLM 0.31.0 随 torch cu130 仅含 CC>=7.5 内核，V100S(CC 7.0) 必淘汰。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_gpu_models: Vec<String>,
     /// 是否要求有库存（`stock` 字段为 0 时淘汰）
     pub require_stock: bool,
 }
@@ -202,6 +206,7 @@ impl Default for SelectionConstraints {
             max_price_per_hour: None,
             allowed_providers: Vec::new(),
             allowed_regions: Vec::new(),
+            excluded_gpu_models: Vec::new(),
             require_stock: true,
         }
     }
@@ -218,6 +223,16 @@ impl SelectionConstraints {
         if !self.allowed_regions.is_empty() && !self.allowed_regions.iter().any(|r| r == &c.region)
         {
             return false;
+        }
+        if !self.excluded_gpu_models.is_empty() {
+            let gpu = normalize_gpu_model(&c.spec.gpu.model).to_ascii_uppercase();
+            if self
+                .excluded_gpu_models
+                .iter()
+                .any(|x| normalize_gpu_model(x).to_ascii_uppercase() == gpu)
+            {
+                return false;
+            }
         }
         if c.spec.gpu.total_vram_bytes() < self.min_vram_bytes {
             return false;
@@ -748,6 +763,23 @@ mod tests {
         let ranked = sel.rank(&cands, &HashMap::new(), &cons);
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].provider, "b");
+    }
+
+    #[test]
+    fn excluded_gpu_models_filters_volta_cards() {
+        let sel = NodeSelector::default();
+        let cands = vec![
+            cand("cheap", "V100S", 32, 1.34, Some(5)),
+            cand("ok", "RTX 4090", 24, 2.03, Some(5)),
+        ];
+        let cons = SelectionConstraints {
+            min_vram_bytes: 20 << 30,
+            excluded_gpu_models: vec!["V100S".into(), "P40".into()],
+            ..Default::default()
+        };
+        let ranked = sel.rank(&cands, &HashMap::new(), &cons);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].gpu_model, "RTX 4090");
     }
 
     #[test]

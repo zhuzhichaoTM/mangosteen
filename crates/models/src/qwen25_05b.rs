@@ -43,8 +43,8 @@ cache_reuse: 512
 # 0.5B 权重仅 4.7 GB，任何卡全量卸载，native 32768 直接满配；
 # 档位表仅示范 default 兜底与 P40 关 FA（旧 CUDA 包）。
 gpu_profiles:
-  default: context=262144 parallel=1 batch=512 ubatch=128 cache_k=f16 cache_v=f16 flash_attn=on
-  P40: context=262144 parallel=1 batch=512 ubatch=128 cache_k=f16 cache_v=f16 flash_attn=off
+  default: parallel=1 batch=512 ubatch=128 cache_k=f16 cache_v=f16 flash_attn=on
+  P40: parallel=1 batch=512 ubatch=128 cache_k=f16 cache_v=f16 flash_attn=off
 alias: qwen2.5-0.5b
 # ---- 模型规格参数（用于节点选择与评估，去 GGUF 依赖）----
 model_params:

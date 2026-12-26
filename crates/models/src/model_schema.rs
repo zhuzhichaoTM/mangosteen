@@ -593,6 +593,28 @@ impl ModelTemplateSchema for QwenFlashNextSchema {
 /// * vLLM 吞吐参数（§2.3）进 `extra_args`，由 VllmEngine 拼成 serve flags。
 pub struct Qwen4VllmSchema;
 
+/// 为 vLLM 模板生成 `--hf-overrides` 的 JSON 值（仅在声明 `rope_scaling` 时）。
+///
+/// 模板字段：`rope_scaling: yarn|linear`、`rope_factor: N`、`rope_orig_ctx: M`、`context: T`。
+/// 输出包含 `max_position_embeddings`，使 vLLM 的 derived_max_model_len 直接等于
+/// 目标上下文，避免触发 `VLLM_ALLOW_LONG_MAX_MODEL_LEN` 的原生上限报错。
+fn hf_overrides_for_rope(raw: &RawTemplate) -> Option<String> {
+    let rope_type = raw
+        .get("rope_scaling")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let orig_ctx = raw.get_u32("rope_orig_ctx").unwrap_or(32768) as u64;
+    let target_ctx = raw.get_u32("context").map(u64::from);
+    let factor = raw
+        .get_u32("rope_factor")
+        .map(u64::from)
+        .unwrap_or_else(|| target_ctx.unwrap_or(orig_ctx * 2).div_ceil(orig_ctx).max(1));
+    let max_pos = target_ctx.unwrap_or(orig_ctx.saturating_mul(factor)).max(1);
+    Some(format!(
+        "{{\"rope_scaling\": {{\"rope_type\": \"{rope_type}\", \"factor\": {factor}, \"original_max_position_embeddings\": {orig_ctx}}}, \"max_position_embeddings\": {max_pos}}}"
+    ))
+}
+
 impl ModelTemplateSchema for Qwen4VllmSchema {
     fn model_names(&self) -> &'static [&'static str] {
         &["qwen4-35b-a3b-fp8"]
@@ -701,6 +723,15 @@ impl ModelTemplateSchema for Qwen4VllmSchema {
         }
         if raw.get_bool("trust_remote_code").unwrap_or(false) {
             extra_args.push("--trust-remote-code".into());
+        }
+        // RoPE 外推（YaRN / Linear）：原生上下文外推到 64K+（如 Qwen3-0.6B 32768→65536）。
+        // vLLM 0.31.0 已移除 `--rope-scaling/--rope-scale/--yarn-orig-ctx` CLI 参数，
+        // 统一改由 `--hf-overrides` 覆盖 HF config.json 的 rope_scaling 与
+        // max_position_embeddings（后者必须与 --max-model-len 一致，否则 vLLM
+        // 以 derived_max_model_len 拒绝启动）。
+        if let Some(overrides) = hf_overrides_for_rope(raw) {
+            extra_args.push("--hf-overrides".into());
+            extra_args.push(overrides);
         }
         if raw.get_bool("enable_auto_tool_choice").unwrap_or(false) {
             extra_args.push("--enable-auto-tool-choice".into());

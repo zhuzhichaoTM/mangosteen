@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::progress::{stage_done, stage_enter, stage_fail};
+use mangosteen_core::config::InferenceEngine;
 use mangosteen_core::plan::{DeploymentPlan, SearchCandidate};
 
 #[path = "provision.rs"]
@@ -376,6 +377,24 @@ impl Orchestrator {
         ) + &format!("-{}", sanitize(display_name))
     }
 
+    /// 解析本次部署的实际引擎，用于选卡阶段排除引擎内核不支持的 GPU 型号。
+    /// 优先级：显式 `req.engine` → 模板正文 `engine:` → 内置 default 模板 `engine:`。
+    pub(crate) fn request_engine(req: &DeploymentRequest) -> Option<InferenceEngine> {
+        if let Some(e) = req.engine {
+            return Some(e);
+        }
+        let model = req.model_id.as_deref().unwrap_or(&req.model);
+        req.config_template_text
+            .as_deref()
+            .and_then(|t| mangosteen_models::resolve(model, t).ok())
+            .or_else(|| {
+                mangosteen_models::builtin_default_template(model)
+                    .and_then(|t| mangosteen_models::resolve(model, t).ok())
+            })
+            .and_then(|s| s.engine)
+            .and_then(|name| mangosteen_engine::plugin_for_name(&name).map(|p| p.engine()))
+    }
+
     /// Searching 阶段：调本地已配置云厂商驱动查询可用 GPU 规格，
     /// 按价格升序排列输出候选列表。
     ///
@@ -415,6 +434,14 @@ impl Orchestrator {
             max_price_per_hour: req.max_price_per_hour,
             allowed_providers: Vec::new(),
             allowed_regions: Vec::new(),
+            excluded_gpu_models: Self::request_engine(req)
+                .map(|e| {
+                    mangosteen_engine::unsupported_gpu_models(e)
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect()
+                })
+                .unwrap_or_default(),
             require_stock: self.config().scheduler.require_stock,
         };
 

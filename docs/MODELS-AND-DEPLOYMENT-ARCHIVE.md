@@ -34,12 +34,35 @@
 | 1 | `qwen2.5-0.5b` | `llama_cpp` | 单 GGUF Q4_K_M | 262144（YaRN 32K→256K） | 6 / 8 / 4.36 GiB | f16 KV、FA、YaRN、jinja、前缀缓存复用 | 内置 |
 | 2 | `qwen3.8-27b` | `llama_cpp` | GGUF Q4_K_M + mmproj + 外置 MTP draft | 65536（native 131072） | 28 / 40 / 40 GiB | 多模态 + `draft-mtp` 投机解码、q8_0 KV | 内置 |
 | 3 | `qwen3.8-27b-uncensored` | `llama_cpp` | GGUF Q4_K_M（内嵌 MTP 头）+ mmproj | 65536（native 131072） | 28 / 40 / 40 GiB | 多模态 + 内嵌 MTP（无外置 draft） | 内置 |
-| 4 | `qwen3.6-35b-a3b` | `strata` | GGUF UD-Q4_K_XL + mmproj-F16 | 65536（档位 45K–131K） | 24 / 32 / 40 GiB | Strata 三级存储、`int8` KV、MTP、视觉 | 内置 |
-| 5 | `qwen3.8-flash-next-125b` | `strata` | GGUF IQ2_XS 双分片 + mmproj-BF16 | 65536（档位 40K–131K） | 24 / 64 / 80 GiB | 125B MoE 分层加载，分片必需 | 内置 |
-| 6 | `qwen4-35b-a3b` | `strata` | GGUF UD-Q4_K_XL 双分片 + mmproj-F16 | 65536（档位 32K–131K） | 8 / 40 / 65 GiB | Strata 自管下载 + T2 预处理（EngineManaged） | 内置 |
+| 4 | `qwen3.6-35b-a3b` | `strata` | GGUF UD-Q4_K_XL + mmproj-F16 | 65536（档位 106K–131K） | 24 / 32 / 40 GiB | Strata 三级存储、`int8` KV、MTP、视觉 | 内置 |
+| 5 | `qwen3.8-flash-next-125b` | `strata` | GGUF IQ2_XS 双分片 + mmproj-BF16 | 65536（档位 98K–131K） | 24 / 64 / 80 GiB | 125B MoE 分层加载，分片必需 | 内置 |
+| 6 | `qwen4-35b-a3b` | `strata` | GGUF UD-Q4_K_XL 双分片 + mmproj-F16 | 65536（档位 106K–131K） | 24 / 40 / 65 GiB | Strata 自管下载 + T2 预处理（EngineManaged） | 内置 |
 | 7 | `qwen4-35b-a3b-fp8` | `vllm` | HF 整仓库 FP8 safetensors（~60 GB） | 131072（native 1M） | 48 / 32 / 100 GiB | vLLM nightly、FP8 KV/indexer、工具/推理解析 | 内置 |
-| 8 | `minimax-h3` | `comfyui` | 内嵌 bundle 自管 121.72 GB 权重 + 6 附加模型 | 4096（占位） | 24 / 64 / 100 GiB | 7 条作者工作流、音视频生成、UPFS 复用 | 内置 |
-| 9 | `qwen3-0.6b-vllm-smoke` | `vllm` | HF 整仓库 Qwen3-0.6B BF16（~1.5 GB） | 8192 | 4 / 4 / 4 GiB | vLLM 端到端冒烟测试（小模型全链路验证） | 内置 |
+| 8 | `minimax-h3` | `comfyui` | 内嵌 bundle 自管 121.72 GB 权重 + 6 附加模型 | 4096（占位，不适用对话上下文） | 24 / 64 / 100 GiB | 7 条作者工作流、音视频生成、UPFS 复用 | 内置 |
+| 9 | `qwen3-0.6b-vllm-smoke` | `vllm` | HF 整仓库 Qwen3-0.6B BF16（~1.5 GB） | 65536（YaRN 32K→64K） | 12 / 4 / 4 GiB | vLLM 端到端冒烟测试、WorkBuddy/Claude 双向接入 | 内置 |
+
+**64K 上下文窗口红线 + 显存感知动态扩展（2026-12-26 裁决）**：除 `minimax-h3`（ComfyUI 音视频工作流，非对话 LLM）外，
+其余 8 个内置模型的模板顶层 `context` 均 ≥65536；`apply_gpu_profile` 已统一不改 `context`，
+`gpu_profiles` 中所有 <65536 的低显存档位（8g/12g/24g 等）已移除，对应显存不足的 GPU 卡由
+`resource_vram_bytes` → `SelectionConstraints.min_vram_bytes` 在选卡阶段直接排除，不再静默降档。
+
+实例选定后由 `provision_download.rs` 调用 `mangosteen_models::auto_context_tier` 按真实显存
+（`vram * 0.85` 安全系数）在 `[65536, 131072, 262144]` 中取最大可承载档位：64K 保底，
+显存足够自动扩展到 128K / 256K；同时同步 `--max-model-len` / `--context` 与 `--hf-overrides` JSON 中的
+`max_position_embeddings` 及 `rope_scaling.factor`（最多 2× native_context，不越界）。用户显式 `--context` 时完全尊重，不自动覆盖。
+`qwen3-0.6b-vllm-smoke` 以 YaRN `rope_factor=2` 从原生 32768 外推至 65536，64K f16 KV 实测 7.00 GiB
+（2×28×8×128×2B×65536），加权重 1.13 GiB 共约 8.12 GiB；`resource_vram_bytes=12 GiB`，
+RTX 3080Ti 12G 真机实测可驻留（0.85 利用率下 KV 可用 8.12 GiB / 75,984 tokens），
+自动排除 12G 以下卡（最低价满足卡为 RTX 3080Ti 12G ¥0.700/h）。
+另由引擎级 GPU 黑名单（`SelectionConstraints.excluded_gpu_models`）排除 vLLM 0.31.0
+内核不支持的 Volta/Pascal 卡（V100S/V100/P40/P100/K80，CC≤7.0，启动报
+`CUDA error: no kernel image is available for execution on the device`）。
+
+**Agent 工具调用支持矩阵**：8 个对话模型全部支持 OpenAI/Anthropic `tools` + `tool_choice=auto`：
+llama.cpp 3 个靠 `jinja: on` + Qwen chat template 内建工具格式；Strata 3 个由引擎原生支持
+（T5 实测 Claude Code Bash 工具调用正常）；vLLM 2 个依赖 `enable_auto_tool_choice: on` +
+`tool_call_parser`（Qwen3 用 `hermes`，Qwen4-FP8 用 nightly 的 `qwen4`）。网关 `/v1/messages`
+与 `/v1/chat/completions` 均做双向协议转换，`connect agent workbuddy` 写 `supportsToolCall: true`。
 
 资源预编码说明：模板中用 `resource_vram_bytes` / `resource_memory_bytes` /
 `resource_disk_bytes` 写死「已知事实」，部署横幅、节点选择、约束判定读同一份数字；
@@ -47,7 +70,7 @@
 
 引擎分布：**llama.cpp 3 个、Strata 3 个、vLLM 2 个、ComfyUI 1 个**。
 除内置模板外，用户可通过设置页或 `mangosteen models add <模型> --slot <槽位> --file <YAML>`
-注册任意自定义 model_id 与模板正文（如 #9 的冒烟模型）；只有**既不在 `model_whitelist`
+注册任意自定义 model_id 与模板正文；只有**既不在 `model_whitelist`
 又无内置模板**的 model_id 才会明确报错，不会猜默认规格。
 
 ---
@@ -133,11 +156,14 @@
 
 - 模板：`crates/models/src/qwen3_0_6b_vllm_smoke.rs`，`SLOT="default"`，`HASHES=&[]`；`engine: vllm` → `Qwen4VllmSchema` 分发，由 `build.rs` 编译期自动发现（2026-12-26 由 `custom` 槽位 YAML 转正为内置 `default`）。
 - 来源：`https://hf-mirror.com/Qwen/Qwen3-0.6B`（整仓库目录，BF16 ~1.5 GB，无 SHA256），落位目录名 `Qwen3-0.6B`，走 `VllmEngine::download_model` 的 `hf download` 整仓库预取（共享模型盘优先）。
-- 参数：`context=8192`、`max_num_seqs=16`、`max_num_batched_tokens=8192`、`enable_prefix_caching=on`、`enable_chunked_prefill=on`、`gpu_memory_utilization=0.85`、`alias=qwen3-0.6b-vllm-smoke`（→ `--served-model-name`）；未声明 `vllm_requirement`，沿用全局 `VLLM_MIN_VERSION=0.31.0`。
-- 模型规格与资源：`params_b=0.6, n_layers=28, native_context=32768, file_size_bytes=1500000000`；预编码显存/内存/磁盘均为 4 GiB（`4294967296` 字节），适配低显存节点做冒烟。
-- 部署示例：`mangosteen deploy qwen3-0.6b-vllm-smoke --gpu-model 3080TI --max-price 1.0 --watch`（无需 `models add`）。
+- 参数：`context=65536`（YaRN `rope_scaling=yarn` + `rope_factor=2` + `rope_orig_ctx=32768` 从原生 32K 外推到 64K；vLLM 0.31.0 已移除 `--rope-scaling/--rope-scale/--yarn-orig-ctx` CLI 参数，由 `Qwen4VllmSchema` 转成 `--hf-overrides '{"rope_scaling": {...}, "max_position_embeddings": 65536}'` 下发，远端启动脚本对 JSON 做单引号包裹）、`max_num_seqs=16`、`max_num_batched_tokens=16384`、`enable_prefix_caching=on`、`enable_chunked_prefill=on`、`gpu_memory_utilization=0.85`、`enable_auto_tool_choice=on`、`tool_call_parser=hermes`（vLLM 0.31.0 合法值，Qwen3 通用 function calling）、`alias=qwen3-0.6b-vllm-smoke`（→ `--served-model-name`）；未声明 `vllm_requirement`，沿用全局 `VLLM_MIN_VERSION=0.31.0`。
+- 模型规格与资源：`params_b=0.6, n_layers=28, native_context=32768, file_size_bytes=1500000000`；预编码显存 12 GiB（`12884901888`，64K f16 KV 实测 7.00 GiB + 权重 1.13 GiB）、内存/磁盘各 4 GiB；显存门槛自动排除 12G 以下不支持 64K 的卡，vLLM 引擎黑名单另排除 V100S 等 CC≤7.0 卡。
+- 部署示例：`mangosteen deploy qwen3-0.6b-vllm-smoke --max-price 1.5 --watch`（无需 `models add` 或显式 `--gpu-model`；按 `resource_vram_bytes=12 GiB` 自动选中最低价 RTX 3080Ti 12G ¥0.700/h）。
 - **实测定位**：2026-12-07 在 RTX 2080（11 GB 标称 / 7.6 GiB 实测）节点复用实例 `uhost-1ylbgps464y6` 完成 vLLM 全链路正向闭环（`DEPLOY_EXIT=0`），同批实测发现并修复了 5 个集成缺陷，详见 [`QWEN4-35B-A3B-VLLM-DEPLOYMENT.md`](QWEN4-35B-A3B-VLLM-DEPLOYMENT.md) 附录。
 - **2026-12-26 内置转正后复验**：全部门禁通过（`fmt` / `clippy -D warnings` / `cargo test --workspace` / release 构建）；`mangosteen models list` 显示 `default [内置]`。在最低价有货节点 `3080Ti/1x12c/32g`（¥0.700/h，实例 `uhost-1zcm45v3m2hj`）完整部署 Ready：命中共享模型盘 `/model/ModelScope/Qwen/Qwen3-0.6B` 跳过下载，vLLM 0.31.0 以 `--served-model-name qwen3-0.6b-vllm-smoke --max-model-len 8192` 启动，远端 `/health` 217s 就绪，`validating` HTTP 200，本地隧道 `127.0.0.1:11438`，`GET /v1/models` 返回 `qwen3-0.6b-vllm-smoke`、`POST /v1/chat/completions` 返回 200 且生成正常；部署 ID `dep-1a2b051d5b0000-qwen3-0.6b-vllm-smoke`。
+- **2026-12-26 64K + YaRN + Agent 工具调用真机复验**：在 `3080Ti 12G`（实例 `uhost-1zcm45v3m2hj`）以 `--hf-overrides '{"rope_scaling": {"rope_type": "yarn", "factor": 2, "original_max_position_embeddings": 32768}, "max_position_embeddings": 65536}' --max-model-len 65536 --enable-auto-tool-choice --tool-call-parser hermes` 启动，`/health` 200，`Available KV cache memory: 8.12 GiB`、`GPU KV cache size: 75,984 tokens`（1.16× 并发 64K）；`GET /v1/models` 返回 `max_model_len: 65536`；带 `tools` + `tool_choice=auto` 的请求正确返回 `tool_calls: [get_weather({"city": "北京"})]`、`finish_reason: tool_calls`。同期排除两个真机陷阱：① V100S(CC 7.0) 不被 `torch 2.13+cu130` 内核支持 → 引擎级 GPU 黑名单；② vLLM 0.31.0 已移除 `--rope-scaling/--rope-scale/--yarn-orig-ctx` → 改走 `--hf-overrides`。
+- **2026-12-26 正式 Mangosteen 部署 + 网关全链路验收**：清理手工测试残留 `VLLM::EngineCore`（曾占 9966 MiB 导致 `Free memory ... less than desired GPU memory utilization`）后，以 `mangosteen deploy qwen3-0.6b-vllm-smoke --reuse-instance uhost-1zcm45v3m2hj --max-price 1.5 --watch` 部署 Ready（ID `dep-1a2b0d9182a000-qwen3-0.6b-vllm-smoke`，隧道 `127.0.0.1:11438`，网关 `127.0.0.1:11516`）。台账 `cloud.engine.context_size=65536`，`extra_args` 含 `--max-model-len 65536` 与 `--hf-overrides`。经网关实测：`GET /v1/models` 200；普通 `POST /v1/chat/completions` 200；60,014 prompt tokens 长输入 200（确证 64K 窗口）；`tools + tool_choice=auto` 返回 `get_weather({"city": "北京"})`、`finish_reason: tool_calls`；Anthropic `POST /v1/messages` 200；`mangosteen connect agent workbuddy` 写入 `url=http://127.0.0.1:11516/v1`、`maxInputTokens=61440/maxOutputTokens=4096`、`supportsToolCall=true`、`supportsImages=false`、`supportsReasoning=false`，`mangosteen connect agent claude` 写入 `ANTHROPIC_BASE_URL=http://127.0.0.1:11516` 等 env，均用 `gateway.key` 鉴权通过。
+- **2026-12-26 台账/摘要显示修复**：`prepare_vendor_node` 末尾用旧 `cloud_plan` 覆盖了 `Scheduler::apply_selection` 回填的 `provider / gpu_model / vram_bytes_per_gpu`，导致台账 `provider=""`、`fallback_trail=[""]`、落位形态丢失 GPU 型号；现显式同步这三个字段。CLI 部署摘要原本展示本机 CPU 保守评估的 `assessment.context_len=8192` 并渲染空降级轨迹，改为云端部署优先展示 `cloud.engine.context_size`（65536），并在云端场景恒显示计费提醒（`crates/cli/src/commands/deploy.rs`）；`models remove` 删除最后一个模板时一并移除空壳白名单条目，避免 `config.toml` 残留过时 `template = "custom"`（`crates/cli/src/commands/models.rs`）。
 
 ---
 
@@ -314,14 +340,18 @@ API Key 优先级：`[cloud] api_key` 配置 > 台账 `plan.api_key`（部署计
 
 ### 6.1 外部 AI 客户端接入（`connect agent`）
 
-`mangosteen connect agent workbuddy` / `connect agent claude` 只连接**部署成功（Ready）且运行中（Active）**的模型，避免把已停止的历史模型写进客户端配置导致「连接成功但一发消息就报模型不可用」。WorkBuddy 目标写入 `~/.workbuddy/models.json`（JSON 数组，条目含 `id / name / vendor=Custom / url / apiKey / supportsToolCall / supportsImages / supportsReasoning / useCustomProtocol`），写前备份、0600 原子写；`--print` 仅预览不落盘，已有未知字段在 upsert 时保留。WorkBuddy 侧因产品特性 `CustomModelIdPrefix` 会给用户自定义模型统一加 `custom-local:` 前缀，这是客户端命名策略，请求仍走条目里的 `url`。
+`mangosteen connect agent workbuddy` / `connect agent claude` 只连接**部署成功（Ready）且运行中（Active）**的模型，避免把已停止的历史模型写进客户端配置导致「连接成功但一发消息就报模型不可用」。写前备份、0600 原子写；`--print` 仅预览不落盘。
+
+- **WorkBuddy**：写入 `~/.workbuddy/models.json`（JSON 数组，含 `id / name / vendor=Custom / url / apiKey / maxInputTokens / maxOutputTokens / supportsToolCall / supportsImages / supportsReasoning / useCustomProtocol`）。`connect.rs::workbuddy_token_budget` 按内置模板 `context` 自动推导 `maxInputTokens = context - 4096`、`maxOutputTokens = 4096`（64K → 61440 / 4096），保证 `prompt_tokens + max_tokens ≤ max_model_len`。已有未知字段在 upsert 时保留；`supportsReasoning` / `supportsImages` 保留既有值。WorkBuddy 侧因产品特性 `CustomModelIdPrefix` 会给自定义模型统一加 `custom-local:` 前缀，这是客户端命名策略，请求仍走条目里的 `url`。
+- **Claude Code**：写入 `~/.claude/settings.json` 的 `env` 块 4 个键（`ANTHROPIC_BASE_URL` 用裸 origin `http://127.0.0.1:<port>`，不带 `/v1`；`ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL`）。Claude Code 走网关 `/v1/messages`（Anthropic Messages API），由 `protocol::normalize_anthropic_to_openai` 转成 OpenAI 请求并转发，支持 `tools` / `tool_choice` 与流式响应，上下文溢出映射为 400 `invalid_request_error` 触发 auto-compaction。
 
 **接入排障（2026-12-26 于 `qwen3-0.6b-vllm-smoke` 实测确认）**：
 
 1. **`url` 不得带尾斜杠**：`connect.rs::build_document` 生成 `http://127.0.0.1:<port>/v1`。WorkBuddy 直接在其后拼 `/chat/completions`，带 `/` 会形成 `/v1//chat/completions`，网关返回 **405**（`POST /v1//chat/completions` 无路由）。若历史配置残留 `/v1/`，重跑 `mangosteen connect agent workbuddy` 即可按 `vendor+url` 归一化 upsert 修正。
-2. **`maxOutputTokens` 必须小于 `max_model_len` 且留足提示词余量**：vLLM 校验 `prompt_tokens + max_tokens ≤ max_model_len`，`qwen3-0.6b-vllm-smoke` 为 8192，配置 65536 或 8192 均返回 **400**；按 `maxOutputTokens=2048`（`maxInputTokens=8192`）配置后，带 2415 prompt tokens 的请求正常返回 200。
-3. **能力标记须与真实模型一致**：从其他模型条目改名复用时容易残留 `onlyReasoning` / `reasoning` / `supportsImages: true` 等字段，需按实际能力修正（纯文本小模型应设 `supportsImages=false`、`supportsReasoning=false` 并移除 `onlyReasoning`/`reasoning`）。
-4. 排查顺序：`mangosteen connect agent workbuddy --print` 核对将写入的字段 → 查 `~/Library/Application Support/mangosteen/logs/audit-YYYYMMDD.log` 中 `/v1/...` 的状态码（405 查尾斜杠、400 查 `max_tokens`）→ 修改后重启 WorkBuddy 或在设置页重载模型列表。
+2. **`maxOutputTokens` 必须小于 `max_model_len` 且留足提示词余量**：vLLM 校验 `prompt_tokens + max_tokens ≤ max_model_len`；64K 上下文下由 `connect` 统一写 `maxInputTokens=61440` / `maxOutputTokens=4096`（历史 8192 上下文时 65536/8192 均返回 **400**）。
+3. **工具调用解析器必须启用**：WorkBuddy / Claude Code 会话会携带 `tools` + `tool_choice=auto`（WorkBuddy 带 45 个工具定义）。vLLM 未配置 `--enable-auto-tool-choice --tool-call-parser <parser>` 时返回 **400**（`"auto" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set`）。Qwen3 系列用 `hermes`（vLLM 0.31.0 合法值，见 `ToolParserManager.list_registered()`），模板已声明。
+4. **能力标记须与真实模型一致**：从其他模型条目改名复用时容易残留 `onlyReasoning` / `reasoning` / `supportsImages: true` 等字段，需按实际能力修正（纯文本小模型应设 `supportsImages=false`、`supportsReasoning=false` 并移除 `onlyReasoning`/`reasoning`）。
+5. 排查顺序：`mangosteen connect agent workbuddy --print` 核对将写入的字段 → 查 `~/Library/Application Support/mangosteen/logs/audit-YYYYMMDD.log` 中 `/v1/...` 的状态码（405 查尾斜杠、400 查 `max_tokens` 或工具调用解析器）→ 修改后重启 WorkBuddy 或在设置页重载模型列表。
 
 ---
 

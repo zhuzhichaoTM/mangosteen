@@ -372,6 +372,10 @@ impl Scheduler {
             max_price_per_hour: req.max_price_per_hour.or(self.config.max_price_per_hour),
             allowed_providers: Vec::new(),
             allowed_regions: Vec::new(),
+            excluded_gpu_models: mangosteen_engine::unsupported_gpu_models(plan_engine)
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             require_stock: self.config.require_stock,
         };
 

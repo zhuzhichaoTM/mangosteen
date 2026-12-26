@@ -613,7 +613,13 @@ impl EnginePlugin for VllmEngine {
             write_key = format!("printf '%s\\n' '{key}' > {key_file} && chmod 600 {key_file}\n");
             let _ = &mut args_with_key; // argv 不携带密钥
         }
-        let args_str = args_with_key.join(" ");
+        // `--hf-overrides` 的 JSON 值含双引号/花括号；必须以单引号包裹，
+        // 否则远端 shell 会剥掉双引号或按空白拆分参数（2026-12-26 实测）。
+        let args_str = args_with_key
+            .iter()
+            .map(|a| shell_quote_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ");
 
         let remote_script = format!(
             "#!/bin/bash\n\
@@ -841,6 +847,20 @@ enum VllmFlagKind {
     Foreign,
 }
 
+/// 远端启动脚本中安全引用单个 argv 参数：仅含 shell 安全字符时原样输出，
+/// 其余（如 `--hf-overrides` 的 JSON）用单引号包裹并转义内部单引号。
+fn shell_quote_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=+@".contains(c))
+    {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
 /// 判定一个 flag 是否为 vLLM serve 支持的参数，以及是否带值。
 fn vllm_flag_kind(flag: &str) -> VllmFlagKind {
     // 带值参数：Qwen4VllmSchema 产出 + 常用 CLI 选项。
@@ -860,6 +880,7 @@ fn vllm_flag_kind(flag: &str) -> VllmFlagKind {
         "--kv-cache-dtype",
         "--attention-config.indexer_kv_dtype",
         "--tokenizer-mode",
+        "--hf-overrides",
         "--max-model-len", // 正常情况下被特判剥离；保留以防重复
     ];
     // 无值开关：Qwen4VllmSchema 产出 + 常用 CLI 选项。
@@ -1066,6 +1087,34 @@ mod tests {
                 "外来 flag 的值 {foreign_val} 不应残留：{args:?}"
             );
         }
+    }
+
+    /// vLLM 0.31.0 已移除 `--rope-scaling/--rope-scale/--yarn-orig-ctx`；
+    /// YaRN 外推必须经 `--hf-overrides` JSON 透传并在远端脚本中单引号包裹。
+    #[test]
+    fn vllm_args_keeps_hf_overrides_and_shell_quotes_json() {
+        let overrides = r#"{"rope_scaling": {"rope_type": "yarn", "factor": 2, "original_max_position_embeddings": 32768}, "max_position_embeddings": 65536}"#;
+        let plan = test_plan(vec![
+            "--hf-overrides".into(),
+            overrides.into(),
+            "--max-model-len".into(),
+            "8192".into(),
+        ]);
+        let cfg = VllmEngine::new().launch_config(&plan, "0.0.0.0", 8000);
+        assert!(cfg
+            .args
+            .windows(2)
+            .any(|w| w == ["--hf-overrides", overrides]));
+        assert!(cfg
+            .args
+            .windows(2)
+            .any(|w| w == ["--max-model-len", "32768"]));
+        assert_eq!(shell_quote_arg(overrides), format!("'{overrides}'"));
+        assert_eq!(shell_quote_arg("--max-num-seqs"), "--max-num-seqs");
+        assert_eq!(
+            shell_quote_arg("/model/Qwen/Qwen3-0.6B"),
+            "/model/Qwen/Qwen3-0.6B"
+        );
     }
 
     /// 引擎标识与能力表一致（/health · 8000 · File 密钥）。

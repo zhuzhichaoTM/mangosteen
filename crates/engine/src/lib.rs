@@ -54,7 +54,8 @@ pub mod strata;
 pub mod vllm;
 
 pub use capabilities::{
-    binary_name, engine_capabilities, recommended_format, ApiKeyMode, EngineCapabilities,
+    binary_name, engine_capabilities, recommended_format, unsupported_gpu_models,
+    unsupported_gpu_models_by_name, ApiKeyMode, EngineCapabilities,
 };
 pub use comfyui::ComfyUIEngine;
 /// 把引擎自述元数据安装进 core catalog（进程级幂等）。

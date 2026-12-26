@@ -699,6 +699,44 @@ fn replace_flag(args: &mut Vec<String>, flag: &str, value: Option<String>) {
     args.push(v);
 }
 
+/// 上下文自动扩展档位（64K 保底，算力足够自动扩至 128K / 256K）。
+pub const CONTEXT_TIERS: &[u32] = &[65_536, 131_072, 262_144];
+
+/// 基于 GPU 显存动态选择最大可承载上下文（最低 64K）。
+///
+/// 语义：模板声明的 `base_context`（≥65536）为下限；按 `base_vram_at_64k`
+/// 与 `weight_vram` 拆出 KV 预算，并随上下文线性外推，仅当
+/// `weight_vram + kv_at_base * (ctx / base_context) ≤ available_vram` 时升档。
+/// `native_context` 存在时允许 YaRN 最多 2× 外推（不超过 256K），
+/// 避免把 32K 原生模型强推到 256K；`available_vram` 应已扣除运行时安全系数。
+pub fn auto_context_tier(
+    base_context: u32,
+    base_vram_at_64k: u64,
+    weight_vram: u64,
+    native_context: Option<u32>,
+    available_vram: u64,
+) -> u32 {
+    let floor = base_context.max(CONTEXT_TIERS[0]);
+    let ceiling = native_context
+        .map(|n| (n as u64).saturating_mul(2))
+        .unwrap_or(CONTEXT_TIERS[CONTEXT_TIERS.len() - 1] as u64)
+        .min(CONTEXT_TIERS[CONTEXT_TIERS.len() - 1] as u64) as u32;
+    let kv_at_base = base_vram_at_64k.saturating_sub(weight_vram);
+    let mut chosen = floor;
+    for &tier in CONTEXT_TIERS.iter().rev() {
+        if tier < floor || tier > ceiling {
+            continue;
+        }
+        let scale = (tier as u64).div_ceil(base_context as u64);
+        let need = weight_vram.saturating_add(kv_at_base.saturating_mul(scale));
+        if need <= available_vram {
+            chosen = tier;
+            break;
+        }
+    }
+    chosen
+}
+
 /// GPU 感知的模板解析：resolve + select_gpu_profile + apply_gpu_profile。
 ///
 /// 第二轮接线入口（`apply_selection` 后、`cloud_launch_config` 前调用）：

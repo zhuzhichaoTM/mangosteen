@@ -270,6 +270,16 @@ fn remove(args: Args) -> MnResult<i32> {
         )));
     }
 
+    // 删除最后一个模板后，若该模型条目已无其他元数据，移除空壳条目，
+    // 避免 config.toml 残留 `template = "custom"` 之类的过时槽位指向。
+    if wl.templates.is_empty()
+        && wl.display_name.trim().is_empty()
+        && wl.source_spec.trim().is_empty()
+        && wl.template.trim().is_empty()
+    {
+        cfg.model_whitelist.remove(&model);
+    }
+
     store.save(&cfg)?;
 
     output::print_success(&format!("模板已删除：{} / {}", model, slot));

@@ -403,6 +403,21 @@ fn model_supports_images(model_id: &str) -> bool {
     model_id.starts_with("qwen4-")
 }
 
+/// 按模型模板声明的上下文推导 WorkBuddy 输入/输出预算。
+///
+/// 64K 上下文窗口红线：内置对话模型默认 ≥65536；`maxInputTokens + maxOutputTokens
+/// ≤ context`，避免客户端在提示词拼满时触发 vLLM 的 `prompt + max_tokens >
+/// max_model_len` 400。输出预算取 4096（且不超过 context/4），其余留给输入。
+fn workbuddy_token_budget(model_id: &str) -> (u64, u64) {
+    let context = mangosteen_models::builtin_default_template(model_id)
+        .and_then(|t| mangosteen_models::resolve(model_id, t).ok())
+        .map(|s| s.context as u64)
+        .unwrap_or(65536);
+    let max_output = 4096_u64.min(context / 4).max(1);
+    let max_input = context.saturating_sub(max_output);
+    (max_input, max_output)
+}
+
 /// 每个模型生成一个条目；合并键：`vendor` 为 `Custom` 且 `url` 归一化
 /// （去首尾 `/`）后相同 → upsert（逐键覆盖已知字段、保留条目内未知字段，
 /// 如 WorkBuddy 自加的 `reasoning` / `maxInputTokens`）。
@@ -418,12 +433,15 @@ fn build_document(
     let norm = base_url.trim_matches('/').to_string();
     let mut arr = existing.unwrap_or_default();
     for model_id in model_ids {
+        let (max_input_tokens, max_output_tokens) = workbuddy_token_budget(model_id);
         let entry = serde_json::json!({
             "id": model_id,
             "name": model_id,
             "vendor": "Custom",
             "url": base_url,
             "apiKey": key,
+            "maxInputTokens": max_input_tokens,
+            "maxOutputTokens": max_output_tokens,
             "supportsToolCall": true,
             "supportsImages": model_supports_images(model_id),
             "supportsReasoning": false,
@@ -669,7 +687,9 @@ mod tests {
             arr[0]["reasoning"]["defaultEffort"], "high",
             "条目内未知字段必须保留"
         );
-        assert_eq!(arr[0]["maxInputTokens"], 8192, "条目内未知字段必须保留");
+        // 64K 上下文红线：token 预算由 connect 统一按模板上下文校准，不沿用旧的 8192
+        assert_eq!(arr[0]["maxInputTokens"], 61440);
+        assert_eq!(arr[0]["maxOutputTokens"], 4096);
     }
 
     #[test]

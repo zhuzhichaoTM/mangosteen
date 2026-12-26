@@ -73,6 +73,14 @@ impl Orchestrator {
             max_price_per_hour: req.max_price_per_hour,
             allowed_providers: Vec::new(),
             allowed_regions: Vec::new(),
+            excluded_gpu_models: Orchestrator::request_engine(req)
+                .map(|e| {
+                    mangosteen_engine::unsupported_gpu_models(e)
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect()
+                })
+                .unwrap_or_default(),
             require_stock: self.config().scheduler.require_stock,
         };
 

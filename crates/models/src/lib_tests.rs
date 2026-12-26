@@ -548,10 +548,9 @@ gpu_profiles:
 fn builtin_qwen36_profiles_end_to_end() {
     let text = builtin_default_template("qwen3.6-35b-a3b").expect("内置模板必须存在");
     let gib = 1024 * 1024 * 1024;
-    // 逐卡 select+apply：context 统一以模板声明为准（65536），档位只调其余参数
+    // 逐卡 select+apply：context 统一以模板声明为准（65536），档位只调其余参数。
+    // 64K 红线下 12g/11g 卡由 resource_vram_bytes 在选卡阶段排除，不再纳入档位表。
     let cases: &[(&str, u64, u32, u32, bool, bool)] = &[
-        ("RTX 3080TI", 12 * gib, 65536, 1, false, false),
-        ("RTX 2080", 11 * gib, 65536, 1, false, false),
         ("RTX 4090", 24 * gib, 65536, 1, true, true),
         ("RTX 3090", 24 * gib, 65536, 1, true, true),
         ("P40", 24 * gib, 65536, 1, false, false),
@@ -702,9 +701,10 @@ fn builtin_qwen38_27b_profiles_end_to_end() {
     let gib = 1024 * 1024 * 1024;
     for model in ["qwen3.8-27b", "qwen3.8-27b-uncensored"] {
         let text = builtin_default_template(model).unwrap();
+        // 64K 红线下 12g/24g 降档已移除，12G 卡由 resource_vram_bytes 排除；
+        // 24G 卡命中 default（全量卸载 + 默认 batch/ubatch）。
         let cases: &[Case] = &[
-            ("RTX 3080TI", 12 * gib, 65536, 28, 512, 128, "q8_0", true, 1),
-            ("RTX 4090", 24 * gib, 65536, 99, 1024, 256, "q8_0", true, 1),
+            ("RTX 4090", 24 * gib, 65536, 99, 2048, 512, "q8_0", true, 1),
             ("P40", 24 * gib, 65536, 99, 512, 128, "q4_0", false, 1),
             (
                 "RTX 4090-48G",
@@ -757,8 +757,8 @@ fn builtin_flash_next_125b_profiles_end_to_end() {
     let text = builtin_default_template("qwen3.8-flash-next-125b").unwrap();
     let gib = 1024 * 1024 * 1024;
     // (gpu, vram, context, parallel, mtp, vision)
+    // 64K 红线下 12g 卡由 resource_vram_bytes 排除，档位表从 24g 起。
     let cases: &[(&str, u64, u32, u32, bool, bool)] = &[
-        ("RTX 3080TI", 12 * gib, 65536, 1, false, false),
         ("RTX 4090", 24 * gib, 65536, 1, false, false),
         ("P40", 24 * gib, 65536, 1, false, false),
         ("V100S", 32 * gib, 65536, 1, true, true),
@@ -1034,5 +1034,95 @@ fn apply_gpu_profile_keeps_template_context_for_all_engines() {
             .windows(2)
             .any(|w| w == ["--context", "32768"]),
         "Strata --context 不应被档位值替换"
+    );
+}
+
+#[test]
+fn all_builtin_llm_templates_meet_64k_context_floor() {
+    // 64K 上下文窗口红线：除 minimax-h3（ComfyUI 音视频工作流，非对话 LLM）
+    // 外，所有内置模板上下文必须 >= 65536；gpu_profiles 中不得保留低上下文档位，
+    // 避免与「不支持 64K 的 GPU 卡排除忽略」策略冲突。
+    for (model_id, _, _, text) in BUILTIN_TEMPLATES {
+        if *model_id == "minimax-h3" {
+            continue;
+        }
+        let spec =
+            resolve(model_id, text).unwrap_or_else(|e| panic!("内置模板 {model_id} 解析失败：{e}"));
+        assert!(
+            spec.context >= 65536,
+            "{model_id} 上下文 {} < 65536",
+            spec.context
+        );
+        for (profile, params) in &spec.gpu_profiles {
+            if let Some(ctx) = params.context {
+                assert!(
+                    ctx >= 65536,
+                    "{model_id} 档位 {profile} 上下文 {ctx} < 65536"
+                );
+            }
+        }
+    }
+}
+
+/// qwen3-0.6b-vllm-smoke 的 YaRN 外推必须走 vLLM 0.31.0 支持的
+/// `--hf-overrides`（而非已废弃的 `--rope-scaling` 等 CLI 参数），
+/// 且同步声明 max_position_embeddings=65536 以通过 derived_max_model_len 校验。
+#[test]
+fn builtin_vllm_smoke_uses_hf_overrides_for_yarn() {
+    let text = builtin_default_template("qwen3-0.6b-vllm-smoke").unwrap();
+    let spec = resolve("qwen3-0.6b-vllm-smoke", text).unwrap();
+    assert_eq!(spec.context, 65536);
+    let pos = spec
+        .extra_args
+        .iter()
+        .position(|a| a == "--hf-overrides")
+        .expect("缺少 --hf-overrides");
+    let json = &spec.extra_args[pos + 1];
+    assert!(json.contains("\"rope_type\": \"yarn\""), "JSON={json}");
+    assert!(json.contains("\"factor\": 2"), "JSON={json}");
+    assert!(
+        json.contains("\"original_max_position_embeddings\": 32768"),
+        "JSON={json}"
+    );
+    assert!(
+        json.contains("\"max_position_embeddings\": 65536"),
+        "JSON={json}"
+    );
+    for removed in ["--rope-scaling", "--rope-scale", "--yarn-orig-ctx"] {
+        assert!(!spec.extra_args.iter().any(|a| a == removed));
+    }
+}
+
+#[test]
+fn auto_context_tier_scales_64k_to_128k_and_256k_by_vram() {
+    let gib = 1024_u64 * 1024 * 1024;
+    // 基线：64K 需 20 GiB（其中权重 ~2 GiB、KV ~18 GiB），native 131072
+    let (base_ctx, base_vram, weight, native) = (65_536, 20 * gib, 2 * gib, Some(131_072));
+    assert_eq!(
+        auto_context_tier(base_ctx, base_vram, weight, native, 20 * gib),
+        65_536,
+        "仅够 64K 时保持 64K"
+    );
+    assert_eq!(
+        auto_context_tier(base_ctx, base_vram, weight, native, 40 * gib),
+        131_072,
+        "显存足够时自动扩到 128K"
+    );
+    assert_eq!(
+        auto_context_tier(base_ctx, base_vram, weight, native, 80 * gib),
+        262_144,
+        "native 131072 允许 YaRN 2× 到 256K，80 GiB 足够（需 56 GiB）"
+    );
+    // native 65536 → YaRN 2× 上限 128K，显存再大也不越界
+    assert_eq!(
+        auto_context_tier(base_ctx, base_vram, weight, Some(65_536), 200 * gib),
+        131_072,
+        "native 64K 最多 2× 外推到 128K"
+    );
+    // native 32768（Qwen3-0.6B）最多 YaRN 2× → 64K
+    assert_eq!(
+        auto_context_tier(base_ctx, base_vram, weight, Some(32_768), 200 * gib),
+        65_536,
+        "native 32K 最多 2× 外推到 64K，不强推 128K/256K"
     );
 }

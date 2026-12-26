@@ -19,6 +19,17 @@ impl Drop for InstallHeartbeat {
     }
 }
 
+/// 就地替换 `extra_args` 中某个 flag 的值（flag 不存在则不动）。
+fn set_flag_value(args: &mut Vec<String>, flag: &str, value: &str) {
+    if let Some(pos) = args.iter().position(|a| a == flag) {
+        if pos + 1 < args.len() && !args[pos + 1].starts_with("--") {
+            args[pos + 1] = value.to_string();
+        } else {
+            args.insert(pos + 1, value.to_string());
+        }
+    }
+}
+
 fn start_install_heartbeat(
     state: &mangosteen_core::state::StateStore,
     id: &str,
@@ -584,6 +595,12 @@ impl Orchestrator {
             max_price_per_hour: cloud_plan.max_price_per_hour,
             allowed_providers: Vec::new(),
             allowed_regions: Vec::new(),
+            excluded_gpu_models: mangosteen_engine::unsupported_gpu_models(
+                cloud_plan.engine.engine,
+            )
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
             require_stock: self.config().scheduler.require_stock,
         };
 
@@ -939,6 +956,98 @@ impl Orchestrator {
                 }
             }
         }
+        // ---- 显存感知的上下文自动扩展（64K 保底 → 128K / 256K）----
+        // 实例选定后按真实显存重新评估上下文：模板声明值（≥65536）为下限，
+        // 显存足够时在 128K / 256K 中自动取最大可承载档；用户显式 --context
+        // 时完全尊重，不覆盖。ComfyUI 非对话模型跳过。
+        {
+            let (gpu_model, vram_bytes, explicit_ctx) = plan
+                .cloud
+                .as_ref()
+                .map(|c| {
+                    (
+                        c.gpu_model.clone(),
+                        c.vram_bytes_per_gpu,
+                        c.context_explicit,
+                    )
+                })
+                .unwrap_or_default();
+            let engine = cloud_plan.engine.engine;
+            // 通过引擎能力表判断（固定端口引擎如 ComfyUI 为非对话工作流，不参与上下文扩展），
+            // 避免主链路出现引擎字面量（C3 分层门禁）。
+            let supports_context = mangosteen_engine::engine_capabilities(engine)
+                .fixed_port
+                .is_none();
+            if !explicit_ctx && supports_context && vram_bytes > 0 {
+                // 0.85 安全系数：为权重加载、CUDA 图与运行时开销留余量
+                // （与 vLLM gpu_memory_utilization 默认 0.85 一致）。
+                let available = (vram_bytes as f64 * 0.85) as u64;
+                let base_ctx = cloud_plan.engine.context_size.max(65_536);
+                let base_vram = cloud_plan.vram_bytes_per_gpu;
+                let weight_vram = plan.model.file_size_bytes;
+                let native = (plan.model.native_context > 0).then_some(plan.model.native_context);
+                let chosen = mangosteen_models::auto_context_tier(
+                    base_ctx,
+                    base_vram,
+                    weight_vram,
+                    native,
+                    available,
+                );
+                if chosen > cloud_plan.engine.context_size {
+                    eprintln!(
+                        "[auto-context] {gpu_model} 可用 {} → 上下文自动扩展 {} → {}（64K 保底，128K/256K 按需升档）",
+                        mangosteen_platform::fs::human_bytes(vram_bytes),
+                        cloud_plan.engine.context_size,
+                        chosen,
+                    );
+                    cloud_plan.engine.context_size = chosen;
+                    plan.assessment.context_len = chosen;
+                    // 同步模板/档位注入的上下文 flag，避免日志与实际启动参数不一致。
+                    for flag in ["--max-model-len", "--context"] {
+                        if cloud_plan.engine.extra_args.iter().any(|a| a == flag) {
+                            set_flag_value(
+                                &mut cloud_plan.engine.extra_args,
+                                flag,
+                                &chosen.to_string(),
+                            );
+                        }
+                    }
+                    // YaRN 外推参数随上下文同步提升（Qwen3-0.6B 32K→64K/128K/256K）：
+                    // vLLM 0.31.0 通过 `--hf-overrides` 下发，需同步更新 JSON 中的
+                    // max_position_embeddings 与 rope_scaling.factor。
+                    if let Some(pos) = cloud_plan
+                        .engine
+                        .extra_args
+                        .iter()
+                        .position(|a| a == "--hf-overrides")
+                    {
+                        if pos + 1 < cloud_plan.engine.extra_args.len() {
+                            if let Ok(mut override_val) = serde_json::from_str::<serde_json::Value>(
+                                &cloud_plan.engine.extra_args[pos + 1],
+                            ) {
+                                if let Some(obj) = override_val.as_object_mut() {
+                                    obj.insert(
+                                        "max_position_embeddings".into(),
+                                        serde_json::json!(chosen),
+                                    );
+                                    if let Some(native_ctx) = native {
+                                        let factor = chosen.div_ceil(native_ctx).max(1);
+                                        if let Some(rope) = obj
+                                            .get_mut("rope_scaling")
+                                            .and_then(|r| r.as_object_mut())
+                                        {
+                                            rope.insert("factor".into(), serde_json::json!(factor));
+                                        }
+                                    }
+                                    cloud_plan.engine.extra_args[pos + 1] =
+                                        override_val.to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         cloud_plan.local_port = p.local_port;
         cloud_plan.engine_port = plan
             .cloud
@@ -959,6 +1068,17 @@ impl Orchestrator {
         // TLS 证书钉扎路径同步到 cloud_plan（Bug 3 修复）：上面写入的是
         // plan.cloud 的副本，这里显式同步，保证 commit_cloud_inner 读到。
         cloud_plan.tls_cert_path = plan.cloud.as_ref().and_then(|c| c.tls_cert_path.clone());
+        // Scheduler::apply_selection 回填的厂商 / GPU 型号 / 显存也必须同步，
+        // 否则下方 plan.cloud = Some(cloud_plan) 会用旧副本覆盖它们：
+        // 台账表现为 provider/gpu_model 为空、fallback_trail = [""]，
+        // CLI 摘要随之误报「发生算力降级：」且落位形态丢失 GPU 型号。
+        if let Some(applied) = plan.cloud.as_ref() {
+            if !applied.provider.trim().is_empty() {
+                cloud_plan.provider = applied.provider.clone();
+                cloud_plan.gpu_model = applied.gpu_model.clone();
+                cloud_plan.vram_bytes_per_gpu = applied.vram_bytes_per_gpu;
+            }
+        }
         plan.cloud = Some(cloud_plan);
 
         // 模型量化当前暂不激活：不执行任何量化处理，也不把阶段标记为

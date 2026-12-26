@@ -774,6 +774,50 @@ fn cloud_placement_label(plan: &mangosteen_core::plan::DeploymentPlan) -> String
     }
 }
 
+/// 云端部署以实际下发到引擎的 `cloud.engine.context_size` 为准。
+/// `plan.assessment.context_len` 是本机无 GPU 时的保守估算（如 8192），
+/// 与云端真实 64K 上下文不符，不能直接展示给用户。
+fn effective_context_len(plan: &mangosteen_core::plan::DeploymentPlan) -> u32 {
+    if matches!(
+        plan.origin,
+        mangosteen_core::plan::ComputeOrigin::Cloud { .. }
+    ) {
+        if let Some(ctx) = plan
+            .cloud
+            .as_ref()
+            .map(|c| c.engine.context_size)
+            .filter(|&c| c > 0)
+        {
+            return ctx;
+        }
+    }
+    plan.assessment.context_len
+}
+
+/// 打印降级轨迹与云端计费提醒；空白轨迹不应渲染成「发生算力降级：」。
+fn print_fallback_and_billing_notice(plan: &mangosteen_core::plan::DeploymentPlan) {
+    let trail: Vec<&str> = plan
+        .fallback_trail
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_cloud = matches!(
+        plan.origin,
+        mangosteen_core::plan::ComputeOrigin::Cloud { .. }
+    );
+    if trail.is_empty() && !is_cloud {
+        return;
+    }
+    println!();
+    if !trail.is_empty() {
+        output::print_warning(&format!("发生算力降级：{}", trail.join(" → ")));
+    }
+    output::print_info(
+        "云上实例正在计费，用完请执行 `mangosteen stop <部署ID>` 或 `mangosteen stop --all`",
+    );
+}
+
 /// 打印完整的部署结果（从台账记录）。
 fn print_deploy_result_full(
     record: &mangosteen_core::state::DeploymentRecord,
@@ -802,7 +846,7 @@ fn print_deploy_result_full(
         ("部署 ID".into(), plan.id.clone()),
         ("算力来源".into(), plan.origin.label()),
         ("落位形态".into(), placement_label),
-        ("上下文".into(), plan.assessment.context_len.to_string()),
+        ("上下文".into(), effective_context_len(plan).to_string()),
         (
             "KV 精度".into(),
             plan.assessment.kv_cache.as_cli_value().to_string(),
@@ -820,16 +864,7 @@ fn print_deploy_result_full(
         output::print_info(&format!("ComfyUI 本地访问：{url}"));
     }
 
-    if !plan.fallback_trail.is_empty() {
-        println!();
-        output::print_warning(&format!(
-            "发生算力降级：{}",
-            plan.fallback_trail.join(" → ")
-        ));
-        output::print_info(
-            "云上实例正在计费，用完请执行 `mangosteen stop <部署ID>` 或 `mangosteen stop --all`",
-        );
-    }
+    print_fallback_and_billing_notice(plan);
 }
 
 /// 打印部署结果。
@@ -859,7 +894,7 @@ fn print_deploy_result(
         ("部署 ID".into(), plan.id.clone()),
         ("算力来源".into(), plan.origin.label()),
         ("落位形态".into(), placement_label),
-        ("上下文".into(), plan.assessment.context_len.to_string()),
+        ("上下文".into(), effective_context_len(plan).to_string()),
         (
             "KV 精度".into(),
             plan.assessment.kv_cache.as_cli_value().to_string(),
@@ -878,16 +913,7 @@ fn print_deploy_result(
         output::print_info(&format!("ComfyUI 本地访问：{url}"));
     }
 
-    if !plan.fallback_trail.is_empty() {
-        println!();
-        output::print_warning(&format!(
-            "发生算力降级：{}",
-            plan.fallback_trail.join(" → ")
-        ));
-        output::print_info(
-            "云上实例正在计费，用完请执行 `mangosteen stop <部署ID>` 或 `mangosteen stop --all`",
-        );
-    }
+    print_fallback_and_billing_notice(plan);
 }
 
 /// 从模板正文解析下载地址和模型文件名。
