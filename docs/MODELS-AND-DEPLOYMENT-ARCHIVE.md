@@ -1,0 +1,356 @@
+# Mangosteen 支持模型与部署实现方案全盘梳理（归档）
+
+> 归档日期：2026-12-26 ｜ 基线版本：`Cargo.toml` workspace `0.2.0`
+>
+> **本文是「当前支持哪些模型、每个模型怎么部署」的单一全景索引**，与代码严格对齐；
+> 事实来源以 `crates/models/src/<model>.rs`、`crates/engine/src/descriptors.rs`、
+> `crates/orchestration/src/` 与 `crates/gateway/src/` 为准。
+> 架构红线见 [`RULES.md`](RULES.md)，设计基线见 [`DESIGN.md`](DESIGN.md)，日常指令见 [`COMMANDS.md`](COMMANDS.md)。
+
+---
+
+## 目录
+
+1. [总览：支持矩阵](#一总览支持矩阵)
+2. [逐模型规格与部署方案](#二逐模型规格与部署方案)
+3. [模板机制：唯一真源与扩展方式](#三模板机制唯一真源与扩展方式)
+4. [引擎插件实现方案](#四引擎插件实现方案)
+5. [端到端部署流水线](#五端到端部署流水线)
+6. [安全与资源约束](#六安全与资源约束)
+7. [扩展新模型 / 新引擎的标准路径](#七扩展新模型--新引擎的标准路径)
+8. [边界、已知差异与专题文档索引](#八边界已知差异与专题文档索引)
+
+---
+
+## 一、总览：支持矩阵
+
+当前共有 **9 个内置模型模板**（`crates/models/src/` 下含 `pub const MODEL_ID` 的 9 个文件，
+由 `crates/models/build.rs` 在编译期扫描聚合成 `BUILTIN_TEMPLATES` 与 `MODEL_HASHES`，
+槽位均为 `default`）；配套 **4 个已注册引擎插件**
+（`BUILTIN_REGISTRATIONS`：llama.cpp / Strata / vLLM / ComfyUI）。
+
+| # | model_id | 引擎 | 权重形态 | 默认上下文 | 资源预编码（显存/内存/磁盘） | 关键能力 | 来源 |
+|---|----------|------|----------|-----------|------------------------------|----------|------|
+| 1 | `qwen2.5-0.5b` | `llama_cpp` | 单 GGUF Q4_K_M | 262144（YaRN 32K→256K） | 6 / 8 / 4.36 GiB | f16 KV、FA、YaRN、jinja、前缀缓存复用 | 内置 |
+| 2 | `qwen3.8-27b` | `llama_cpp` | GGUF Q4_K_M + mmproj + 外置 MTP draft | 65536（native 131072） | 28 / 40 / 40 GiB | 多模态 + `draft-mtp` 投机解码、q8_0 KV | 内置 |
+| 3 | `qwen3.8-27b-uncensored` | `llama_cpp` | GGUF Q4_K_M（内嵌 MTP 头）+ mmproj | 65536（native 131072） | 28 / 40 / 40 GiB | 多模态 + 内嵌 MTP（无外置 draft） | 内置 |
+| 4 | `qwen3.6-35b-a3b` | `strata` | GGUF UD-Q4_K_XL + mmproj-F16 | 65536（档位 45K–131K） | 24 / 32 / 40 GiB | Strata 三级存储、`int8` KV、MTP、视觉 | 内置 |
+| 5 | `qwen3.8-flash-next-125b` | `strata` | GGUF IQ2_XS 双分片 + mmproj-BF16 | 65536（档位 40K–131K） | 24 / 64 / 80 GiB | 125B MoE 分层加载，分片必需 | 内置 |
+| 6 | `qwen4-35b-a3b` | `strata` | GGUF UD-Q4_K_XL 双分片 + mmproj-F16 | 65536（档位 32K–131K） | 8 / 40 / 65 GiB | Strata 自管下载 + T2 预处理（EngineManaged） | 内置 |
+| 7 | `qwen4-35b-a3b-fp8` | `vllm` | HF 整仓库 FP8 safetensors（~60 GB） | 131072（native 1M） | 48 / 32 / 100 GiB | vLLM nightly、FP8 KV/indexer、工具/推理解析 | 内置 |
+| 8 | `minimax-h3` | `comfyui` | 内嵌 bundle 自管 121.72 GB 权重 + 6 附加模型 | 4096（占位） | 24 / 64 / 100 GiB | 7 条作者工作流、音视频生成、UPFS 复用 | 内置 |
+| 9 | `qwen3-0.6b-vllm-smoke` | `vllm` | HF 整仓库 Qwen3-0.6B BF16（~1.5 GB） | 8192 | 4 / 4 / 4 GiB | vLLM 端到端冒烟测试（小模型全链路验证） | 内置 |
+
+资源预编码说明：模板中用 `resource_vram_bytes` / `resource_memory_bytes` /
+`resource_disk_bytes` 写死「已知事实」，部署横幅、节点选择、约束判定读同一份数字；
+未写时回落引擎插件估算或 `file_size * 2` 兜底（见 `scheduler.rs::build_cloud_plan`）。
+
+引擎分布：**llama.cpp 3 个、Strata 3 个、vLLM 2 个、ComfyUI 1 个**。
+除内置模板外，用户可通过设置页或 `mangosteen models add <模型> --slot <槽位> --file <YAML>`
+注册任意自定义 model_id 与模板正文（如 #9 的冒烟模型）；只有**既不在 `model_whitelist`
+又无内置模板**的 model_id 才会明确报错，不会猜默认规格。
+
+---
+
+## 二、逐模型规格与部署方案
+
+### 2.1 `qwen2.5-0.5b`（llama.cpp · 单文件 GGUF）
+
+- 模板：`crates/models/src/qwen25_05b.rs`，schema：`SimpleGgufSchema`。
+- 来源：`https://hf-mirror.com/Qwen/Qwen2.5-0.5B-Instruct-GGUF`，主文件 `qwen2.5-0.5b-instruct-q4_k_m.gguf`（约 4.36 GiB，SHA256 已登记）。
+- 参数：`context=262144`、`gpu_layers=99`、`batch=512`、`ubatch=128`、`cache_k/v=f16`、`flash_attn=on`、`jinja=on`、`cache_reuse=512`。
+- RoPE 外推：`rope_scaling: yarn`、`rope_factor: 8`、`rope_orig_ctx: 32768` → `--rope-scaling yarn --rope-scale 8 --yarn-orig-ctx 32768`。
+- `gpu_profiles`：`default` 与 `P40` 两档（P40 关 FA，其余参数一致）；context 恒以模板为准，档位不覆盖。
+- 模型规格：`params_b=0.5, n_layers=24, n_heads=14, n_kv_heads=2, embedding_dim=896, vocab_size=151936`。
+- 部署示例：`mangosteen deploy qwen2.5-0.5b --gpu-model V100S --watch`。
+- 设计要点：f16 KV 是硬约束（q4_0 V cache 在多轮对话中会静默坍缩）；显存不足时由估算器沿 `DOWNGRADE_CHAIN` 降档，而非默认降精度。
+
+### 2.2 `qwen3.8-27b`（llama.cpp · 多模态 + 外置 MTP 投机解码）
+
+- 模板：`crates/models/src/qwen38_27b_default.rs`，schema：`Qwen38Schema`。
+- 来源：`https://hf-mirror.com/unsloth/Qwen3.8-27B-GGUF`；主文件 `Qwen3.8-27B-UD-Q4_K_M.gguf`（~16 GiB），辅助文件 `mmproj-BF16.gguf`、`MTP/mtp-Qwen3.8-27B-Q4_0.gguf`（均为可选，`required=false`，3 个文件 SHA256 全登记）。
+- 参数：`context=65536`、`gpu_layers=99`、`parallel=1`、`batch=2048`、`ubatch=512`、`cache_k/v=q8_0`、`flash_attn=on`、`image_max_tokens=1024`、`mtmd_batch_max_tokens=512`、`cache_reuse=256`、`jinja=on`、`metrics=on`。
+- 投机解码：`speculative.type=draft-mtp`、`speculative.draft_model_path=MTP/mtp-Qwen3.8-27B-Q4_0.gguf`、`draft_gpu_layers=99`、`draft_n_max=2`、`draft_cache_k/v=q8_0`。
+- 多模态：`multimodal.mmproj=mmproj-BF16.gguf`。
+- `gpu_profiles`：`default / 12g / 24g / 32g / 48g / 80g / P40`。12g 部分卸载 28 层 + 8192 ctx；P40 用 `q4_0` KV + 关 FA + batch 512。
+- 部署示例：`mangosteen deploy qwen3.8-27b --gpu-model RTX3090 --watch`。
+
+### 2.3 `qwen3.8-27b-uncensored`（llama.cpp · 内嵌 MTP 头）
+
+- 模板：`crates/models/src/qwen38_27b_uncensored.rs`，schema：`Qwen38Schema`（与 default 共用解析逻辑）。
+- 来源：`https://hf-mirror.com/JonathanColetti/Qwen3.8-27B-Uncensored-GGUF`；主文件 `Qwen3.8-27B-Uncensored-Q4_K_M.gguf` + 辅助 `mmproj-Qwen3.8-27B-Uncensored-F16.gguf`（2 个 SHA256 全登记）。
+- 与 default 的差异：**不使用外置草稿模型**，主权重自带 Qwen3.8 原生内嵌 MTP 头；仅声明 `speculative.type=draft-mtp`、`draft_n_max=2`，引擎据此发射 `--spec-type draft-mtp --spec-draft-n-max 2`，层数/KV 精度跟随主模型。
+- 其余参数与 `gpu_profiles` 同 default 表；资源预编码同为 28/40/40 GiB。
+
+### 2.4 `qwen3.6-35b-a3b`（Strata · 三级存储 MoE）
+
+- 模板：`crates/models/src/qwen36_35b_a3b.rs`，schema：`QwenFlashNextSchema`。
+- 来源：`https://hf-mirror.com/unsloth/Qwen3.6-35B-A3B-GGUF`，主文件 `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf` + 可选 `mmproj-F16.gguf`（2 个 SHA256 登记）。
+- Strata 声明：`engine: strata`、`family: qwen36`、`model_quant: ud-q4_k_xl`、`kv: int8`、`vision: on`、`parallel: 1`、`context: 65536`。
+- `gpu_profiles`：`default / 12g / 24g / 32g / 48g / 80g / P40 / V100S`。12g 档 45056 ctx 且 `mtp=off vision=off`；P40（Pascal 无 bf16）106496 ctx 且关 MTP/视觉；32g+ 达 native 131072。
+- 模型规格：`params_b=35, n_layers=64, n_heads=32, n_kv_heads=8, embedding_dim=5120, native_context=131072`。
+- 部署示例：`mangosteen deploy qwen3.6-35b-a3b --gpu-model RTX3090 --watch`。
+
+### 2.5 `qwen3.8-flash-next-125b`（Strata · 双分片 125B MoE）
+
+- 模板：`crates/models/src/qwen38_flash_next_125b.rs`，schema：`QwenFlashNextSchema`。
+- 来源：`https://hf-mirror.com/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF`；`model:` 逗号分隔两个分片 `qwen/iq2_xs/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf` 与 `...00002-of-00002.gguf`，辅助 `qwen/iq2_xs/mmproj-Qwen3.8-Flash-Next-BF16.gguf`（3 个 SHA256 登记）。
+- **下载 URL 保留仓库相对路径，落盘名取 basename**；分片 2 作为 `AuxFile.required=true`（下载失败阻断部署），mmproj 为 `required=false`。
+- Strata 声明：`family: qwen`、`model_quant: iq2_xs`、`kv: int8`、`mtp: on`、`vision: on`、`parallel: 1`、`context: 65536`。
+- `gpu_profiles`：`default / 12g / 24g / 32g / 48g / 80g / P40 / V100S`；24g 档 98304 ctx 且关 MTP/视觉，32g+ 满配 131072。
+- 资源口径：显存仅覆盖专家热缓存 + KV（24 GiB），内存 64 GiB 承载全量权重，磁盘 80 GiB。
+
+### 2.6 `qwen4-35b-a3b`（Strata · 引擎自管下载 + T2 预处理）
+
+- 模板：`crates/models/src/qwen4_35b_a3b.rs`，schema：`QwenFlashNextSchema`。
+- 来源：`https://hf-mirror.com/unsloth/Qwen4-35B-A3B-GGUF`；主文件 `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`，`auxiliary_models` 列分片 2（n-gram/MTP 层）与 `mmproj-F16.gguf`（3 个 SHA256 登记）。
+- Strata 声明：`family: qwen4-35b-a3b`、`model_quant: ud-q4_k_xl`、`kv: int8`、`vision: on`、`context: 65536`。
+- **所有权特例**：`StrataEngine::model_provisioning` 检测到 `--family` 以 `qwen4` 开头时返回 `ModelProvisioning::EngineManaged`，编排层框架跳过 manifest 下载，由 `strata launch` 自管下载 + T2 预处理（split / iq_pack / profile）；`prepare_engine_managed_model` 清理历史 quant 子目录与 `.part` 残片。
+- **启动参数特例**：`adapt_launch_args` 对 qwen4 no-op（保留 `--family/--model`，不切 `--model-path`）；`model_download_dir` 返回平铺目录 `{workdir}/models/qwen4-35b-a3b`（Strata 0.2.28 布局）。
+- `gpu_profiles`：`default / 8g / 12g / 24g / 32g / 48g / 80g / P40 / V100S`；8g（RTX 2080）32K ctx 且关视觉/MTP，实测 ~7.2 GiB 显存可跑。
+- 详细实测记录见 [`QWEN4-35B-A3B-STRATA-ADAPTATION.md`](QWEN4-35B-A3B-STRATA-ADAPTATION.md) 与 [`QWEN4-35B-A3B-STRATA-ARCHIVE.md`](QWEN4-35B-A3B-STRATA-ARCHIVE.md)。
+
+### 2.7 `qwen4-35b-a3b-fp8`（vLLM · FP8 整仓库）
+
+- 模板：`crates/models/src/qwen4_35b_a3b_fp8.rs`，schema：`Qwen4VllmSchema`。
+- 来源：`https://hf-mirror.com/Qwen/Qwen4-35B-A3B-FP8`；**下载单位是仓库而非文件**，`download_url = source/repository`，`model_file = Qwen4-35B-A3B-FP8`，`aux_files` 为空，`HASHES` 为空（完整性由 `huggingface_hub` 与分片数终检保证）。
+- 镜像：`image_id: compshareImage-1t4y5aeosple`（预装 torch/vLLM 依赖）；版本要求 `vllm>=0.36.0.dev0`（nightly，仅本模型生效，不抬高全局 `VLLM_MIN_VERSION=0.31.0`）。
+- 关键参数：`context=131072`、`max_num_seqs=16`、`max_num_batched_tokens=8192`、`enable_prefix_caching=on`、`enable_chunked_prefill=on`、`gpu_memory_utilization=0.95`、`kv_cache_dtype=fp8`、`attention_config_indexer_kv_dtype=fp8`、`disable_flashinfer_autotune=on`、`trust_remote_code=on`、`enable_auto_tool_choice=on`、`tool_call_parser=qwen4`、`reasoning_parser=qwen4`。FP8 checkpoint 自带量化元数据，**不传 `--quantization`**。
+- 资源口径：60.17 GB 中 GPU 常驻权重 39.7 GB、20.5 GB N-gram/PLE 嵌入表自动放锁页主机内存，48 GB 单卡（如 RTX 4090-48G SM89）即可承载；内存 ≥32 GiB，磁盘 100 GiB。
+- 详细设计见 [`QWEN4-35B-A3B-VLLM-DEPLOYMENT.md`](QWEN4-35B-A3B-VLLM-DEPLOYMENT.md)。
+
+### 2.8 `minimax-h3`（ComfyUI · 7 工作流一键复刻）
+
+- 模板：`crates/models/src/minimax_h3.rs`，schema：`ComfyUISchema`。
+- **引擎自管权重**：模板声明 `model_provisioning: engine_managed`，不设 `model:` / `repository:`；权重与 18 个插件全部由编译期内嵌的 `crates/engine/assets/h3-replica/deploy-bundle.tar.gz`（6 MB / 39 文件，SHA256 固化在 `comfyui_bundle.rs`）自管，对应 10 个权威必需权重 121.72 GB + 6 个附加模型，支持同构 UPFS 只读共享权重库零下载复用。
+- 专属镜像：`image_id: compshareImage-1t1vuerl80np`（CUDA 13.2 + PyTorch 2.13.0 + Python 3.12）；远端固定端口 `8188`（descriptor `fixed_port=Some(8188)`），网关经 SSH 隧道映射为 `127.0.0.1:<本地端口>/`。
+- CLI 透传：`--duration 5|10|15`（`h3_duration`）与 `--accept`（`h3_accept`）由 CLI 直接覆写模板正文标量，经 schema 变成 `--h3-duration N` / `--h3-accept` 传给插件，零结构体改动。
+- `h3_launcher.py` 按 CUDA capability 自动选择 triton/eager（sm_86，3090）或 CUDA 全速（sm_89，4090）；`--accept` 时先拉起 ComfyUI 再跑 7 工作流全量出片验收。
+- 部署示例：`mangosteen deploy minimax-h3 --gpu-model RTX3090 --accept --duration 5 --watch`。
+- 详细档案见 [`MINIMAX-H3-USAGE.md`](MINIMAX-H3-USAGE.md)、[`MANGOSTEEN-COMFYUI-REPLICA-DESIGN.md`](MANGOSTEEN-COMFYUI-REPLICA-DESIGN.md)、[`MINIMAX-H3-REPLICA-TECHNICAL-ARCHIVE.md`](MINIMAX-H3-REPLICA-TECHNICAL-ARCHIVE.md)。
+
+### 2.9 `qwen3-0.6b-vllm-smoke`（vLLM · 冒烟测试内置模板）
+
+- 模板：`crates/models/src/qwen3_0_6b_vllm_smoke.rs`，`SLOT="default"`，`HASHES=&[]`；`engine: vllm` → `Qwen4VllmSchema` 分发，由 `build.rs` 编译期自动发现（2026-12-26 由 `custom` 槽位 YAML 转正为内置 `default`）。
+- 来源：`https://hf-mirror.com/Qwen/Qwen3-0.6B`（整仓库目录，BF16 ~1.5 GB，无 SHA256），落位目录名 `Qwen3-0.6B`，走 `VllmEngine::download_model` 的 `hf download` 整仓库预取（共享模型盘优先）。
+- 参数：`context=8192`、`max_num_seqs=16`、`max_num_batched_tokens=8192`、`enable_prefix_caching=on`、`enable_chunked_prefill=on`、`gpu_memory_utilization=0.85`、`alias=qwen3-0.6b-vllm-smoke`（→ `--served-model-name`）；未声明 `vllm_requirement`，沿用全局 `VLLM_MIN_VERSION=0.31.0`。
+- 模型规格与资源：`params_b=0.6, n_layers=28, native_context=32768, file_size_bytes=1500000000`；预编码显存/内存/磁盘均为 4 GiB（`4294967296` 字节），适配低显存节点做冒烟。
+- 部署示例：`mangosteen deploy qwen3-0.6b-vllm-smoke --gpu-model 3080TI --max-price 1.0 --watch`（无需 `models add`）。
+- **实测定位**：2026-12-07 在 RTX 2080（11 GB 标称 / 7.6 GiB 实测）节点复用实例 `uhost-1ylbgps464y6` 完成 vLLM 全链路正向闭环（`DEPLOY_EXIT=0`），同批实测发现并修复了 5 个集成缺陷，详见 [`QWEN4-35B-A3B-VLLM-DEPLOYMENT.md`](QWEN4-35B-A3B-VLLM-DEPLOYMENT.md) 附录。
+- **2026-12-26 内置转正后复验**：全部门禁通过（`fmt` / `clippy -D warnings` / `cargo test --workspace` / release 构建）；`mangosteen models list` 显示 `default [内置]`。在最低价有货节点 `3080Ti/1x12c/32g`（¥0.700/h，实例 `uhost-1zcm45v3m2hj`）完整部署 Ready：命中共享模型盘 `/model/ModelScope/Qwen/Qwen3-0.6B` 跳过下载，vLLM 0.31.0 以 `--served-model-name qwen3-0.6b-vllm-smoke --max-model-len 8192` 启动，远端 `/health` 217s 就绪，`validating` HTTP 200，本地隧道 `127.0.0.1:11438`，`GET /v1/models` 返回 `qwen3-0.6b-vllm-smoke`、`POST /v1/chat/completions` 返回 200 且生成正常；部署 ID `dep-1a2b051d5b0000-qwen3-0.6b-vllm-smoke`。
+
+---
+
+## 三、模板机制：唯一真源与扩展方式
+
+### 3.1 编译期自动发现（新增模型不改框架代码）
+
+`crates/models/build.rs` 扫描 `src/*.rs`，仅纳入含 `pub const MODEL_ID` 的文件，生成 `pub mod`、
+`BUILTIN_TEMPLATES: &[(&str, &str, &str, &str)]`（模型 ID、槽位、展示名、正文）与
+`MODEL_HASHES: &[(&str, &[(&str, &str)])]`。每个模型文件实现 5 常量契约：
+
+```text
+MODEL_ID / SLOT / DISPLAY / TEMPLATE / HASHES
+```
+
+`supported_models()` 从 `BUILTIN_TEMPLATES` 去重提取，供 CLI/UI 展示与校验；
+`builtin_default_template(model)` 取 `default` 槽位正文，供 CLI 未传模板正文时回落（确保拿到完整 `仓库/resolve/main/` URL）。
+
+### 3.2 五类 Schema 自动选择
+
+`schema_for_text_with_model(model, text)` 按模板正文选解析器（优先级从高到低）：
+
+| 模板声明 / 结构 | Schema | 服务模型 |
+|---|---|---|
+| `engine: comfyui` | `ComfyUISchema` | `minimax-h3` |
+| `engine: vllm` | `Qwen4VllmSchema` | `qwen4-35b-a3b-fp8`、`qwen3-0.6b-vllm-smoke` |
+| `engine: strata` | `QwenFlashNextSchema` | `qwen3.6-35b-a3b`、`qwen3.8-flash-next-125b`、`qwen4-35b-a3b` |
+| 含 `speculative:` / `multimodal:` 嵌套 | `Qwen38Schema` | `qwen3.8-27b`、`qwen3.8-27b-uncensored` |
+| 其余 | `SimpleGgufSchema` | `qwen2.5-0.5b` |
+
+所有 schema 输出统一的 `ModelDeploySpec`（`crates/models/src/lib.rs`），
+下游 `build_cloud_plan` / 下载 / 引擎启动只消费该中间表示，不关心模板正文形态。
+模板解析采用自研 YAML 子集解析器 `parse_raw`（`key: value`、一层缩进嵌套、`- ` 列表、`#` 注释），
+非法行带行号直接报错，不静默忽略写错的字段。
+
+### 3.3 模板字段总表
+
+| 分组 | 字段 | 说明 |
+|---|---|---|
+| 身份 | `template`、`model_id`、`alias` | 展示名、模型维度、API 模型别名（优先级低于 CLI `--alias`） |
+| 来源 | `source`、`repository`、`model`、`auxiliary_models`、`sha256` | 下载站点/仓库/主文件（支持逗号多分片）/辅助清单/主文件哈希；`HASHES` 按 `(model_id, 文件名)` 消歧 |
+| 引擎 | `engine`、`image_id`、`vllm_requirement`、`model_provisioning` | 引擎选择、专属镜像、模型级引擎版本要求、下载所有权 |
+| 推理 | `context`、`gpu_layers`、`batch`、`ubatch`、`cache_k/v`、`flash_attn`、`threads` | 通用推理参数；`context` 为唯一真源，GPU 档位不得覆盖 |
+| 模型专属 | `speculative.*`、`multimodal.*`、`gpu_profiles.*`、`model_params.*`、`resource_*_bytes` | 投机解码、视觉投影、GPU 自适应档位、架构规格、预编码资源 |
+| 引擎透传 | Strata：`family/model_quant/kv/mtp/vision/parallel`；vLLM：`max_num_seqs/kv_cache_dtype/...`；ComfyUI：`comfyui_port/comfyui_listen/h3_duration/h3_accept` | 由各自 schema 转成 `extra_args` 后由插件拼成 CLI flags |
+
+### 3.4 GPU 自适应档位（`gpu_profiles`）
+
+- 匹配优先级：**归一化 GPU 精确名 → 显存档位（`12g/24g/32g/48g/80g`，向上取档）→ `default`**；档位之间不继承。
+- 覆盖方式：字段层（`batch/ubatch/gpu_layers/threads/flash_attn/cache_k/cache_v`）+ `extra_args` 按 flag 名替换（Strata 用 `--kv/--mtp/--vision/--parallel`，其它引擎用 `--parallel/--ubatch-size/--image-max-tokens/--mtmd-batch-max-tokens/--cache-reuse`），防止跨引擎 flag 污染。
+- **不变量**：`context` 恒以模板顶层声明为准（`apply_gpu_profile` 显式不覆盖），用户显式 `--context` 再优先；`apply_gpu_profile_to_plan` 落盘字段。
+- 触发时机（`provision_download.rs`）：默认配置显存需求 ≤ 所选 GPU 显存时保留默认配置，放不下才应用档位。
+
+### 3.5 用户自定义模板
+
+- 配置中 `model_whitelist.<model>.templates.<slot>` 保存模板正文；`GatewayBuilder` 启动时把内置模板补进配置，**只补不覆盖用户已定制版本**，并一次性清理历史 `uncensored` slot 残留。
+- UI：`GET/PUT/DELETE /api/model-templates`，保存前调用 `mangosteen_models::resolve` 试解析，错误停在写入前。
+- CLI：`mangosteen models list` / `add <模型> --slot <槽位> --file <文件>` / `show` / `remove`；部署时 `--template <槽位>` 选择，未指定默认 `default`。
+- CLI 模板正文查找顺序：**设置页维护的（用户改过的）→ 内置默认模板**；`--image`、`--duration`、`--accept` 会先覆写模板正文标量再下发。
+- `GatewayBuilder::seed_builtin_templates` 只向 `model_whitelist` 补内置模板、不清空自定义模型条目，因此用户导入的自定义模板重启后仍保留；若自定义槽位与内置 `default` 同名，部署时「设置页配置」优先于内置默认，排障时可用 `models remove <模型> --slot <槽位>` 清理旧自定义槽位。
+
+---
+
+## 四、引擎插件实现方案
+
+### 4.1 插件化契约与能力目录
+
+引擎差异全部收敛在 `EnginePlugin`（`crates/engine/src/plugin.rs`）+ `EngineDescriptor`（`descriptors.rs`），
+启动时 `install_catalog()` 把自述元数据注册进 core 的 `engine_catalog`，上层按 `EngineId`（`InferenceEngine` 类型别名）查询。
+新增引擎 = 新增一个 `impl EnginePlugin` + 导出 `REGISTRATION` + `BUILTIN_REGISTRATIONS` 加一行 + `BUILTIN_DESCRIPTORS` 加一行，core / provider / orchestration / gateway / CLI 零改动。
+
+| 能力 | `llama_cpp` | `strata` | `vllm` | `comfyui` |
+|---|---|---|---|---|
+| 模型格式 | gguf | gguf | safetensors | safetensors |
+| 二进制 | `llama-server` | `strata` | `vllm` | `python` |
+| 远端端口 | 8080 | 8080 | 8000 | 8188（fixed） |
+| 健康检查路径 | `/v1/models` | `/v1/models` | `/health` | `/system_stats` |
+| TLS | 支持（恒启用，自签 CN=`llama-server`） | 不支持（HTTP） | 不支持（HTTP） | 不支持（HTTP） |
+| API Key 模式 | `File`（`--api-key-file`，600 文件） | `Env`（`--api-key-env STRATA_API_KEY`） | `File`（600 文件 → `VLLM_API_KEY` env） | `None` |
+| 模型路径能力 | `supports_model_path=true` | `false`（自管布局） | `true`（整仓库目录） | `false`（引擎自管） |
+| 模型下载所有权 | Framework（manifest） | qwen4=EngineManaged，其余 Framework | Framework，但覆写 `download_model` 整仓库预取 | Framework，但覆写 `download_model` 执行 bundle install（保 30s 心跳） |
+| 引擎安装 | 预编译包（新卡 CUDA 13.2 / P40·V100S 老包） | 官方 `install.sh` → `{workdir}/strata-bin` | 专属镜像预装或 `uv` 安装（常规 ≥0.31.0 / nightly py312 venv） | 内嵌 bundle 上传解包 + `install.sh` |
+| 默认镜像 | — | — | `compshareImage-1t4y5aeosple` | 模板 `compshareImage-1t1vuerl80np` |
+
+### 4.2 llama.cpp 插件（`llama_cpp.rs`）
+
+- **启动参数**：`llama_cpp_args` 生成 `--model/--ctx-size/--batch-size/--n-gpu-layers/--cache-type-k/v/--host/--port`，按 plan 追加 `--flash-attn on`、`--mmproj`、`--spec-type`、`--model-draft`、`--n-gpu-layers-draft`、`--spec-draft-type-k/v`、`--alias`，再按 flag 去重合并 `extra_args`（模板参数优先级最高，重复 flag 只保留一次以免警告淹没诊断）。不发射 `--threads`（云端用远端全核）与 `--mmap`（新版参数已变）。
+- **引擎就位**：`download_engine` 幂等检查 `{workdir}/bin/llama-server`；P40/V100S 自动切老包（`LLAMA_SERVER_URL_LEGACY_GPU` + 独立 SHA256）；下载器降级链 `aria2c -x8 → aria2c -x2 → wget --continue → curl -fL`（处理 GitHub 二次重定向 404 与 HTML 残片），SHA256 校验；无 URL 时复用镜像/PATH。
+- **启动/停止**：`start_llama_server_with_key` 先写远端 `.llama_api_key`（600，stdin 不进 argv）再追加 `--api-key-file`，`setsid nohup` 脱离终端；`stop_on_port` 用 pid 文件 + 端口监听三路并集精确停进程；诊断按错误关键词优先抽取日志行。
+- **TLS 与探活**：`--ssl-key-file/--ssl-cert-file` 自签证书 CN=`llama-server`；远端探测 `https://llama-server:<port>/v1/models --insecure --resolve llama-server:<port>:127.0.0.1` + Bearer；本地隧道探测 `https://127.0.0.1:<port>/v1/models`，有钉扎证书时 `--cacert` 强校验。
+- **就绪预算**：基类按字节反推参数量分档（<20B 60s / 20–100B 180s / >100B 300s）。
+
+### 4.3 Strata 插件（`strata.rs`）
+
+- **启动**：`strata launch <extra_args> --context <plan.context_size> --port <port> --data-dir <workdir> --yes --no-tui --access local --parallel 1 [--feed <url>] [--api-key-env STRATA_API_KEY]`；剥离模板 `--context`，以 `LocalPlan.context_size` 为唯一真源；`--api-key-env` 保证密钥不进 argv。脚本落盘执行而非 SSH 内联，避免转义问题；幂等检查带 Bearer（防 401 误重启）。
+- **引擎安装**：`STRATA_BIN_DIR={workdir}/strata-bin`、`STRATA_DATA_DIR={workdir}/strata-data` 执行官方 install.sh（校验脚本 shebang 与体积），落在 deploy 用户可写目录。
+- **存储布局与复用**：`model_download_dir` 按 family/quant 生成 `{workdir}/models/<family>/<quant>`（qwen4 平铺到 `models/qwen4-35b-a3b`）；`adapt_launch_args` 在预下载命中时移除 `--family/--model` 并追加 `--model-path <目录>`（避免 Strata 重新拉几十 GB）；qwen4 分支 no-op 保留 family/model 让 Strata 按名自管。
+- **就绪预算**：主分片 ≥20 GiB 给 1800s（qwen4 全量校验 + T2 预处理 + 分层加载实测 ~7min）并按 30s 切片上报进度；其它沿用基类分档。
+- **停止**：`strata launch --stop` + 进程名兜底；`preflight_model_check` 和 `tls_ready` 恒放行/恒 false（自管存储、无 TLS）。
+
+### 4.4 vLLM 插件（`vllm.rs`）
+
+- **启动**：`vllm serve <model_dir> ... --max-model-len <plan.context_size> --served-model-name <alias> --host <bind_host> --port <port>`；`--max-model-len` 统一从 plan 注入；`vllm_args` 白名单过滤 `extra_args`（丢弃 GPU 档位注入的 llama.cpp/Strata flag，避免 argparse 拒绝启动）。
+- **引擎准备**：`ensure_python_dev_headers` 用户级解包 `libpython3.X-dev` + `usercustomize.py` 覆盖 sysconfig（Triton/torch.compile JIT 需要 `Python.h`，无 root）；常规要求 ≥0.31.0 经 `uv`（清华源）安装，nightly/预发布用 uv 管理的 CPython 3.12 独立 venv（`vllm-venv312`，wheel 仅 cp311-abi3），全程不用 pip。
+- **整仓库预取**：优先命中平台共享模型盘 `/model/HuggingFace/<repo>` 或 `/model/ModelScope/<repo>`；否则用 `hf download` 按「镜像 → 官方源」循环回落（防 429 限流，断点续传），幂等短路与终检按 `model.safetensors.index.json` 声明分片数比对非空 `.safetensors` 数量，预算 4 小时。
+- **鉴权与探活**：写 `.vllm_api_key`（600）→ 脚本内 `VLLM_API_KEY` env（0.31.0 无 `--api-key-file`）；HTTP `/health`；就绪预算 ≥20 GiB 给 900s，小模型 300s（覆盖 torch.compile + FlashInfer JIT 冷启动）。
+
+### 4.5 ComfyUI 插件（`comfyui.rs` + `comfyui_bundle.rs`）
+
+- **阶段拆分**：`download_engine` 仅上传内嵌 `deploy-bundle.tar.gz`（SHA256 强校验）并解包到 `{workdir}/h3-deploy`，秒级完成（安装阶段无心跳，避免 10 分钟看门狗误杀）；`download_model` 在编排层 30s 心跳保护下执行 `install.sh`（冻结依赖、内核 `d88d77de` + 18 插件精确 commit、`StringFormat` RCE 加固、7 工作流/素材/settings、启停脚本与权重部署），返回 `Some({workdir}/ComfyUI/models)` 短路 manifest 下载；因此刻意声明 `ModelProvisioning::Framework`（`EngineManaged` 分支无心跳）。
+- **启停隔离**：`start` 执行 `{workdir}/start.d/YYZS_qi_dong.sh`（`exec h3_launcher.py`），`stop_on_port` 执行 `{workdir}/guan_bi.sh`，仅清理 8188 LISTEN inode 与 `main.py|h3_launcher.py`，不触碰 8080/8000 的推理引擎；`PRESERVE_PLATFORM_SERVICES=1` 保留平台 supervisor 与 `/entrypoint.sh`；平台开机自启 `/start.d` 接管。
+- **探活**：HTTP `GET {port}/system_stats`；`probe_local` 与 `probe_ready` 均覆写为 ComfyUI 路径。
+
+### 4.6 网关媒体与协议适配
+
+- 文本推理：网关在 `127.0.0.1:11516` 统一提供 `/v1/models`、`/v1/chat/completions`、`/v1/completions`、`/v1/embeddings`、`/v1/messages`（Anthropic 兼容），经 SSH 隧道转发到 `BackendTarget`；`upstream_models.rs` 动态探测上游 `/v1/models` 实名并缓存重写（解决 Strata `--model-path` 模式实名与 alias 不一致导致的 404）；`runprobe.rs` 5s 一轮经隧道探活，连续 3 轮失败触发隧道自愈重建，状态翻转带迟滞防抖。
+- 媒体生成：`descriptor.media_provider = Some("comfyui")` 让 `/v1/videos/generations`、`/v1/images/generations` 路由到 `comfyui` 媒体 provider（7 条作者工作流由 `crates/gateway/src/media/assets/workflows/` 提供，任务台账 + `/v1/videos/{id}`、`/v1/images/{id}/content` 查询下载），框架不认识具体引擎。
+
+---
+
+## 五、端到端部署流水线
+
+### 5.1 分层与调用链
+
+依据 `AGENTS.md` / `RULES.md`（2026-12-08 分层基线）：
+
+```text
+platform（唯一最底层：OS 差异 + SSH/远端执行底座 + 基础能力）
+   ↑
+core（领域类型/估算/方案/配置/台账/下载/量化） ⟂ models（内置模板库，与 core 平级）
+   ↑
+session
+   ↑
+engine（引擎插件 + 节点级引擎生命周期） ⟂ provider（云实例供给 + SSH 引导）
+   ↑
+orchestration（engine_ops 编排接缝 + provision/lifecycle 流水线）
+   ↑
+gateway（HTTP API + 统一协议 + 媒体 provider + 隧道探活）
+   ↑
+cli / webui
+```
+
+`engine` 与 `provider` 平级互不依赖；两者串联在 `orchestration::engine_ops`：
+provider 解析节点状态与 `service_target`，engine 在节点上执行引擎操作。
+
+### 5.2 部署阶段（与进度通道一致）
+
+| 阶段 | 入口 / 主要动作 |
+|---|---|
+| **Assessing** | `Orchestrator::evaluate`：解析模型元数据、评估资源需求；CLI 先选模板正文（设置页 → 内置默认）并覆写 `--image/--duration/--accept`，带上 `model_id` 与 `config_template_text` |
+| **Searching / 选点** | `mangosteen cloud cheapest`（价格序）或 `cloud pick`（价格 40 / 延迟 15 / 库存 30 / 硬件 15 四维打分）；provider 查规格/库存/价格，镜像按四层优先级确定；GPU 型号归一化后在 `apply_selection` 回填 `CloudPlan` |
+| **Configuring（prepare）** | `template_plan::spec_from_template` → `mangosteen_models::resolve` → `ModelDeploySpec`；`scheduler::build_cloud_plan` 生成 `CloudPlan`（引擎、资源、端口、下载 URL、辅助清单、任务级 API Key、专属镜像与 `engine_download_url`）；provider 引导 deploy 用户与密钥通道、执行引擎包预下载钩子（禁 root SSH 登录放在部署成功后）；按 GPU 应用 `gpu_profiles`；分配本地隧道端口 |
+| **Downloading** | `download_all_node_models`：先问插件 `model_provisioning` —— `EngineManaged` 跳过框架下载；否则调用插件覆写的 `download_model`（vLLM 整仓库 / ComfyUI bundle install，附 30s 台账心跳），或走通用 manifest（主模型 + 辅助清单，按 `required` 决定失败阻断或跳过）；通用下载由 `RemoteModelDownloader` 多候选 HEAD 测速择优、`.download.ok` + 非空 + GGUF 魔数 + 可选 SHA256 校验，进度按 5% 粒度上报 |
+| **Launching** | `commit_cloud_inner`：`adapt_launch_args`（Strata 复用预下载）→ `cloud_launch_config`（`EnginePlugin::launch_config` + API Key 优先级）→ 自定义节点显存预检（仅 `supports_model_path=true`）→ TLS 探测回写台账 → `start_node_engine` → **先远端就绪轮询** `probe_ready`（防隧道空闲被回收）→ 建本地 SSH 隧道 → 本地隧道健康检查（切片轮询 + 心跳）→ 失败时 `start_diagnostics` + `rollback_failed_cloud` |
+| **Validating** | 向 `127.0.0.1:<local_port>/v1/chat/completions` 发对话测试（3 次，60s 超时），不通过只记 warning 不回滚 |
+| **Tunneling / Ready** | sshd 加固（部署成功后禁 root 密码/密钥登录，失败仅安全降级）→ 隧道复核 10s → `DeploymentStatus::Ready` → 写回节点信息与 TLS 标记；`runprobe` 接管持续探活 |
+
+镜像四层优先级（`scheduler.rs` + `compshare/driver.rs`）：
+**CLI `--image` > 模板 `image_id` > 引擎 capability `default_image_id` > 驱动按 GPU 型号的镜像**
+（默认 CUDA 13.2 镜像 `compshareImage-1t4xyz67cfmh`；P40/V100S 老卡回落 `compshareImage-1k99rzcvdg6j`）。
+
+API Key 优先级：`[cloud] api_key` 配置 > 台账 `plan.api_key`（部署计划生成时由 openssl/urandom 生成并持久化）> 临时随机。
+
+---
+
+## 六、安全与资源约束
+
+- **单实例红线**：同一时刻只允许 1 台 GPU 实例运行；压测选型 <1 元/小时，优先最低价有货规格。
+- **网络暴露**：`cloud.bind_host` 默认 `127.0.0.1`，引擎只监听回环，外部访问一律经 SSH 隧道；非回环配置会打 `[safety-warn]`。
+- **密钥不落 argv / 不回显**：任务级 API Key 经 600 文件（`--api-key-file` / `VLLM_API_KEY` env）或 `--api-key-env` 注入；所有探测 curl 统一使用 `platform::curl` 前缀（`--max-redirs 0` 防 Bearer 随 30x 泄露、绕代理、超时）；`cloud key` 只写本机配置，`config show` 脱敏。
+- **节点加固**：远端节点部署后 root 密码/密钥 SSH 登录即禁；下载与安装全部在 `deploy` 账号下通过 `su` 提权完成；加固放在部署成功后执行，保留排障窗口。
+- **供应链与完整性**：内置模板主/辅助文件 SHA256 登记在 `HASHES`，GGUF 魔数 + `.download.ok` + 非空校验；vLLM 整仓库按 index 声明分片数终检；ComfyUI bundle 上传强校验 SHA256。注意 `CloudPlan.download_sha256` 当前按用户裁决置 `None`（主文件完整性由 GGUF 魔数 + `.download.ok` 保证），辅助文件哈希仍随 `auxiliary_downloads.sha256` 传递。
+- **架构门禁**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（含 `crates/cli/tests/layering.rs` 的 C1–C8 分层断言、code_quality 与 release_assets）。
+
+---
+
+## 七、扩展新模型 / 新引擎的标准路径
+
+**新增内置模型（不改框架代码）**：
+1. 在 `crates/models/src/` 新建 `<model_id>.rs`，提供 `MODEL_ID` / `SLOT` / `DISPLAY` / `TEMPLATE` / `HASHES` 五常量；
+2. 在 `TEMPLATE` 中声明 `engine:` 让 schema 自动选择；若数据形态超出 5 类 schema，仅在本 crate 内新增 schema 实现；
+3. 填齐 `source`/`repository`/`model`/`auxiliary_models`、`model_params`、`resource_*_bytes` 与 `gpu_profiles`；
+4. 编译触发 `build.rs` 自动发现 → `mangosteen models list` 与部署链路自动识别；跑门禁验证。
+
+**新增自定义 YAML 模板（不改任何代码、不重编译）**：
+1. 参照任一内置模板的 `TEMPLATE` 正文编写 YAML，声明 `engine:` 以命中对应 schema，并填齐 `source`/`repository`、`context`、`model_params`、`resource_*_bytes`；
+2. `mangosteen models add <model_id> --slot <槽位> --file <YAML>`（写入本机 `config.model_whitelist`，`resolve` 先校验语法）；
+3. `mangosteen deploy <model_id> --template <槽位> --watch`；若该模型需要随版本分发，走上面的「新增内置模型」路径放进 `crates/models/src/`。
+
+**新增推理引擎（不改调度主链路）**：
+1. 在 `crates/engine/src/<engine>.rs` 实现 `EnginePlugin`（launch_config、download_engine/model_provisioning/download_model、start/stop_on_port/stop/start_diagnostics/is_running、probe_ready/tls_ready/ready_budget_secs）并导出 `REGISTRATION`；
+2. 在 `descriptors.rs` 新增 `EngineDescriptor`，在 `lib.rs` 加 `mod` 与两处清单各一行；
+3. 按引擎能力表驱动端口、TLS、鉴权、健康路径与下载所有权；必要时补充媒体 provider 注册与引擎安装钩子。
+
+---
+
+## 八、边界、已知差异与专题文档索引
+
+- **未实现/已移除引擎**：`ollama` 插件已删除（枚举保留台账兼容）；`sglang`、`tensorrt_llm` 在 catalog 中 `supported=false`、无插件，按名称查询返回 `None` 并明确拒绝，不静默回退。
+- **仅纯云端**：本地推理链路已移除，`target=local` 被调度器明确拒绝；`mangosteen doctor` 对本机 `local_first` 配置仍保留兼容项。
+- **内置云厂商**：仅优云智算（`driver = "compshare"`）经过完整验证；`config/providers/builtin.toml` 中的 autodl / ucloud / aliyun profile 仅作字段映射参考，按配置可接入自定义服务商。
+- **文档差异提示**：`README.md` 顶部与命令示例中的 `qwen2.5-7b` 为早期版本遗留示例，**非当前内置模型**；实际内置清单以本文 §一与 `BUILTIN_TEMPLATES` 为准。`qwen3-0.6b-vllm-smoke` 已于 2026-12-26 由 `custom` 槽位 YAML 转为内置 `default`（§2.9），历史 `scripts/templates/qwen3-0.6b-vllm-smoke.yaml` 已删除；如本机仍残留旧 `custom` 槽位，执行 `mangosteen models remove qwen3-0.6b-vllm-smoke --slot custom` 清理。
+
+### 关联专题文档
+
+| 文档 | 主题 |
+|---|---|
+| [`DESIGN.md`](DESIGN.md) | 系统设计基线（分层、数据结构、评估、调度、多云、安全） |
+| [`RULES.md`](RULES.md) | 架构看护 11 条军规与验证门禁 |
+| [`COMMANDS.md`](COMMANDS.md) | 编译/测试/构建/部署常用指令 |
+| [`USAGE.md`](USAGE.md) / [`FIRST-USE.md`](FIRST-USE.md) | 使用指南与初次上手 |
+| [`STRATA-ENGINE-EXTENSION.md`](STRATA-ENGINE-EXTENSION.md) | Strata 引擎接入架构扩展分析（125B 路径） |
+| [`QWEN4-35B-A3B-STRATA-ADAPTATION.md`](QWEN4-35B-A3B-STRATA-ADAPTATION.md) / [`QWEN4-35B-A3B-STRATA-ARCHIVE.md`](QWEN4-35B-A3B-STRATA-ARCHIVE.md) | Qwen4 Strata 4bit 适配实测与归档索引 |
+| [`QWEN4-35B-A3B-VLLM-DEPLOYMENT.md`](QWEN4-35B-A3B-VLLM-DEPLOYMENT.md) | Qwen4 FP8 vLLM 部署设计 |
+| [`MANGOSTEEN-COMFYUI-REPLICA-DESIGN.md`](MANGOSTEEN-COMFYUI-REPLICA-DESIGN.md) / [`MINIMAX-H3-USAGE.md`](MINIMAX-H3-USAGE.md) / [`MINIMAX-H3-REPLICA-TECHNICAL-ARCHIVE.md`](MINIMAX-H3-REPLICA-TECHNICAL-ARCHIVE.md) / [`MINIMAX-H3-WORKFLOW-PARAMETERS.md`](MINIMAX-H3-WORKFLOW-PARAMETERS.md) | MiniMax-H3 ComfyUI 一键复刻设计、使用、技术档案与工作流参数 |
+| [`DEPLOY-OPTIMIZATION-SCHEME.md`](DEPLOY-OPTIMIZATION-SCHEME.md) / [`DEPLOY-LOG-OPTIMIZATION.md`](DEPLOY-LOG-OPTIMIZATION.md) | 部署链路与日志优化记录 |
