@@ -491,8 +491,8 @@ fn script_downloads_file_and_writes_ok_marker() {
     );
     assert!(log.contains("reachable"), "应打印可达性探测结果：\n{log}");
     assert!(
-        log.contains("curl resume from"),
-        "本机无 aria2c，应走 curl 兜底：\n{log}"
+        log.contains("aria2c from:") || log.contains("curl resume from"),
+        "应记录实际下载器（有 aria2c 走多连接，否则 curl 兜底）：\n{log}"
     );
 }
 
@@ -688,7 +688,8 @@ fn script_fails_over_to_next_source_when_first_rejects_download() {
     // A 被拒 → 明确记录 → 切到 B
     assert!(log.contains("trying next source"), "应记录切源：\n{log}");
     assert!(
-        log.contains(&format!("curl resume from: {url_b}")),
+        log.contains(&format!("aria2c from: {url_b}"))
+            || log.contains(&format!("curl resume from: {url_b}")),
         "应在源 B 上重试：\n{log}"
     );
     assert_eq!(
