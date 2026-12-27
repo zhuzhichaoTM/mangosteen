@@ -44,7 +44,14 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: 全量测试（含端到端与架构约束）
-        run: cargo test --workspace --verbose
+        run: |
+          set +e
+          cargo test --workspace --verbose 2>&1 | tee /tmp/cargo-test.log
+          status=${pipestatus[1]}
+          if [ "$status" -ne 0 ]; then
+            grep -E '^---- |^thread .* panicked|^error:|^failures:' /tmp/cargo-test.log | head -30 | sed 's/^/::error::/' || true
+          fi
+          exit "$status"
 
       - name: 架构分层约束（单独再跑一次，失败信息更醒目）
         run: cargo test -p mangosteen-cli --test layering -- --nocapture

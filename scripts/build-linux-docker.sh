@@ -18,6 +18,9 @@ set -euo pipefail
 DIST="dist"
 BIN_NAME="mangosteen"
 NAME="mangosteen-linux-x86_64"
+# 允许复用本地已缓存的镜像与 target 目录（默认行为不变）
+RUST_IMAGE="${RUST_IMAGE:-rust:1-slim-bookworm}"
+LINUX_TARGET_DIR="${LINUX_TARGET_DIR:-$PWD/dist/.linux-target}"
 
 if ! command -v docker >/dev/null 2>&1; then
   printf '\033[31m✗\033[0m 找不到 docker。请先安装 Docker Desktop 或 docker CLI\n' >&2
@@ -46,12 +49,12 @@ info "容器内构建 x86_64-unknown-linux-gnu (v${VERSION}) ..."
 docker run --rm \
   -v "$PWD":/src -w /src \
   -v mangosteen-cargo-registry:/usr/local/cargo/registry \
-  -v "$PWD/dist/.linux-target":/linux-target \
+  -v "$LINUX_TARGET_DIR":/linux-target \
   -e CARGO_TARGET_DIR=/linux-target \
-  rust:1-slim-bookworm \
+  "$RUST_IMAGE" \
   bash -c "cargo build --release --workspace --locked"
 
-BIN="dist/.linux-target/release/${BIN_NAME}"
+BIN="${LINUX_TARGET_DIR}/release/${BIN_NAME}"
 [ -f "$BIN" ] || fail "找不到产物：$BIN"
 file "$BIN" | grep -q "ELF" || fail "产物不是 Linux ELF：$BIN"
 
