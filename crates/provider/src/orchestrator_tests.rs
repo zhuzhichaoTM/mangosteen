@@ -226,6 +226,7 @@ fn cfg() -> OrchestratorConfig {
         poll_interval: Duration::from_millis(10),
         ssh_password: None,
         engine_pre_download: None,
+        auto_reuse_stopped_instance: true,
     }
 }
 

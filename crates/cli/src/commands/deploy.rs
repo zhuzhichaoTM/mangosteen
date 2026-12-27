@@ -628,9 +628,9 @@ fn notify_gateway_restore_tunnel(port: u16, deploy_id: &str) -> MnResult<()> {
             reason: "网关连接失败，可执行 `mangosteen ui restart` 恢复隧道".to_string(),
         });
     };
-    // 网关恢复隧道是本地回环调用，8s 足够；此前 60s 会在旧网关卡住时
-    // 白白拖长部署收尾（qwen2.5-0.5b 实测末尾空响应等待）。
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+    // 网关恢复隧道是本地回环调用，正常响应 <1s；此前 60s→8s 仍会在旧网关
+    // 卡住时白等 8s，收紧到 3s（qwen2.5-0.5b 冷部署 5min 目标）。
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let body = format!("{{\"deployment_id\":\"{deploy_id}\"}}");

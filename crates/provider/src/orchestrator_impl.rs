@@ -773,6 +773,16 @@ impl CloudOrchestrator {
         requested_gpu: &str,
         requested_image: Option<&str>,
     ) -> MnResult<Option<(String, Instance)>> {
+        self.find_reusable_instance_filtered(requested_gpu, requested_image, &|_| true)
+    }
+
+    /// 带附加兼容性判定的型号复用查找（供自动复用与显式型号复用共用）。
+    fn find_reusable_instance_filtered(
+        &self,
+        requested_gpu: &str,
+        requested_image: Option<&str>,
+        accept: &dyn Fn(&Instance) -> bool,
+    ) -> MnResult<Option<(String, Instance)>> {
         let wanted = mangosteen_core::policy::normalize_gpu_model(requested_gpu);
         if wanted.is_empty() || wanted == "unknown" {
             return Ok(None);
@@ -785,18 +795,104 @@ impl CloudOrchestrator {
         // 创建路径（型号过滤）用的是 contains，这里必须对齐：
         // 大小写不敏感的包含匹配。
         let wanted_key = Self::gpu_model_match_key(&wanted);
-        // ## 列实例失败绝不能静默跳过（实测 dep-1a1c213635a000）
-        //
-        // 厂商限流（[226619] 接口调用过于频繁）时 driver.list() 返回 Err。
-        // 旧实现 `let Ok(instances) = result else { continue }` 会把失败
-        // 当成「没有实例」→ 复用查找返回 None → **默默新建一台**（多花钱），
-        // 而同一时刻 UI 部署恰好限流间隙通过——表现为「UI 成功 CLI 失败」
-        // 的假象，实际只是限流时序随机。修复：失败先退避重试，全失败则
-        // 报错终止部署——宁可让用户稍后重试，也不能静默多开机器。
+        let instances = self.list_instances_with_retry()?;
+        // 模板声明专属系统镜像时（如 ComfyUI 必须使用
+        // compshareImage-1t1vuerl80np，默认镜像缺 torch），只复用
+        // 镜像一致的实例；否则会误挂到旧镜像机器上导致 V0 门禁失败。
+        let want_image = requested_image
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        for (provider, list) in instances {
+            if let Some(instance) = list.into_iter().find(|instance| {
+                let model = mangosteen_core::policy::normalize_gpu_model(&instance.spec.gpu.model);
+                let image_ok = want_image
+                    .as_deref()
+                    .map(|want| instance.spec.image.eq_ignore_ascii_case(want))
+                    .unwrap_or(true);
+                let gpu_ok = Self::gpu_model_match_key(&model).contains(&wanted_key)
+                    && matches!(
+                        instance.state,
+                        InstanceState::Created
+                            | InstanceState::Stopped
+                            | InstanceState::Starting
+                            | InstanceState::Running
+                    );
+                if gpu_ok && !image_ok {
+                    eprintln!(
+                        "[cloud] ⚠ 跳过镜像不匹配实例 {}（当前 {}，要求 {}）",
+                        instance.id, instance.spec.image, want_image.as_deref().unwrap_or("")
+                    );
+                }
+                gpu_ok && image_ok && accept(instance)
+            }) {
+                return Ok(Some((provider, instance)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// 自动复用：从账户下所有可复用实例中挑满足部署硬约束的最便宜一台。
+    ///
+    /// 与型号匹配的差别：普通 `deploy` 并未指定 GPU 型号，此时以
+    /// `SelectionConstraints`（已含 64K 上下文推导出的显存下限、GPU 黑名单、
+    /// 模板磁盘档位、价格上限）作为兼容性准绳，避免「为省时间复用了跑不动
+    /// 的旧卡」。价格未知的实例排在已知价格之后，仅作兜底。
+    fn find_cheapest_reusable_instance(
+        &self,
+        constraints: &SelectionConstraints,
+        requested_image: Option<&str>,
+    ) -> MnResult<Option<(String, Instance)>> {
+        let want_image = requested_image
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let mut candidates: Vec<(String, Instance)> = self
+            .list_instances_with_retry()?
+            .into_iter()
+            .flat_map(|(provider, list)| {
+                list.into_iter()
+                    .filter(|inst| {
+                        matches!(
+                            inst.state,
+                            InstanceState::Created
+                                | InstanceState::Stopped
+                                | InstanceState::Starting
+                                | InstanceState::Running
+                        ) && want_image.as_deref().map_or(true, |want| {
+                            inst.spec.image.eq_ignore_ascii_case(want)
+                        }) && instance_admitted_by_constraints(inst, constraints)
+                    })
+                    .map(move |inst| (provider.clone(), inst))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        // 按每小时单价升序；无报价的排最后（仍可用，但不应抢在有报价的前面）
+        candidates.sort_by(|a, b| {
+            let pa = a.1.price.as_ref().map(|p| p.per_hour_cny);
+            let pb = b.1.price.as_ref().map(|p| p.per_hour_cny);
+            pa.partial_cmp(&pb)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.id.cmp(&b.1.id))
+        });
+        Ok(candidates.into_iter().next())
+    }
+
+    /// 列取全部服务商实例并对限流做退避重试；全失败则报错终止。
+    ///
+    /// ## 为什么不能静默跳过（实测 dep-1a1c213635a000）
+    ///
+    /// 厂商限流（[226619] 接口调用过于频繁）时 driver.list() 返回 Err。
+    /// 旧实现把失败当成「没有实例」→ 复用查找返回 None → **默默新建一台**
+    /// （多花钱），而同一时刻 UI 部署恰好限流间隙通过——表现为「UI 成功
+    /// CLI 失败」的假象，实际只是限流时序随机。宁可让用户稍后重试，也
+    /// 不能静默多开机器。
+    fn list_instances_with_retry(&self) -> MnResult<Vec<(String, Vec<Instance>)>> {
         const LIST_ATTEMPTS: u32 = 3;
         const LIST_WAIT_SECS: u64 = 4;
         let mut all_failed = true;
         let mut last_err = String::new();
+        let mut out = Vec::new();
         for (provider, result) in self.list_instances() {
             let instances = match result {
                 Ok(v) => {
@@ -813,7 +909,6 @@ impl CloudOrchestrator {
                         std::thread::sleep(std::time::Duration::from_secs(
                             LIST_WAIT_SECS * attempt as u64,
                         ));
-                        // 重查该服务商：list_instances 遍历注册表，取回目标 provider 的结果
                         let again = self
                             .list_instances()
                             .into_iter()
@@ -837,49 +932,19 @@ impl CloudOrchestrator {
                     }
                 }
             };
-            // 模板声明专属系统镜像时（如 ComfyUI 必须使用
-            // compshareImage-1t1vuerl80np，默认镜像缺 torch），只复用
-            // 镜像一致的实例；否则会误挂到旧镜像机器上导致 V0 门禁失败。
-            let want_image = requested_image
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_ascii_lowercase());
-            if let Some(instance) = instances.into_iter().find(|instance| {
-                let model = mangosteen_core::policy::normalize_gpu_model(&instance.spec.gpu.model);
-                let image_ok = want_image
-                    .as_deref()
-                    .map(|want| instance.spec.image.eq_ignore_ascii_case(want))
-                    .unwrap_or(true);
-                let gpu_ok = Self::gpu_model_match_key(&model).contains(&wanted_key)
-                    && matches!(
-                        instance.state,
-                        InstanceState::Created
-                            | InstanceState::Stopped
-                            | InstanceState::Starting
-                            | InstanceState::Running
-                    );
-                if gpu_ok && !image_ok {
-                    eprintln!(
-                        "[cloud] ⚠ 跳过镜像不匹配实例 {}（当前 {}，要求 {}）",
-                        instance.id, instance.spec.image, want_image.as_deref().unwrap_or("")
-                    );
-                }
-                gpu_ok && image_ok
-            }) {
-                return Ok(Some((provider, instance)));
-            }
+            out.push((provider, instances));
         }
         if all_failed {
             return Err(MnError::Network {
                 stage: "查找可复用实例".to_string(),
                 reason: format!(
-                    "列取云端实例失败（含重试），无法确认是否已有可复用的 \
-                     {wanted} 实例。为避免重复创建实例计费，本次部署终止。\
+                    "列取云端实例失败（含重试），无法确认是否已有可复用的实例。\
+                     为避免重复创建实例计费，本次部署终止。\
                      最后错误：{last_err}。请稍后重试"
                 ),
             });
         }
-        Ok(None)
+        Ok(out)
     }
 
     /// 列出全部云端实例（跨服务商）。
@@ -937,12 +1002,64 @@ impl CloudOrchestrator {
 /// 密码就不用再设——AutoDL 直接给 `root_password`，再调一次「重置密码」
 /// 反而会把密码改成一个我们并不知道的值。
 /// deploy 引导用户名（2026-11-17 用户裁决）：mangosteen 所有远端操作
+/// 已有实例是否满足当前部署的硬约束（口径对齐 `SelectionConstraints::admits`）。
+///
+/// 自动复用时不能只看「有台停机机器」：显存/内存/磁盘不足会直接 OOM 或
+/// 写不下权重，GPU 黑名单会撞 `no kernel image`，价格超上限会违背用户预算。
+/// 实例没有报价时按「未知」放行（与 `AvailableSpec` 缺价时可被选中的历史
+/// 行为一致），排序时排在有报价的候选之后。
+fn instance_admitted_by_constraints(
+    instance: &Instance,
+    constraints: &SelectionConstraints,
+) -> bool {
+    if !constraints.allowed_providers.is_empty()
+        && !constraints
+            .allowed_providers
+            .iter()
+            .any(|p| p == &instance.provider)
+    {
+        return false;
+    }
+    if !constraints.excluded_gpu_models.is_empty() {
+        let gpu = mangosteen_core::policy::normalize_gpu_model(&instance.spec.gpu.model)
+            .to_ascii_uppercase();
+        if constraints.excluded_gpu_models.iter().any(|x| {
+            mangosteen_core::policy::normalize_gpu_model(x).to_ascii_uppercase() == gpu
+        }) {
+            return false;
+        }
+    }
+    if instance.spec.gpu.total_vram_bytes() < constraints.min_vram_bytes {
+        return false;
+    }
+    if instance.spec.memory_bytes < constraints.min_memory_bytes {
+        return false;
+    }
+    if instance.spec.disk_bytes < constraints.min_disk_bytes {
+        return false;
+    }
+    if let Some(max) = constraints.max_price_per_hour {
+        if instance
+            .price
+            .as_ref()
+            .is_some_and(|p| p.per_hour_cny > max)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// 一律通过 deploy 用户密钥认证；root 仅在部署引导时用密码登录一次。
 const DEPLOY_USER: &str = "deploy";
 
 #[cfg(test)]
 mod gpu_reuse_tests {
-    use super::CloudOrchestrator;
+    use super::{instance_admitted_by_constraints, CloudOrchestrator};
+    use mangosteen_core::cloud::{
+        GpuSpec, Instance, InstanceSpec, InstanceState, NetworkEndpoint, PriceQuote,
+    };
+    use mangosteen_core::policy::SelectionConstraints;
 
     #[test]
     fn gpu_model_match_key_ignores_separator_differences() {
@@ -950,5 +1067,71 @@ mod gpu_reuse_tests {
         assert!(key("RTX 4090-48G").contains(&key("4090_48G")));
         assert!(key("RTX 3080TI").contains(&key("3080TI")));
         assert!(key("RTX 3090").contains(&key("RTX3090")));
+    }
+
+    fn sample_instance(gpu: &str, vram_gb: u64, disk_gb: u64, price: f64) -> Instance {
+        let gib = 1u64 << 30;
+        Instance {
+            id: "uhost-test".into(),
+            provider: "compshare".into(),
+            state: InstanceState::Stopped,
+            spec: InstanceSpec {
+                gpu: GpuSpec {
+                    model: gpu.into(),
+                    count: 1,
+                    vram_bytes: vram_gb * gib,
+                },
+                cpu_cores: 8,
+                memory_bytes: 32 * gib,
+                disk_bytes: disk_gb * gib,
+                image: "compshareImage-default".into(),
+            },
+            network: NetworkEndpoint::default(),
+            created_at: 0,
+            price: Some(PriceQuote {
+                per_hour_cny: price,
+                billing_granularity_secs: 3600,
+                spot_release_allowed: true,
+                note: None,
+            }),
+            display_name: None,
+        }
+    }
+
+    #[test]
+    fn auto_reuse_constraints_reject_underpowered_blacklisted_or_overbudget_instances() {
+        let constraints = SelectionConstraints {
+            min_vram_bytes: 24 << 30,
+            min_memory_bytes: 16 << 30,
+            min_disk_bytes: 139 << 30,
+            max_price_per_hour: Some(1.5),
+            excluded_gpu_models: vec!["V100S".into()],
+            ..SelectionConstraints::default()
+        };
+        // 满足全部硬约束
+        assert!(instance_admitted_by_constraints(
+            &sample_instance("RTX 3090", 24, 139, 1.13),
+            &constraints
+        ));
+        // 显存不足（3080TI 12G 跑不了需要 24G 的模型）
+        assert!(!instance_admitted_by_constraints(
+            &sample_instance("RTX 3080TI", 12, 139, 0.7),
+            &constraints
+        ));
+        // 磁盘不足（模板声明 139G）
+        assert!(!instance_admitted_by_constraints(
+            &sample_instance("RTX 3090", 24, 100, 1.13),
+            &constraints
+        ));
+        // GPU 黑名单
+        assert!(!instance_admitted_by_constraints(
+            &sample_instance("V100S", 32, 139, 1.34),
+            &constraints
+        ));
+        // 超价格上限
+        assert!(!instance_admitted_by_constraints(
+            &sample_instance("RTX 4090", 24, 139, 2.25),
+            &constraints
+        ));
     }
 }

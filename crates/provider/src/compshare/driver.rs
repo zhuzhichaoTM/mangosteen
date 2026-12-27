@@ -822,25 +822,57 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
         // compshare 支持 5 个区域（华北二A/华东/华南/西南/华北），
         // 当前只查配置 region 会漏掉其它区域的可用规格。
         let zones = self.client.zones()?;
-        let mut all_specs = Vec::new();
-        for zone_info in &zones.zones {
-            let region = zone_info.region.clone();
-            let zone = zone_info.zone.clone();
-            // 为每个区域创建 scoped client（region/zone 不同）
-            let scoped_client =
-                match self
-                    .client
-                    .with_scope(self.client.transport(), region.clone(), zone.clone())
-                {
-                    Ok(c) => c,
-                    Err(_) => continue, // 该区域不可用，跳过
-                };
-            // 查询该区域的 specs（复用现有逻辑，但 client 换成 scoped）
-            if let Ok(mut specs) =
-                self.list_available_specs_for_zone(&scoped_client, &region, &zone)
-            {
-                all_specs.append(&mut specs);
+        // 候选过滤（2026-12-27）：先剔除容器可用区与不支持系统镜像的区。
+        // 这类区在 available_types/check_capacity 里照样报出 4090 ¥2.030/h
+        // 等低价规格，但创建接口必以 226603 拒绝（实测 qwen2.5-0.5b 两轮
+        // 全新部署因此直接失败）。在发起任何规格/库存/价格查询前过滤，
+        // 既省无效 API 往返，也避免把不可创建规格喂给选点器。
+        let deployable_zones: Vec<_> = zones
+            .zones
+            .iter()
+            .filter(|z| z.is_ready_for_deploy("System"))
+            .collect();
+        for z in &zones.zones {
+            if !z.is_ready_for_deploy("System") {
+                eprintln!(
+                    "[cloud] ⚠ 跳过不可部署可用区 {}/{}（{}，不支持系统镜像或非虚机）",
+                    z.region,
+                    z.zone,
+                    z.resource_kind()
+                );
             }
+        }
+        // 跨区域并发查询：原先串行遍历 5 个区，每区都要 available_types +
+        // check_capacity + price_detail 多次往返，实测累计 18s（占冷部署前置
+        // 全部耗时）。改为 scoped 线程并发，结果仍按区域顺序拼接，保证列表稳定。
+        let per_zone: Vec<Vec<AvailableSpec>> = std::thread::scope(|s| {
+            let handles: Vec<_> = deployable_zones
+                .iter()
+                .map(|zone_info| {
+                    let region = zone_info.region.clone();
+                    let zone = zone_info.zone.clone();
+                    s.spawn(move || {
+                        let scoped_client =
+                            match self
+                                .client
+                                .with_scope(self.client.transport(), &region, &zone)
+                            {
+                                Ok(c) => c,
+                                Err(_) => return Vec::new(), // 该区域不可用，跳过
+                            };
+                        self.list_available_specs_for_zone(&scoped_client, &region, &zone)
+                            .unwrap_or_default()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        let mut all_specs = Vec::new();
+        for specs in per_zone {
+            all_specs.extend(specs);
         }
         // 缓存并返回
         *self.spec_cache.lock().unwrap_or_else(|e| e.into_inner()) =

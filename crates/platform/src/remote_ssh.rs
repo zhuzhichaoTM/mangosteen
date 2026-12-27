@@ -94,16 +94,17 @@ impl SshTarget {
         // （指纹不符即拒连，防中间人）。文件不存在（未引导/旧实例）降级
         // 旧行为：/dev/null + accept-new（兼容，首次连接窗口仍存在）。
         //
-        // P0-b 自愈（2026-11-19）：StrictHostKeyChecking=yes 连接失败
-        // （host key 变更/文件损坏）时——备份 ssh_known_hosts 并清空，
-        // 本连接降级 accept-new 放行，后续连接重新引导钉扎（覆盖式
-        // keyscan）。防「实例重建后全拒连需人工 reset」的死锁。
+        // P0-b 精准自愈（2026-12-27）：旧实现在进程首次调用 base_opts 时
+        // 就无条件备份并清空整个钉扎文件、全程 accept-new，导致 P0 钉扎
+        // 形同虚设，多实例/端口复用时还会互相踩踏。现在只在 StrictHostKeyChecking=yes
+        // **实际失败**后按 `[host]:port` 精准移除该目标的旧条目，并仅对
+        // 该目标用 accept-new 重钉扎一次；其它主机始终保持严格校验。
         let pinned = crate::ssh::pinned_known_hosts_path();
         let (hostkey_opt, known_opt) = if pinned.is_file() {
-            if hostkey_self_heal_pending(&pinned) {
+            if is_hostkey_healed(&self.host, self.port) {
                 (
                     "StrictHostKeyChecking=accept-new".to_string(),
-                    format!("UserKnownHostsFile={}", crate::ssh::null_device_path()),
+                    format!("UserKnownHostsFile={}", pinned.display()),
                 )
             } else {
                 (
@@ -873,7 +874,105 @@ fn spawn_with_deadline(
         .map_err(|e| SshFailure::Fatal(format!("读取 ssh 输出失败：{e}")))
 }
 
+/// 单次 SSH 执行的外层：捕获 host key 校验失败后精准自愈并重试一次。
+///
+/// 只针对失败的目标 `(host, port)` 移除旧钉扎条目并改用 accept-new 重钉扎，
+/// **不清空钉扎文件、不全局降级**，其它主机始终受 `StrictHostKeyChecking=yes`
+/// 保护。
 fn ssh_exec_once_opts(
+    target: &SshTarget,
+    cmd: &str,
+    extra_opts: &[&str],
+    timeout_secs: u64,
+) -> Result<String, SshFailure> {
+    match ssh_exec_once_opts_inner(target, cmd, extra_opts, timeout_secs) {
+        Ok(out) => Ok(out),
+        Err(SshFailure::Fatal(reason)) if is_hostkey_failure(&reason) => {
+            let pinned = crate::ssh::pinned_known_hosts_path();
+            if pinned.is_file() {
+                heal_pinned_host_key(&pinned, &target.host, target.port);
+                mark_hostkey_healed(&target.host, target.port);
+                return ssh_exec_once_opts_inner(target, cmd, extra_opts, timeout_secs);
+            }
+            Err(SshFailure::Fatal(reason))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn is_hostkey_failure(reason: &str) -> bool {
+    const HINTS: [&str; 3] = [
+        "Host key verification failed",
+        "REMOTE HOST IDENTIFICATION HAS CHANGED",
+        "HOST_KEY_CHANGED",
+    ];
+    HINTS.iter().any(|h| reason.contains(h))
+}
+
+fn healed_hostkey_targets() -> &'static std::sync::Mutex<std::collections::HashSet<(String, u16)>> {
+    static HEAL_TARGETS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(String, u16)>>,
+    > = std::sync::OnceLock::new();
+    HEAL_TARGETS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn is_hostkey_healed(host: &str, port: u16) -> bool {
+    healed_hostkey_targets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(host.to_string(), port))
+}
+
+fn mark_hostkey_healed(host: &str, port: u16) {
+    healed_hostkey_targets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((host.to_string(), port));
+}
+
+/// 从钉扎文件内容中只移除目标 `(host, port)` 的条目，保留其它主机。
+fn remove_pinned_host_entry(content: &str, host: &str, port: u16) -> String {
+    let canonical = if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    };
+    let bracketed = format!("[{host}]:{port}");
+    let plain_port = format!("{host}:{port}");
+    content
+        .lines()
+        .filter(|l| {
+            let hp = l.split_whitespace().next().unwrap_or("");
+            hp != canonical && hp != bracketed && hp != plain_port && hp != host
+        })
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// 精准自愈：备份原钉扎文件，只删失效目标的旧条目。返回是否有改动。
+fn heal_pinned_host_key(pinned: &std::path::Path, host: &str, port: u16) -> bool {
+    let Ok(content) = std::fs::read_to_string(pinned) else {
+        return false;
+    };
+    let kept = remove_pinned_host_entry(&content, host, port);
+    if kept == content {
+        return false;
+    }
+    let bak = pinned.with_extension("known_hosts.bak");
+    if std::fs::write(&bak, &content).is_ok() {
+        let _ = crate::fs::set_private_permissions(&bak);
+    }
+    if std::fs::write(pinned, &kept).is_err() {
+        return false;
+    }
+    eprintln!(
+        "[ssh] ⚠ 目标 {host}:{port} host key 校验失败——仅移除该目标旧钉扎（原文件备份至 {}），其它主机钉扎保持不变",
+        bak.display()
+    );
+    true
+}
+
+fn ssh_exec_once_opts_inner(
     target: &SshTarget,
     cmd: &str,
     extra_opts: &[&str],
@@ -1151,4 +1250,32 @@ pub fn scp_upload(target: &SshTarget, local: &std::path::Path, remote: &str) -> 
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod hostkey_pin_tests {
+    use super::*;
+
+    #[test]
+    fn remove_pinned_host_entry_only_drops_matching_target() {
+        let content = concat!(
+            "117.50.163.25 ssh-ed25519 AAAOldKey\n",
+            "[117.50.163.25]:23 ssh-ed25519 AAAOldKey23\n",
+            "10.0.0.1 ssh-ed25519 AAAOther22\n",
+            "[10.0.0.2]:23 ssh-ed25519 AAAOther23\n",
+        );
+        let kept = remove_pinned_host_entry(content, "117.50.163.25", 23);
+        assert!(!kept.contains("AAAOldKey"));
+        assert!(kept.contains("10.0.0.1 ssh-ed25519 AAAOther22"));
+        assert!(kept.contains("[10.0.0.2]:23 ssh-ed25519 AAAOther23"));
+    }
+
+    #[test]
+    fn is_hostkey_failure_matches_openssh_messages() {
+        assert!(is_hostkey_failure("Host key verification failed."));
+        assert!(is_hostkey_failure(
+            "@@@@@@@ REMOTE HOST IDENTIFICATION HAS CHANGED!"
+        ));
+        assert!(!is_hostkey_failure("Permission denied (publickey)."));
+    }
 }

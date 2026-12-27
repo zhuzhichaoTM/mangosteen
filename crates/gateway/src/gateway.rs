@@ -178,6 +178,7 @@ impl GatewayBuilder {
                 github_proxy: self.config.cloud.github_proxy.clone(),
                 llama_server_sha256: self.config.cloud.llama_server_sha256.clone(),
                 engine_urls: self.config.cloud.engine_urls(),
+                auto_reuse_stopped_instance: self.config.cloud.auto_reuse_stopped_instance,
                 engine_pre_download: Some(
                     mangosteen_orchestration::engine_ops::engine_pre_download_hook(
                         self.config.cloud.llama_server_url.clone(),

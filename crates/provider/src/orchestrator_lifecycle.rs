@@ -125,14 +125,66 @@ impl CloudOrchestrator {
             .as_deref()
             .or_else(|| (!plan.gpu_model.trim().is_empty()).then_some(plan.gpu_model.as_str()))
             .map(|s| s.trim().to_string());
-        if let Some(requested_gpu) = requested_gpu_owned.as_deref().filter(|s| !s.is_empty()) {
-            if let Some((provider, mut instance)) =
-                self.find_reusable_instance(requested_gpu, plan.requested_image_id.as_deref())?
-            {
+        // ## 自动优先复用已有停机实例（默认开启，可用 [cloud]
+        // auto_reuse_stopped_instance = false 关闭）
+        //
+        // 用户按「部署成功后只关机不销毁」长期保留实例，盘上已有引擎包、
+        // apt 依赖、JIT 缓存与权重。普通 deploy 未显式指定 GPU/实例时，
+        // 若账户下已有满足本次部署硬约束（64K 推导显存下限、GPU 黑名单、
+        // 模板磁盘档位、价格上限、镜像）的停机/运行实例，优先开机复用：
+        // 实测全新节点 311s → 同实例热复用 111s，且省一台新机计费。
+        // 查询失败时降级回落新建，不引入新的失败模式。
+        // 只有 plan.requested_gpu_model 才代表用户显式指定；plan.gpu_model
+        // 是自动选点结果，不能拿它当「用户指定了型号」而绕过自动复用。
+        let explicit_gpu = plan
+            .requested_gpu_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let auto_reuse = if self.config.auto_reuse_stopped_instance && explicit_gpu.is_none() {
+            match self.find_cheapest_reusable_instance(
+                constraints,
+                plan.requested_image_id.as_deref(),
+            ) {
+                Ok(found) => found,
+                Err(e) => {
+                    eprintln!("[cloud] ⚠ 自动复用实例查询失败，回落新建：{e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some((provider, instance)) = &auto_reuse {
+            eprintln!(
+                "[cloud] ✓ provision_resources 自动复用兼容实例 {} · {}（状态 {}，{} · ¥{:.3}/h）",
+                provider,
+                instance.id,
+                instance.state,
+                instance.spec.gpu.model,
+                instance
+                    .price
+                    .as_ref()
+                    .map(|p| p.per_hour_cny)
+                    .unwrap_or(0.0)
+            );
+        }
+        let auto_reused = auto_reuse.is_some();
+        let reusable = if let Some(found) = auto_reuse {
+            Some(found)
+        } else if let Some(requested_gpu) = requested_gpu_owned.as_deref().filter(|s| !s.is_empty())
+        {
+            self.find_reusable_instance(requested_gpu, plan.requested_image_id.as_deref())?
+        } else {
+            None
+        };
+        if let Some((provider, mut instance)) = reusable {
+            if !auto_reused {
                 eprintln!(
                     "[cloud] ✓ provision_resources 复用 GPU 型号匹配实例 {} · {}（状态 {}）",
                     provider, instance.id, instance.state
                 );
+            }
                 let driver = self.registry.get(&provider)?;
                 // ## 状态滞后防御：list() 的状态可能是厂商缓存
                 //
@@ -255,7 +307,8 @@ impl CloudOrchestrator {
                     workdir: self.config.remote_workdir.trim_end_matches('/').to_string(),
                     local_port,
                 });
-            }
+        }
+        if let Some(requested_gpu) = requested_gpu_owned.as_deref().filter(|s| !s.is_empty()) {
             eprintln!(
                 "[cloud] provision_resources 未找到 GPU 型号 `{requested_gpu}` 的匹配实例，进入创建流程"
             );

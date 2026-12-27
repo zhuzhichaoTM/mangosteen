@@ -568,6 +568,27 @@ download_all_node_models（provision_download.rs）
 > 剩余最大项是「拉起 llama.cpp 33.1s」（469 MiB 权重入显存 + 256K YaRN KV 初始化，属真实引擎加载）与
 > 下载 40.6s（受远端链路波动，20–46s 区间）；两项合计 ~74s，进一步优化空间已有限。
 
+### 5.10 全新节点 311s 与可靠性优先的五项收口（2026-12-27）
+
+在 V100S（¥1.340/h，3090 缺货降级）上做「当前最便宜可创建节点」全新冷部署，实测 **311s Ready / 319s CLI 退出**，超 5 min 约 11s。
+逐项判定收益/成本后，只落地**不牺牲可靠性、且匹配「只关机不销毁 + 反复部署」真实路径**的五项改动：
+
+| 改动 | 位置 | 实测/预期收益 | 可靠性保障 |
+|---|---|---:|---|
+| 跨可用区并发查询 | `crates/provider/src/compshare/driver.rs` | 前置选点 **18.9s → 7.9s** | scoped 线程按区域顺序回收，列表稳定；单区失败不影响其它区 |
+| 网关恢复隧道读超时 8s→3s | `crates/cli/src/commands/deploy.rs` | 收尾 **~8s → ~3s** | 本地回环调用，失败仅告警并提示 `mangosteen ui restart` |
+| 同型/兼容停机实例自动优先复用 | `CloudConfig::auto_reuse_stopped_instance`（默认 `true`）、`orchestrator_impl.rs`、`orchestrator_lifecycle.rs` | 同实例热复用 **111s**（全新节点 311s → 约 150s 级节省） | 仅复用满足 `SelectionConstraints`（64K 推导显存下限、GPU 黑名单、模板磁盘档位、价格上限、镜像）的实例，按小时价升序选最便宜；列实例失败自动回落新建 |
+| 过滤不支持系统镜像的容器可用区 | `compshare/driver.rs` 并发查询前 | 消除 226603 整次创建失败 | 复用 `ZoneInfo::is_ready_for_deploy("System")` 判据（虚机 + 支持 System 镜像），跳过前打告警日志 |
+| SSH host key 钉扎精准替换 | `crates/platform/src/remote_ssh.rs` | 消除进程首次连接无条件清空钉扎文件与全进程 accept-new 降级 | 仅当 `StrictHostKeyChecking=yes` 实际报 host key 校验失败时，按 `[host]:port` 精准删该目标旧条目并备份，仅对该目标 accept-new 重钉扎一次；其它主机钉扎不变 |
+
+**明确不做（收益/成本不划算或前提不成立）**：选点本机短 TTL 缓存（库存 5 min 内剧变，过期缓存反而诱发创建失败）、
+引擎包与 apt 镜像/tar 分发（仅全新节点生效，需要托管与驱动兼容维护；真要做应改自定义云镜像预置）、
+引擎下载与 apt 并行（被分发方案覆盖且并发提权日志难排查）、GGUF 纳入 `/model` 共享卷（`/model` 当前无 GGUF，需先投数据）、
+引擎加载预热与上下文调优（收益 ~10s，触碰 64K 红线风险）、统一计时 trace（epoch 时间戳已够用）。
+
+**配置开关**：`[cloud] auto_reuse_stopped_instance = false` 可关闭自动复用，强制每次新建；
+`mangosteen config reset-host-keys` 保留手动全量重置能力（用户主动清空时不受精准自愈影响）。
+
 ---
 
 ## 六、安全与资源约束

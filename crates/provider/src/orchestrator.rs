@@ -137,6 +137,8 @@ pub struct OrchestratorConfig {
     /// 引擎准备（`install_engine` → plugin.ensure_engine）从这里取 URL，
     /// 缺条目 = 该引擎要求镜像/节点预装。新增引擎只加表项，不改函数。
     pub engine_urls: std::collections::BTreeMap<String, String>,
+    /// 普通 deploy 时自动优先复用满足硬约束的已有停机/运行实例（默认 true）。
+    pub auto_reuse_stopped_instance: bool,
 }
 
 impl Default for OrchestratorConfig {
@@ -153,6 +155,7 @@ impl Default for OrchestratorConfig {
             llama_server_sha256: String::new(),
             engine_urls: std::collections::BTreeMap::new(),
             engine_pre_download: None,
+            auto_reuse_stopped_instance: true,
         }
     }
 }
@@ -171,6 +174,10 @@ impl std::fmt::Debug for OrchestratorConfig {
             .field("llama_server_sha256", &self.llama_server_sha256)
             .field("engine_urls", &self.engine_urls)
             .field("engine_pre_download", &self.engine_pre_download.is_some())
+            .field(
+                "auto_reuse_stopped_instance",
+                &self.auto_reuse_stopped_instance,
+            )
             .finish()
     }
 }

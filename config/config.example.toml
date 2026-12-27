@@ -40,6 +40,9 @@ max_fallbacks = 2
 #                           # 优先级 本配置 → 台账定钥 → 随机生成。
 #                           # 配了则所有部署共用一把，网关与上游天然一致；
 #                           # 不配则每次部署随机生成并持久化台账。
+# auto_reuse_stopped_instance = true   # 默认开启：普通 deploy 优先开机复用
+#                           # 满足显存/磁盘/黑名单/价格/镜像约束的已有停机实例，
+#                           # 跳过云 API 创建与 SSH 引导；设为 false 强制新建。
 
 # 引擎启动后等待 /health 就绪的超时（秒）
 launch_timeout_secs = 120

@@ -1267,30 +1267,6 @@ pub fn port_from_args(args: &[String]) -> u16 {
         .unwrap_or(8080)
 }
 
-/// P0-b ssh_known_hosts 自愈标记（2026-11-19）：StrictHostKeyChecking=yes
-/// 失败后置位——本进程后续连接降级 accept-new，备份钉扎文件后清空
-/// （下次引导重新 keyscan 钉扎）。用静态 AtomicBool（进程级一次即可）。
-pub(crate) fn hostkey_self_heal_pending(pinned: &std::path::Path) -> bool {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static HEALED: AtomicBool = AtomicBool::new(false);
-    if HEALED.load(Ordering::Relaxed) {
-        return true; // 已自愈：降级放行
-    }
-    HEALED.store(true, Ordering::Relaxed);
-    // 备份后清空（损坏/变更的钉扎文件失去参考价值）
-    let bak = pinned.with_extension("known_hosts.bak");
-    if let Ok(content) = std::fs::read(pinned) {
-        let _ = std::fs::write(&bak, content);
-        let _ = crate::fs::set_private_permissions(&bak);
-    }
-    let _ = std::fs::remove_file(pinned);
-    eprintln!(
-        "[ssh] ⚠ SSH host key 校验失败——钉扎文件已备份到 {} 并清空（实例重建或文件损坏），本连接降级放行，下次引导重新钉扎",
-        bak.display()
-    );
-    false
-}
-
 #[cfg(test)]
 #[path = "remote_d_tests.rs"]
 mod download_script_tests;

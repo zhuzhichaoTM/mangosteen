@@ -250,6 +250,19 @@ pub struct CloudConfig {
     /// 快照可由 `vllm_snapshot_save_script` 在已安装节点生成后上传托管。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vllm_venv_snapshot_base_url: Option<String>,
+    /// 自动优先复用已有停机实例（默认开启，部署提速 + 避免重复计费）。
+    ///
+    /// 普通 `deploy`（未显式指定 `--gpu-model` / `--reuse-instance`）时，
+    /// 若账户下已有满足当前部署约束（显存/内存/磁盘/价格上限/GPU 黑名单/
+    /// 镜像）的停机或运行实例，优先开机复用，跳过云 API 创建与 SSH 引导，
+    /// 盘上已有的引擎包、JIT 缓存、权重一并复用。查不到或列实例失败均
+    /// 自动回落新建，不引入新的失败模式。设为 `false` 可强制每次新建。
+    #[serde(default = "default_auto_reuse_stopped_instance")]
+    pub auto_reuse_stopped_instance: bool,
+}
+
+fn default_auto_reuse_stopped_instance() -> bool {
+    true
 }
 
 fn default_strata_install_url() -> String {
@@ -374,6 +387,7 @@ impl Default for CloudConfig {
             strata_install_url: default_strata_install_url(),
             strata_feed: String::new(),
             vllm_venv_snapshot_base_url: None,
+            auto_reuse_stopped_instance: default_auto_reuse_stopped_instance(),
         }
     }
 }
