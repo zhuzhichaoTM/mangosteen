@@ -32,8 +32,8 @@
 | # | model_id | 引擎 | 权重形态 | 默认上下文 | 资源预编码（显存/内存/磁盘） | 关键能力 | 来源 |
 |---|----------|------|----------|-----------|------------------------------|----------|------|
 | 1 | `qwen2.5-0.5b` | `llama_cpp` | 单 GGUF Q4_K_M | 262144（YaRN 32K→256K） | 6 / 8 / 4.36 GiB | f16 KV、FA、YaRN、jinja、前缀缓存复用 | 内置 |
-| 2 | `qwen3.8-27b` | `llama_cpp` | GGUF Q4_K_M + mmproj + 外置 MTP draft | 65536（native 131072） | 28 / 40 / 40 GiB | 多模态 + `draft-mtp` 投机解码、q8_0 KV | 内置 |
-| 3 | `qwen3.8-27b-uncensored` | `llama_cpp` | GGUF Q4_K_M（内嵌 MTP 头）+ mmproj | 65536（native 131072） | 28 / 40 / 40 GiB | 多模态 + 内嵌 MTP（无外置 draft） | 内置 |
+| 2 | `qwen3.8-27b` | `llama_cpp` | GGUF Q4_K_M + mmproj + 外置 MTP draft | 65536（native 131072） | 21 / 40 / 40 GiB | 多模态 + `draft-mtp` 投机解码、q8_0 KV | 内置 |
+| 3 | `qwen3.8-27b-uncensored` | `llama_cpp` | GGUF Q4_K_M（内嵌 MTP 头）+ mmproj | 65536（native 131072） | 20 / 40 / 40 GiB | 多模态 + 内嵌 MTP（无外置 draft） | 内置 |
 | 4 | `qwen3.6-35b-a3b` | `strata` | GGUF UD-Q4_K_XL + mmproj-F16 | 65536（档位 106K–131K） | 24 / 32 / 40 GiB | Strata 三级存储、`int8` KV、MTP、视觉 | 内置 |
 | 5 | `qwen3.8-flash-next-125b` | `strata` | GGUF IQ2_XS 双分片 + mmproj-BF16 | 65536（档位 98K–131K） | 24 / 64 / 80 GiB | 125B MoE 分层加载，分片必需 | 内置 |
 | 6 | `qwen4-35b-a3b` | `strata` | GGUF UD-Q4_K_XL 双分片 + mmproj-BF16（共享卷命中时只读软链零下载，否则 aria2c 预取） | 65536（档位 106K–131K） | 24 / 40 / 80 GiB | 共享卷零下载 / `.done` 标记 + Strata T2 预处理（EngineManaged） | 内置 |
@@ -120,7 +120,7 @@ llama.cpp 3 个靠 `jinja: on` + Qwen chat template 内建工具格式；Strata 
 - 参数：`context=65536`、`gpu_layers=99`、`parallel=1`、`batch=2048`、`ubatch=512`、`cache_k/v=q8_0`、`flash_attn=on`、`image_max_tokens=1024`、`mtmd_batch_max_tokens=512`、`cache_reuse=256`、`jinja=on`、`metrics=on`。
 - 投机解码：`speculative.type=draft-mtp`、`speculative.draft_model_path=MTP/mtp-Qwen3.8-27B-Q4_0.gguf`、`draft_gpu_layers=99`、`draft_n_max=2`、`draft_cache_k/v=q8_0`。
 - 多模态：`multimodal.mmproj=mmproj-BF16.gguf`。
-- `gpu_profiles`：`default / 32g / 48g / 80g / P40`（64K 红线后已移除 <64K 的 12g/24g 低显存档位，显存不足的卡由 `resource_vram_bytes=28 GiB` 在选卡阶段排除）；P40 用 `q4_0` KV + 关 FA + batch 512，context 恒为 65536。
+- `gpu_profiles`：`default / 24g / 32g / 48g / 80g / P40`（12g 档由 `resource_vram_bytes=21 GiB` 在选卡阶段排除；24g 档按 §5.12 真机实测恢复）；P40 用 `q4_0` KV + 关 FA + batch 512，context 恒为 65536。
 - 磁盘：`resource_disk_bytes=40 GiB`，归属 100G 盘档。
 - 部署示例：`mangosteen deploy qwen3.8-27b --gpu-model RTX3090 --watch`。
 
@@ -129,7 +129,7 @@ llama.cpp 3 个靠 `jinja: on` + Qwen chat template 内建工具格式；Strata 
 - 模板：`crates/models/src/qwen38_27b_uncensored.rs`，schema：`Qwen38Schema`（与 default 共用解析逻辑）。
 - 来源：`https://hf-mirror.com/JonathanColetti/Qwen3.8-27B-Uncensored-GGUF`；主文件 `Qwen3.8-27B-Uncensored-Q4_K_M.gguf` + 辅助 `mmproj-Qwen3.8-27B-Uncensored-F16.gguf`（2 个 SHA256 全登记）。
 - 与 default 的差异：**不使用外置草稿模型**，主权重自带 Qwen3.8 原生内嵌 MTP 头；仅声明 `speculative.type=draft-mtp`、`draft_n_max=2`，引擎据此发射 `--spec-type draft-mtp --spec-draft-n-max 2`，层数/KV 精度跟随主模型。
-- 其余参数与 `gpu_profiles` 同 default 表；资源预编码同为 28/40/40 GiB，归属 100G 盘档。
+- 其余参数与 `gpu_profiles` 同 default 表；资源预编码 20/40/40 GiB（无外置 draft，比 default 少 1 GiB），归属 100G 盘档。
 
 ### 2.4 `qwen3.6-35b-a3b`（Strata · 三级存储 MoE）
 
@@ -617,6 +617,25 @@ download_all_node_models（provision_download.rs）
 | **端到端墙钟（CLI 入口 → Ready）** | **151s（2m31s）** |
 
 会话质量评估 HTTP 200，重启网关后 `11516` `/v1/models` 与 `/v1/chat/completions` 均正常。结论：**真实复用路径稳定 <5 min（151s），且坏引擎包可自愈、无库存实例自动跳过**；全新冷创建节点在 5–6 min 量级，符合此前「不为此额外维护快照分发基建」的取舍。
+
+### 5.12 `qwen3.8-27b-uncensored` 显存门槛误判与真机口径校准（2026-12-27）
+
+**部署实测（V100S ¥1.340/h，cn-wlcb，全新冷创建）**：CLI 入口 → Ready **363s（6m03s）**，主流程 350.4s 超出 5 min。构成：实例创建+SSH 引导 221.2s（apt 17.4MB 19s + legacy 引擎包 61.7s + 一次 20s SSH 超时重试）、节点配置 71.3s（三层 `ldd` 校验触发 legacy 引擎包重下 65.7s，与引导阶段重复下载）、模型下载 1.9s（`/model` 共享卷零下载命中）、引擎拉起 38.0s、远端健康轮询 8s、隧道与会话验收 2.4s。与 §5.11 一致：全新冷创建稳定 5.5–6 min，复用停机实例 151s。
+
+**显存门槛误判诊断（用户指出「实际量化后只需 18G，为何写 28G」）**：
+
+| 口径 | 数值 | 来源与问题 |
+|---|---|---|
+| 模板 `resource_vram_bytes` | 28 GiB | `scheduler.rs:378` 选卡硬门槛；按 `model_params` 推得 f16 320 KiB/token → q8_0 170 KiB/token × 65536 = 10.6 GiB KV + 14.9 GiB 量化权重 + 余量。**权重量化已考虑**，但 KV 公式假设「64 层全层标准 GQA」，与 Qwen3.8 实际 KV 布局不符，严重高估 |
+| CLI 评估横幅 | 17.65 GiB | `assessment.context_len=8192` + `kv_cache=f16`，权重 14.90 GiB（Q4_K_M 16e9 B）+ 8K f16 KV 2.50 GiB，仅用于本地可行性展示 |
+| `[gpu-profile]` 判定 | 16.23 GiB | `provision_download.rs:933` 误用 `plan.assessment.context_len`（8192）+ q8_0 KV 1.33 GiB，而实际启动 `cloud_plan.engine.context_size=65536`——**上下文口径错配** |
+| **真机 `nvidia-smi`** | **19,152 MiB ≈ 18.7 GiB** | V100S 32G，`n_ctx_slot=65536`、`q8_0` KV、内嵌 MTP 头，空闲 13,339 MiB；反推实际 KV ≈ 3 GiB（约 48 KiB/token），仅为通用估算的 28% |
+
+**修复**：
+1. `qwen38_27b_uncensored.rs`：`resource_vram_bytes` 28 → **20 GiB**（实测 18.7 + 1.3 GiB 余量），`file_size_bytes` 16e9 → 实测 `16810714528`，注释改为真机口径；恢复 `24g` 档位（batch 1024 / q8_0 / FA on），`P40` 档保留 q4_0 KV 保守配置。
+2. `qwen38_27b_default.rs`：同架构含外置 MTP draft（1.28 GiB），门槛 28 → **21 GiB**，`file_size_bytes` → 实测 `16564259744`，同样恢复 `24g` 档位。
+3. `provision_download.rs`：`gpu-profile` 判定改用最终生效的 `cloud_plan.engine.context_size`（65536 或用户 `--context`），消除「8K 判定通过、64K 实际 OOM」风险。
+4. 收益：24 GiB 卡（P40 ¥0.380/h、3090 ¥1.130/h、4090 24G ¥2.250/h）不再被误排除；12 GiB 卡仍由 20 GiB 门槛挡住，64K 红线不破。
 
 ---
 

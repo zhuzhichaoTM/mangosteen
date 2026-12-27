@@ -23,22 +23,24 @@ jinja: on
 metrics: on
 # ---- GPU 自适应启动参数（gpu_profiles）----
 # 键：归一化 GPU 名（精确，优先）或显存档位 12g/24g/32g/48g/80g（向上取档）；default 兜底。
-# 值：空格分隔 key=value；未列字段沿用模板顶层值。与 default 同表（融合 MTP 头不占额外显存，
-# 16 GiB 权重 + q8_0 KV ≈ 170 KiB/token）：64K 需约 28 GiB，
-# 12g/24g 档位已移除并由 resource_vram_bytes 排除；32g 79872；48g+ native 满配；
-# P40 q4_0 KV + 关 FA + batch 512。
+# 值：空格分隔 key=value；未列字段沿用模板顶层值。与 default 同表（融合 MTP 头不占额外显存）。
+# 真机口径（V100S，n_ctx_slot=65536，q8_0 KV）：nvidia-smi 实测 19,152 MiB ≈ 18.7 GiB；
+# 通用估算器按「全层标准 GQA」公式高估 Qwen3.8 的 KV（估 10.6 GiB、实测约 3 GiB），
+# 因此选卡门槛以实测为准，24g 档位恢复；12g 档仍由 resource_vram_bytes 排除；
+# 32g 79872；48g+ native 满配；P40 q4_0 KV + 关 FA + batch 512。
 gpu_profiles:
   default: parallel=1 batch=2048 ubatch=512 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
+  24g: parallel=1 batch=1024 ubatch=512 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
   32g: parallel=1 batch=2048 ubatch=512 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
   48g: parallel=1 batch=2048 ubatch=512 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
   80g: parallel=2 batch=4096 ubatch=1024 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
   P40: parallel=1 batch=512 ubatch=128 cache_k=q4_0 cache_v=q4_0 flash_attn=off gpu_layers=99
-# ---- 节点选择所需资源信息（通用推理预估，不绑定具体推理引擎）----
-# 全量显存驻留：27B Q4_K_M 权重约 16 GiB + KV Cache(q8_0, 65536 ctx) 约 10 GiB；
-# 显存必须 ≥24 GiB，推荐 28 GiB 以上；内存 40 GiB 覆盖权重 mmap + 主机侧 KV。
-# 磁盘：27B Q4_K_M 权重 ~18GB + llama.cpp 引擎与缓存，按 40 GiB 申报；
-# 100G 盘扣 50G 系统/引擎依赖后模型可用 50G，归属 100G 盘档（无需扩容付费）。
-resource_vram_bytes: 30064771072
+# ---- 节点选择所需资源信息（真机实测 + 安全余量）----
+# Q4_K_M 主权重 16,810,714,528 B ≈ 15.66 GiB（已量化，非 FP16 的 54 GiB）；
+# 64K + q8_0 KV 真机实测总占用 19,152 MiB ≈ 18.7 GiB，按 20 GiB 申报留 ~1.3 GiB 余量，
+# 24 GiB 卡（P40 / 3090 / 4090 24G）可承载，12 GiB 卡由本门槛排除。
+# 内存 40 GiB 覆盖权重 mmap + 主机侧 KV；磁盘 40 GiB（100G 盘档无需扩容付费）。
+resource_vram_bytes: 21474836480
 resource_memory_bytes: 42949672960
 resource_disk_bytes: 42949672960
 # 注：模板解析器只认十进制字面量（get_u64 → parse::<u64>），不能写 `28 << 30`。
@@ -57,7 +59,7 @@ model_params:
   embedding_dim: 5120
   vocab_size: 151666
   native_context: 131072
-  file_size_bytes: 16000000000
+  file_size_bytes: 16810714528
 # 注：本模板**不使用外置草稿模型**。
 # 主权重 GGUF 自带 Qwen3.8 原生内嵌 MTP 头，只传 --spec-type draft-mtp
 # 即可获得投机解码加速，无需任何额外文件。

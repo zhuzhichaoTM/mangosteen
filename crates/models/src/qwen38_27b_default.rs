@@ -24,12 +24,15 @@ jinja: on
 metrics: on
 # ---- GPU 自适应启动参数（gpu_profiles）----
 # 键：归一化 GPU 名（精确，优先）或显存档位 12g/24g/32g/48g/80g（向上取档）；default 兜底。
-# 值：空格分隔 key=value；未列字段沿用模板顶层值。llama.cpp 全量权重 16 GiB 驻显存，
-# KV q8_0 ≈ 170 KiB/token：64K 需约 11.3 GiB KV + 16 GiB 权重 ≈ 28 GiB。
-# 64K 上下文红线：12g（8192）/24g（32768）档位已移除并由 resource_vram_bytes 排除。
-# 32g 79872；48g+ native 满配；P40（Pascal）q4_0 KV + 关 FA + batch 512。
+# 值：空格分隔 key=value；未列字段沿用模板顶层值。
+# 真机口径（同架构 Qwen3.8-27B，V100S 64K + q8_0 KV 实测 19,152 MiB ≈ 18.7 GiB）：
+# 通用估算器按「全层标准 GQA」高估 KV（估 10.6 GiB、实测约 3 GiB），
+# 本模板另有外置 MTP draft（1.28 GiB），按 21 GiB 申报；24g 档位恢复，
+# 12g 档由 resource_vram_bytes 排除；32g 79872；48g+ native 满配；
+# P40（Pascal）q4_0 KV + 关 FA + batch 512。
 gpu_profiles:
   default: parallel=1 batch=2048 ubatch=512 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
+  24g: parallel=1 batch=1024 ubatch=512 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
   32g: parallel=1 batch=2048 ubatch=512 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
   48g: parallel=1 batch=2048 ubatch=512 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
   80g: parallel=2 batch=4096 ubatch=1024 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
@@ -53,13 +56,13 @@ model_params:
   embedding_dim: 5120
   vocab_size: 151666
   native_context: 131072
-  file_size_bytes: 16000000000
-# ---- 节点选择所需资源信息（通用推理预估，不绑定具体推理引擎）----
-# 全量显存驻留：27B Q4_K_M 权重约 16 GiB + KV Cache(q8_0, 65536 ctx) 约 10 GiB；
-# 显存必须 ≥24 GiB，推荐 28 GiB 以上；内存 40 GiB 覆盖权重 mmap + 主机侧 KV。
-# 磁盘：27B Q4_K_M 权重 ~18GB + llama.cpp 引擎与缓存，按 40 GiB 申报；
-# 100G 盘扣 50G 系统/引擎依赖后模型可用 50G，归属 100G 盘档（无需扩容付费）。
-resource_vram_bytes: 30064771072
+  file_size_bytes: 16564259744
+# ---- 节点选择所需资源信息（真机实测 + 安全余量）----
+# Q4_K_M 主权重 16,564,259,744 B ≈ 15.42 GiB（已量化，非 FP16 的 54 GiB）；
+# 同架构 64K + q8_0 KV 真机实测总占用 ≈ 18.7 GiB，加外置 MTP draft 1.28 GiB ≈ 20 GiB，
+# 按 21 GiB 申报留余量；24 GiB 卡（P40 / 3090 / 4090 24G）可承载，12 GiB 卡排除。
+# 内存 40 GiB 覆盖权重 mmap + 主机侧 KV；磁盘 40 GiB（100G 盘档无需扩容付费）。
+resource_vram_bytes: 22549329920
 resource_memory_bytes: 42949672960
 resource_disk_bytes: 42949672960
 "#;

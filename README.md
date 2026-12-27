@@ -135,8 +135,8 @@ mangosteen ui --no-open  # 只起服务（SSH / 无桌面环境）
 |---|---|---|---|---|---|---|
 | `qwen3-0.6b-vllm-smoke` | vLLM | 65536（YaRN 32K→64K） | 12 / 4 / 4 GiB | 100G | 64K 冒烟、Agent 工具调用、WorkBuddy / Claude | ✅ 已验证 |
 | `qwen2.5-0.5b` | llama.cpp | 262144（YaRN 32K→256K） | 6 / 8 / 4.36 GiB | 100G | f16 KV、jinja、工具调用 | ✅ 已验证 |
-| `qwen3.8-27b` | llama.cpp | 65536 | 28 / 40 / 40 GiB | 100G | 多模态、外置 MTP 投机解码、工具调用 | ✅ 已验证 |
-| `qwen3.8-27b-uncensored` | llama.cpp | 65536 | 28 / 40 / 40 GiB | 100G | 多模态、内嵌 MTP 头、工具调用 | ✅ 已验证 |
+| `qwen3.8-27b` | llama.cpp | 65536 | 21 / 40 / 40 GiB | 100G | 多模态、外置 MTP 投机解码、工具调用 | ✅ 已验证 |
+| `qwen3.8-27b-uncensored` | llama.cpp | 65536 | 20 / 40 / 40 GiB | 100G | 多模态、内嵌 MTP 头、工具调用 | ✅ 已验证 |
 | `qwen3.6-35b-a3b` | Strata | 65536 → 262144 | 24 / 32 / 40 GiB | 100G | 35B MoE 分层加载、视觉、工具调用 | ✅ 已验证 |
 | `qwen4-35b-a3b` | Strata | 65536 → 262144 | 24 / 40 / 80 GiB | 139G | 35B MoE、aria2c 多连接预取 + `.done` 标记跳过 Strata 单连接下载、T2 预处理、工具调用 | ✅ 已验证 |
 | `qwen3.8-flash-next-125b` | Strata | 65536 | 24 / 64 / 80 GiB | 139G | 125B MoE 双分片、视觉、工具调用 | ✅ 已验证 |

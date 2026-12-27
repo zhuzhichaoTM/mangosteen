@@ -929,10 +929,18 @@ impl Orchestrator {
                 match mangosteen_models::resolve(&model_name, &text) {
                     Ok(default_spec) => {
                         // 默认配置显存需求（显存口径：权重 + KV）。
-                        // context 用 plan.assessment.context_len（已含用户 --context 优先）。
+                        // context 必须用最终生效的 cloud_plan.engine.context_size
+                        // （模板默认 ≥65536 或用户 --context 优先），不能用
+                        // plan.assessment.context_len（CLI 评估横幅默认 8192，
+                        // 仅用于本地可行性展示）——否则 8K 判定通过、64K 实际 OOM。
+                        let effective_ctx = if cloud_plan.engine.context_size > 0 {
+                            cloud_plan.engine.context_size
+                        } else {
+                            plan.assessment.context_len
+                        };
                         let default_vram = self.assessor.gpu_vram_requirement(
                             &plan.model,
-                            plan.assessment.context_len,
+                            effective_ctx,
                             crate::template_plan::parse_kv_cache(&default_spec.cache_k),
                             default_spec.batch,
                         );

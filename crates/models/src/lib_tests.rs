@@ -701,10 +701,12 @@ fn builtin_qwen38_27b_profiles_end_to_end() {
     let gib = 1024 * 1024 * 1024;
     for model in ["qwen3.8-27b", "qwen3.8-27b-uncensored"] {
         let text = builtin_default_template(model).unwrap();
-        // 64K 红线下 12g/24g 降档已移除，12G 卡由 resource_vram_bytes 排除；
-        // 24G 卡命中 default（全量卸载 + 默认 batch/ubatch）。
+        // 真机实测 64K + q8_0 KV 仅占 18.7 GiB，24g 档恢复（batch 1024 留余量），
+        // 12G 卡由 resource_vram_bytes（20/21 GiB）排除；P40 仍用 q4_0 + 关 FA。
+        let vram_req = resolve(model, text).unwrap().resource_vram_bytes.unwrap();
+        assert!(vram_req > 12 * gib && vram_req < 24 * gib, "model={model}");
         let cases: &[Case] = &[
-            ("RTX 4090", 24 * gib, 65536, 99, 2048, 512, "q8_0", true, 1),
+            ("RTX 4090", 24 * gib, 65536, 99, 1024, 512, "q8_0", true, 1),
             ("P40", 24 * gib, 65536, 99, 512, 128, "q4_0", false, 1),
             (
                 "RTX 4090-48G",
