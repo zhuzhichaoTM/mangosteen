@@ -43,20 +43,22 @@ jobs:
       - name: Clippy
         run: |
           set +e
-          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee /tmp/cargo-clippy.log
-          status=${pipestatus[1]}
+          cargo clippy --workspace --all-targets -- -D warnings > /tmp/cargo-clippy.log 2>&1
+          status=$?
+          cat /tmp/cargo-clippy.log
           if [ "$status" -ne 0 ]; then
-            grep -E '^error:|^warning:|^ *-->|^help:' /tmp/cargo-clippy.log | head -40 | sed 's/^/::error::/' || true
+            sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' /tmp/cargo-clippy.log | grep -E 'error|warning:|-->|help:' | head -40 | sed 's/^/::error::/' || true
           fi
           exit "$status"
 
       - name: 全量测试（含端到端与架构约束）
         run: |
           set +e
-          cargo test --workspace --verbose 2>&1 | tee /tmp/cargo-test.log
-          status=${pipestatus[1]}
+          cargo test --workspace --verbose > /tmp/cargo-test.log 2>&1
+          status=$?
+          cat /tmp/cargo-test.log
           if [ "$status" -ne 0 ]; then
-            grep -E '^---- |^thread .* panicked|^error:|^failures:' /tmp/cargo-test.log | head -30 | sed 's/^/::error::/' || true
+            sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' /tmp/cargo-test.log | grep -E '^---- |^thread .* panicked|^error:|^failures:' | head -30 | sed 's/^/::error::/' || true
           fi
           exit "$status"
 
