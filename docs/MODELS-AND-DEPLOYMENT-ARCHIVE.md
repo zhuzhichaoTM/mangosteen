@@ -454,6 +454,7 @@ download_all_node_models（provision_download.rs）
 ## 六、安全与资源约束
 
 - **单实例红线**：同一时刻只允许 1 台 GPU 实例运行；压测选型 <1 元/小时，优先最低价有货规格。
+- **收尾口径（用户强制，2026-12-27）**：部署/验证完成后**只关闭 GPU 节点**（`mangosteen stop --all`，停止计费但保留实例与磁盘以便复用与热启动），**不销毁实例**；仅当用户明确要求「销毁」时才执行 `cloud instances destroy`。
 - **网络暴露**：`cloud.bind_host` 默认 `127.0.0.1`，引擎只监听回环，外部访问一律经 SSH 隧道；非回环配置会打 `[safety-warn]`。
 - **密钥不落 argv / 不回显**：任务级 API Key 经 600 文件（`--api-key-file` / `VLLM_API_KEY` env）或 `--api-key-env` 注入；所有探测 curl 统一使用 `platform::curl` 前缀（`--max-redirs 0` 防 Bearer 随 30x 泄露、绕代理、超时）；`cloud key` 只写本机配置，`config show` 脱敏。
 - **节点加固**：远端节点部署后 root 密码/密钥 SSH 登录即禁；下载与安装全部在 `deploy` 账号下通过 `su` 提权完成；加固放在部署成功后执行，保留排障窗口。
