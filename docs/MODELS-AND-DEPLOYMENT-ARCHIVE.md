@@ -639,6 +639,21 @@ download_all_node_models（provision_download.rs）
 
 **修复后复用复验（同一 V100S `uhost-1zei1lcmbihl` 关机保留后重新部署）**：CLI 入口 → Ready **256s（4m16s）< 5 min**。构成：实例开机+SSH 92.4s、节点配置 71.4s（legacy 引擎包重下 65.8s）、共享卷零下载 0.6s、引擎拉起 35.9s、健康轮询+隧道+验收 55.7s。选卡约束已变为 `显存≥20.0GiB`，`[gpu-profile]` 按真实生效 `65536` 上下文判定（26.28 GiB ≤ 32.00 GiB），真机 `nvidia-smi` 仍稳定 19,156 MiB；网关 `/v1/models` 与 `/v1/chat/completions` 均 HTTP 200。提交 `3d475a8`。
 
+### 5.13 `--reuse-instance` 指定实例复用复验（2026-12-27）
+
+**背景**：库存恢复前一次自动复用启动停机 `uhost-1zei1lcmbihl` 撞 `226604`、回落新建 4090 撞 `520 Lack of balance`（账户余额）；随后一次中断的部署实际在后台新建了 `uhost-1zejc5u4zt11` 并卡在 SSH 连接超时（该实例最终不在账号内）。改用 `deploy qwen3.8-27b-uncensored --reuse-instance uhost-1zei1lcmbihl --reuse-provider compshare --watch` 严格挂载指定实例，不再新建。
+
+| 阶段 | 耗时 |
+|---|---:|
+| 实例创建(等待 Running+SSH 确认)（running 实例幂等挂载，密钥快速命中） | 9.9s |
+| 节点配置（依赖已存在；llama.cpp 引擎三层 `ldd` 校验 + legacy 包重下） | 72.8s |
+| 模型下载（`/model` 共享卷零下载） | 1.9s |
+| 启动模型（拉引擎+健康检查）/ 拉起 llama.cpp 进程 | 2.0s + 36.0s |
+| 重建隧道 / 健康检查 / 隧道复核 | 0.9s |
+| **端到端墙钟（CLI 入口 → Ready）** | **142s（2m22s）< 5 min** |
+
+`[gpu-profile]` 按 65536 上下文判定 26.28 GiB ≤ 32.00 GiB；真机 `nvidia-smi` 占用 19,156 MiB（18.7 GiB）。部署末尾提示网关隧道恢复失败，执行 `mangosteen ui restart` 后 `/v1/models` 与 `/v1/chat/completions` 均 HTTP 200（会话质量评估已 HTTP 200）。按约定 `stop --all --yes` 关机保留 `uhost-1zei1lcmbihl`，未销毁。
+
 ---
 
 ## 六、安全与资源约束
