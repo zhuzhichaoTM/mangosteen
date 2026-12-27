@@ -41,7 +41,14 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          set +e
+          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee /tmp/cargo-clippy.log
+          status=${pipestatus[1]}
+          if [ "$status" -ne 0 ]; then
+            grep -E '^error:|^warning:|^ *-->|^help:' /tmp/cargo-clippy.log | head -40 | sed 's/^/::error::/' || true
+          fi
+          exit "$status"
 
       - name: 全量测试（含端到端与架构约束）
         run: |
