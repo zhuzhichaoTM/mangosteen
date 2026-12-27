@@ -1014,10 +1014,7 @@ pub fn ensure_node_download_dependencies(target: &SshTarget) -> MnResult<String>
     );
 
     match ssh_exec_with_sudo(target, &install_script, 600) {
-        Ok(out) => {
-            eprintln!("[node-config] 远端下载依赖已就绪：{}", out.trim());
-            Ok(out.trim().to_string())
-        }
+        Ok(out) => Ok(out.trim().to_string()),
         Err(e) => {
             // su 提权失败：依赖缺失会导致后续模型下载静默退化为 curl
             // 单连接（大模型可能超时判死），必须阻断部署而非继续。

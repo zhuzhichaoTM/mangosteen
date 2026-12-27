@@ -759,6 +759,16 @@ impl Orchestrator {
             // 远端 GPU 型号与显存已由 apply_selection（上方）回填进 plan.cloud，
             // 供节点选择与 UI 读取，此处不再单独上报重复 Done。
         }
+        // 引擎包选择依赖真实 GPU 型号（P40/V100S 等老卡回落旧版 CUDA 包）。
+        // `cloud_plan` 是选点前的深拷贝，上面只回填了 `plan.cloud`，
+        // 必须同步回填，否则老卡会误下 CUDA 13.2 包导致 libcudart.so.13 缺失。
+        Scheduler::apply_selection(
+            &mut cloud_plan,
+            &instance.provider,
+            &instance.id,
+            &instance.spec.gpu.model,
+            instance.spec.gpu.vram_bytes,
+        );
         plan.origin = ComputeOrigin::Cloud {
             provider: instance.provider.clone(),
             instance_id: instance.id,

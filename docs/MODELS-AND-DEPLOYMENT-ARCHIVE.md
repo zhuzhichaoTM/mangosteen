@@ -589,6 +589,35 @@ download_all_node_models（provision_download.rs）
 **配置开关**：`[cloud] auto_reuse_stopped_instance = false` 可关闭自动复用，强制每次新建；
 `mangosteen config reset-host-keys` 保留手动全量重置能力（用户主动清空时不受精准自愈影响）。
 
+### 5.11 最便宜节点（P40 ¥0.380/h）冷部署验证与自动复用加固（2026-12-27）
+
+用户要求「选当前最便宜 GPU 节点重新部署 `qwen2.5-0.5b`，验证优化时间 <5 min」。厂商库存在此期间变化：3080TI 存量停机实例开机返回 `226604 无库存`，新创建最便宜规格由 V100S ¥1.340/h 变为 **P40 ¥0.380/h**。
+
+**全新节点实测（P40 ¥0.380/h）**：两轮均成功，但端到端 **328s（5m28s）** 与 **357s（5m57s）**，略超 5 min。耗时构成：实例创建+SSH 引导 220–233s（含 deploy 引导、apt 17.4MB、引擎包下载 67–68s、TLS 证书、host key 钉扎）、节点配置 3–4s、模型下载 47–63s、引擎加载 37s、健康检查 0.2s。与 §5.10 结论一致：全新节点受厂商引导与冷装制约，±30s 波动下不宜为硬压 20–50s 堆分发基建；真实路径应优先复用停机实例。
+
+**本轮真机暴露并修复的 5 处可靠性/策略问题**：
+
+| 问题 | 位置 | 修复 |
+|---|---|---|
+| 自动复用命中停机实例但开机撞 `226604` 时直接终止部署，跳过其它更便宜的兼容实例 | `orchestrator_lifecycle.rs` | 单个 `'reuse` 标签循环按候选逐个尝试；`226604` 仅 `continue`，账户类错误仍快速失败，全部失败才回落新建 |
+| 停机实例 `price=None` 导致排序按实例 ID 而非开机后单价，¥0.700/h 的 3080TI 抢在 ¥0.380/h 的 P40 前 | `orchestrator_impl.rs`、`orchestrator_lifecycle.rs` | 用本次 `pick` 的规格报价按归一化 GPU 型号推断开机单价排序；`pick_result` 缓存复用，回落新建不重复查云 API |
+| `cloud_plan` 是选点前的深拷贝，真实 GPU 型号只回填了 `plan.cloud`，导致引擎包选择误判为默认 CUDA 13.2 包 | `provision_download.rs` | 同步 `Scheduler::apply_selection(&mut cloud_plan, ...)`；P40/V100S 老卡回落 `LLAMA_SERVER_URL_LEGACY_GPU` |
+| `llama-server` 三层幂等探测仅查 `-x` / `.so` 存在，且 `ldd` 遇 `not found` 退出码仍为 0；V100S 上 11-28 混装残留的 `libllama-server-impl.so` 缺 `libcudart.so.13`，一直复用坏二进制且无法自愈 | `llama_cpp.rs`（`download_engine`、`ensure_llama_server_from_archive`、`ensure_llama_server`） | 三层统一改为 `! ldd <bin> 2>&1 \| grep -q 'not found'`，检出传递依赖缺失即重下兼容包并 SHA256 校验 |
+| 依赖安装日志重复打印两行 | `remote_download.rs` | 去掉 `ensure_node_download_dependencies` 内重复 `eprintln`，保留调用方单行输出 |
+
+**最终真机 A/B（V100S ¥1.340/h，自动复用按开机价尝试 2 台 P40 + 3080TI 均 226604 后命中 V100S）**：
+
+| 阶段 | 耗时 |
+|---|---:|
+| 实例创建（自动复用 + 快速幂等密钥探测） | 19.4s |
+| 节点配置（三层依赖校验触发重下 legacy 引擎包 62.4s） | 68.6s |
+| 模型下载（本地权重缓存命中） | 8.7s |
+| 拉起 llama.cpp 进程（256K YaRN KV 初始化） | 36.8s |
+| 重建隧道 / 健康检查就绪 / 隧道复核 | 0.9s |
+| **端到端墙钟（CLI 入口 → Ready）** | **151s（2m31s）** |
+
+会话质量评估 HTTP 200，重启网关后 `11516` `/v1/models` 与 `/v1/chat/completions` 均正常。结论：**真实复用路径稳定 <5 min（151s），且坏引擎包可自愈、无库存实例自动跳过**；全新冷创建节点在 5–6 min 量级，符合此前「不为此额外维护快照分发基建」的取舍。
+
 ---
 
 ## 六、安全与资源约束

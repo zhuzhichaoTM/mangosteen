@@ -141,21 +141,47 @@ impl CloudOrchestrator {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        // 规格报价表：停机实例 price=None，用当前同型号最低价排序，
+        // 保证「最便宜」按开机后计费而非停机时的 ¥0.000/h 判定。
+        // 同时缓存 pick 结果，回落新建时直接复用，不重复查云 API。
+        let pick_result = self.pick(constraints).ok();
+        let price_by_gpu = pick_result
+            .as_ref()
+            .map(|(best, ranked, all)| {
+                let mut m = std::collections::BTreeMap::new();
+                for (_, spec) in all.iter() {
+                    let key = mangosteen_core::policy::normalize_gpu_model(&spec.spec.gpu.model);
+                    let entry = m.entry(key).or_insert(f64::MAX);
+                    if spec.price.per_hour_cny > 0.0 && spec.price.per_hour_cny < *entry {
+                        *entry = spec.price.per_hour_cny;
+                    }
+                }
+                for sc in ranked.iter().chain(std::iter::once(best)) {
+                    let key = mangosteen_core::policy::normalize_gpu_model(&sc.gpu_model);
+                    let entry = m.entry(key).or_insert(f64::MAX);
+                    if sc.price_per_hour > 0.0 && sc.price_per_hour < *entry {
+                        *entry = sc.price_per_hour;
+                    }
+                }
+                m
+            })
+            .unwrap_or_default();
         let auto_reuse = if self.config.auto_reuse_stopped_instance && explicit_gpu.is_none() {
-            match self.find_cheapest_reusable_instance(
+            match self.find_reusable_instances_by_price(
                 constraints,
                 plan.requested_image_id.as_deref(),
+                &price_by_gpu,
             ) {
                 Ok(found) => found,
                 Err(e) => {
                     eprintln!("[cloud] ⚠ 自动复用实例查询失败，回落新建：{e}");
-                    None
+                    Vec::new()
                 }
             }
         } else {
-            None
+            Vec::new()
         };
-        if let Some((provider, instance)) = &auto_reuse {
+        for (provider, instance) in &auto_reuse {
             eprintln!(
                 "[cloud] ✓ provision_resources 自动复用兼容实例 {} · {}（状态 {}，{} · ¥{:.3}/h）",
                 provider,
@@ -166,19 +192,31 @@ impl CloudOrchestrator {
                     .price
                     .as_ref()
                     .map(|p| p.per_hour_cny)
+                    .or_else(|| {
+                        let key = mangosteen_core::policy::normalize_gpu_model(&instance.spec.gpu.model);
+                        price_by_gpu
+                            .iter()
+                            .find(|(gpu, _)| {
+                                let g = mangosteen_core::policy::normalize_gpu_model(gpu);
+                                g.contains(&key) || key.contains(&g)
+                            })
+                            .map(|(_, p)| *p)
+                    })
                     .unwrap_or(0.0)
             );
         }
-        let auto_reused = auto_reuse.is_some();
-        let reusable = if let Some(found) = auto_reuse {
-            Some(found)
+        let auto_reused = !auto_reuse.is_empty();
+        let reusable_candidates: Vec<(String, Instance)> = if !auto_reuse.is_empty() {
+            auto_reuse
         } else if let Some(requested_gpu) = requested_gpu_owned.as_deref().filter(|s| !s.is_empty())
         {
             self.find_reusable_instance(requested_gpu, plan.requested_image_id.as_deref())?
+                .into_iter()
+                .collect()
         } else {
-            None
+            Vec::new()
         };
-        if let Some((provider, mut instance)) = reusable {
+        'reuse: for (provider, mut instance) in reusable_candidates {
             if !auto_reused {
                 eprintln!(
                     "[cloud] ✓ provision_resources 复用 GPU 型号匹配实例 {} · {}（状态 {}）",
@@ -218,9 +256,21 @@ impl CloudOrchestrator {
                         eprintln!("[cloud] ✓ 实例 {} 启动指令已发送", instance.id);
                     }
                     Err(e) => {
-                        // 账户类/库存类错误快速失败（同 reuse 分支）：
-                        // 重试 600s 必然再失败，立即报真实原因。
+                        // 账户类错误快速失败（同 reuse 分支）：重试 600s 必然再失败。
+                        // 库存类错误（226604）在自动复用场景不终止部署：存量停机
+                        // 实例可能已无库存可开机（实测 uhost-1ze11p7puexv），此时
+                        // 应回落新建流程选当前有库存的最便宜规格；显式
+                        // --reuse-instance 仍按用户意图快速失败。
                         if let MnError::Provider { code, .. } = &e {
+                            if auto_reused
+                                && vendor_code_is(code, &[vendor_codes::RESOURCE_NOT_ENOUGH])
+                            {
+                                eprintln!(
+                                    "[cloud] ⚠ 自动复用实例 {} 无库存可开机（{}），回落新建最便宜可用规格",
+                                    instance.id, code
+                                );
+                                continue 'reuse;
+                            }
                             let non_retryable = vendor_code_is(
                                 code,
                                 &[
@@ -314,7 +364,10 @@ impl CloudOrchestrator {
             );
         }
 
-        let (_best, ranked, all) = self.pick(constraints)?;
+        let (_best, ranked, all) = match pick_result {
+            Some(r) => r,
+            None => self.pick(constraints)?,
+        };
         // 用户点名了 GPU 型号，但该型号全部规格都被上下文资源门槛拒绝时，
         // 主动报错返回，不进入创建流程；报错里给出具体缺口与可重新选择的最小规格。
         reject_incompatible_gpu(

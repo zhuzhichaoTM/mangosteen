@@ -838,11 +838,18 @@ impl CloudOrchestrator {
     /// `SelectionConstraints`（已含 64K 上下文推导出的显存下限、GPU 黑名单、
     /// 模板磁盘档位、价格上限）作为兼容性准绳，避免「为省时间复用了跑不动
     /// 的旧卡」。价格未知的实例排在已知价格之后，仅作兜底。
-    fn find_cheapest_reusable_instance(
+    /// 返回全部兼容的存量实例，按「开机后每小时单价」升序排列。
+    ///
+    /// 停机实例 `price` 为 None（不计费），排序时用当前规格报价表按 GPU 型号
+    /// 推断开机单价，避免把 ¥0.700/h 的 3080TI 排在 ¥0.380/h 的 P40 前面。
+    /// 多候选供调用方逐个尝试：若最便宜实例因厂商库存（226604）无法开机，
+    /// 继续尝试下一台，而不是直接新建更贵的机器。
+    fn find_reusable_instances_by_price(
         &self,
         constraints: &SelectionConstraints,
         requested_image: Option<&str>,
-    ) -> MnResult<Option<(String, Instance)>> {
+        price_by_gpu: &std::collections::BTreeMap<String, f64>,
+    ) -> MnResult<Vec<(String, Instance)>> {
         let want_image = requested_image
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -867,15 +874,30 @@ impl CloudOrchestrator {
                     .collect::<Vec<_>>()
             })
             .collect();
-        // 按每小时单价升序；无报价的排最后（仍可用，但不应抢在有报价的前面）
+        let effective_price = |item: &(String, Instance)| -> Option<f64> {
+            item.1
+                .price
+                .as_ref()
+                .map(|p| p.per_hour_cny)
+                .or_else(|| {
+                    let key = mangosteen_core::policy::normalize_gpu_model(&item.1.spec.gpu.model);
+                    price_by_gpu
+                        .iter()
+                        .find(|(gpu, _)| {
+                            let g = mangosteen_core::policy::normalize_gpu_model(gpu);
+                            g.contains(&key) || key.contains(&g)
+                        })
+                        .map(|(_, p)| *p)
+                })
+        };
+        // 按开机后每小时单价升序；无报价的排最后（仍可用，但不应抢在有报价的前面）
         candidates.sort_by(|a, b| {
-            let pa = a.1.price.as_ref().map(|p| p.per_hour_cny);
-            let pb = b.1.price.as_ref().map(|p| p.per_hour_cny);
-            pa.partial_cmp(&pb)
+            effective_price(a)
+                .partial_cmp(&effective_price(b))
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.1.id.cmp(&b.1.id))
         });
-        Ok(candidates.into_iter().next())
+        Ok(candidates)
     }
 
     /// 列取全部服务商实例并对限流做退避重试；全失败则报错终止。

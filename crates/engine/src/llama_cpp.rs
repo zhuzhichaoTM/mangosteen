@@ -418,7 +418,11 @@ pub fn ensure_llama_server_from_archive(
     let installed = format!("{workdir}/bin/llama-server");
     let probe = remote::ssh_exec(
         target,
-        &format!("if command -v llama-server >/dev/null 2>&1; then command -v llama-server; elif [ -x {installed} ] && [ -f {workdir}/bin/libllama-server-impl.so ]; then echo {installed}; fi"),
+        &format!(
+            "if command -v llama-server >/dev/null 2>&1; then command -v llama-server; \
+             elif [ -x {installed} ] && [ -f {workdir}/bin/libllama-server-impl.so ] \
+             && ! ldd {installed} 2>&1 | grep -q 'not found'; then echo {installed}; fi"
+        ),
         60,
     )?;
     if !probe.trim().is_empty() {
@@ -441,7 +445,8 @@ pub fn ensure_llama_server(
         target,
         &format!(
             "if command -v llama-server >/dev/null 2>&1; then command -v llama-server; \
-             elif [ -x {installed} ]; then echo {installed}; fi"
+             elif [ -x {installed} ] && ! ldd {installed} 2>&1 | grep -q 'not found'; \
+             then echo {installed}; fi"
         ),
         60,
     )?;
@@ -1394,11 +1399,16 @@ impl EnginePlugin for LlamaCppEngine {
             false => (url, sha256),
         };
         let download_url = download_url.filter(|u| !u.trim().is_empty());
-        // 已存在且可执行 → 直接复用（幂等）
+        // 已存在、可执行且传递依赖全部可解析 → 直接复用（幂等）。
+        // 注意：`ldd` 遇到 "not found" 时退出码仍为 0，必须检查输出；
+        // 实测 V100S 上 11-28 混装残留的 libllama-server-impl.so 缺
+        // libcudart.so.13，仅靠 `ldd >/dev/null` 会一直复用坏二进制。
         let bin = format!("{}/bin/llama-server", workdir.trim_end_matches('/'));
         let probe = remote::ssh_exec(
             target,
-            &format!("if [ -x {bin} ]; then echo ok; else echo missing; fi"),
+            &format!(
+                "if [ -x {bin} ] && ! ldd {bin} 2>&1 | grep -q 'not found'; then echo ok; else echo missing; fi"
+            ),
             60,
         )?;
         if probe.trim() == "ok" {
