@@ -183,9 +183,9 @@ impl Orchestrator {
                     })
                     .unwrap_or(24 * 1024 * 1024 * 1024);
                 // 实际是否启用 HTTPS：云端计划标记 tls 且引擎插件判定证书就绪。
-                let tls_on = ssh_target
+                let tls_on = plugin
                     .as_ref()
-                    .and_then(|t| plugin.as_ref().map(|p| (p, t)))
+                    .zip(ssh_target.as_ref())
                     .map(|(p, t)| {
                         let ready = p.tls_ready(t, &workdir);
                         p.tls_enabled(cloud_plan.tls && ready)

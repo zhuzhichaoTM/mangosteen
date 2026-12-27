@@ -250,10 +250,7 @@ pub fn parse_http_response(raw: &[u8]) -> MnResult<(u16, String)> {
 pub(crate) fn decode_chunked(input: &str) -> String {
     let mut out = String::new();
     let mut rest = input;
-    loop {
-        let Some((size_line, after)) = rest.split_once("\r\n") else {
-            break;
-        };
+    while let Some((size_line, after)) = rest.split_once("\r\n") {
         let size = usize::from_str_radix(size_line.trim().split(';').next().unwrap_or("0"), 16)
             .unwrap_or(0);
         if size == 0 {

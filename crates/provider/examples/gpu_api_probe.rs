@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     println!("=== 凭证 ===");
-    println!("公钥 : {}***", &masked(&client));
+    println!("公钥 : {}***", masked(&client));
     println!("范围 : {}/{}", cfg.region, cfg.zone);
     println!();
 

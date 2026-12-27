@@ -334,11 +334,13 @@ fn count_params(param_section: &str) -> usize {
             '}' => {
                 brace_depth = brace_depth.saturating_sub(1);
             }
-            ',' => {
-                // 只有在顶层（所有嵌套都为0）的逗号才分隔参数
-                if angle_depth == 0 && paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
-                    count += 1;
-                }
+            // 只有在顶层（所有嵌套都为0）的逗号才分隔参数
+            ',' if angle_depth == 0
+                && paren_depth == 0
+                && bracket_depth == 0
+                && brace_depth == 0 =>
+            {
+                count += 1;
             }
             _ => {}
         }

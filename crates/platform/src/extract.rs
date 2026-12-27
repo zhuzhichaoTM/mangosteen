@@ -446,7 +446,11 @@ mod tests {
             Err(e) => {
                 let msg = e.to_string();
                 assert!(
-                    msg.contains("textutil") || msg.contains("pdftotext") || msg.contains("Word"),
+                    msg.contains("textutil")
+                        || msg.contains("pdftotext")
+                        || msg.contains("Word")
+                        || msg.contains("pandoc")
+                        || msg.contains("poppler-utils"),
                     "错误信息应给出可执行的工具建议：{msg}"
                 );
             }

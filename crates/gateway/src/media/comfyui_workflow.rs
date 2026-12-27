@@ -147,14 +147,10 @@ fn combo_options(spec: &Value) -> Option<Vec<String>> {
     let first = arr.first()?;
     let opts = if let Some(list) = first.as_array() {
         list
-    } else if let Some(list) = arr
-        .get(1)
-        .and_then(|v| v.get("options"))
-        .and_then(Value::as_array)
-    {
-        list
     } else {
-        return None;
+        arr.get(1)
+            .and_then(|v| v.get("options"))
+            .and_then(Value::as_array)?
     };
     Some(
         opts.iter()

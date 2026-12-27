@@ -237,7 +237,7 @@ impl GatewayServer {
             });
             match r {
                 // 503（模型加载期）/429（限流）：退避重试，最多 2 次
-                Ok((status, resp_body)) if status == 503 || status == 429 => {
+                Ok((status, _)) if status == 503 || status == 429 => {
                     if attempt < 2 {
                         attempt += 1;
                         self.upstream_guard

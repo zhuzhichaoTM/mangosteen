@@ -259,7 +259,7 @@ impl SessionStore {
     pub fn list(&self) -> MnResult<Vec<SessionSummary>> {
         let mut out: Vec<SessionSummary> =
             self.load()?.sessions.iter().map(|s| s.summary()).collect();
-        out.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms));
+        out.sort_by_key(|a| std::cmp::Reverse(a.updated_ms));
         Ok(out)
     }
 
@@ -361,7 +361,7 @@ impl SessionStore {
             return Ok(0);
         }
         file.sessions
-            .sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms));
+            .sort_by_key(|a| std::cmp::Reverse(a.updated_ms));
         let removed = file.sessions.len() - keep;
         file.sessions.truncate(keep);
         self.save(&file)?;

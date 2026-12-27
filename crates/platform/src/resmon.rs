@@ -27,6 +27,7 @@
 //! 4 核满载时 load 约 4.0，但 1 核满载 3 核空闲时 load 也是 1.0，
 //! 两者都用满 25% 却完全不同。
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::process::Command;
 use std::sync::Mutex;
 
