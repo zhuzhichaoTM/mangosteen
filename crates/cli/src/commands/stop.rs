@@ -4,7 +4,7 @@
 //!
 //! ## 安全考量
 //!
-//! 停止云端部署等于销毁计费实例，属于**不可逆**操作。因此：
+//! 停止云端部署会关闭计费实例（保留实例与磁盘，不销毁），仍会中断在线推理。因此：
 //!
 //! * `stop <id>` 只停一个，不 `--all` 时不确认；
 //! * `stop --all` 先列出将要停止的部署，要求 `--yes` 确认；
@@ -58,7 +58,8 @@ pub fn run(args: Args) -> MnResult<i32> {
             .collect();
         output::print_table(&["部署 ID", "模型", "算力来源", "状态"], &rows);
 
-        // 纯云端架构：所有部署都是云端部署，停止必然涉及实例销毁与计费停止。
+        // 纯云端架构：停止云端部署会关闭实例（保留实例与磁盘，不销毁），
+        // 计费立即停止；文案须与 `Orchestrator::teardown` 的真实语义一致。
         let has_cloud = active.iter().any(|r| {
             matches!(
                 r.plan.origin,
@@ -68,7 +69,7 @@ pub fn run(args: Args) -> MnResult<i32> {
         if has_cloud {
             println!();
             output::print_warning(
-                "其中包含云端部署：停止会销毁实例，未保存的数据将丢失，且计费立即停止",
+                "其中包含云端部署：停止会关闭实例并停止计费（保留实例、磁盘与已缓存权重，不销毁）",
             );
         }
         println!();
