@@ -56,7 +56,8 @@
 - stop_service：先停进程(失败记warning)→再关机(失败必须报错)→关隧道
 
 ## 压测与成本硬约束(用户强制)
-- **同一时刻只允许 1 台 GPU 实例运行**；严禁并发创建；每轮结束销毁/关机再下一轮
+- **部署成功后不销毁 GPU 节点，只关机（`stop`）**：保留实例与磁盘以便复用、热启动加速；仅在用户明确要求销毁时才执行 `cloud instances destroy`（2026-12-27 用户确认）
+- **同一时刻只允许 1 台 GPU 实例运行**；严禁并发创建；每轮结束关机再下一轮
 - 登录凭证唯一 API 途径：DescribeCompShareInstance 返回 Password(Base64)
 - cold start sshd 窗口可达 90s（confirm_remote_reachable 30×3s）
 - 压测选型 2026-11 起：每小时 < 1 元，优先最低价有货规格
