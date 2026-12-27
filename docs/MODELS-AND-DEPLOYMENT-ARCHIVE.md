@@ -637,6 +637,8 @@ download_all_node_models（provision_download.rs）
 3. `provision_download.rs`：`gpu-profile` 判定改用最终生效的 `cloud_plan.engine.context_size`（65536 或用户 `--context`），消除「8K 判定通过、64K 实际 OOM」风险。
 4. 收益：24 GiB 卡（P40 ¥0.380/h、3090 ¥1.130/h、4090 24G ¥2.250/h）不再被误排除；12 GiB 卡仍由 20 GiB 门槛挡住，64K 红线不破。
 
+**修复后复用复验（同一 V100S `uhost-1zei1lcmbihl` 关机保留后重新部署）**：CLI 入口 → Ready **256s（4m16s）< 5 min**。构成：实例开机+SSH 92.4s、节点配置 71.4s（legacy 引擎包重下 65.8s）、共享卷零下载 0.6s、引擎拉起 35.9s、健康轮询+隧道+验收 55.7s。选卡约束已变为 `显存≥20.0GiB`，`[gpu-profile]` 按真实生效 `65536` 上下文判定（26.28 GiB ≤ 32.00 GiB），真机 `nvidia-smi` 仍稳定 19,156 MiB；网关 `/v1/models` 与 `/v1/chat/completions` 均 HTTP 200。提交 `3d475a8`。
+
 ---
 
 ## 六、安全与资源约束
