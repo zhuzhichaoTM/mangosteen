@@ -248,10 +248,7 @@ impl SelectionConstraints {
                 return false;
             }
         }
-        if self.require_stock && !c.is_in_stock() {
-            return false;
-        }
-        true
+        !self.require_stock || c.is_in_stock()
     }
 
     /// 满足约束的候选，**按价格升序**返回（不看权重与打分策略）。

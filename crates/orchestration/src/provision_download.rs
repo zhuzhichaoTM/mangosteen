@@ -390,7 +390,7 @@ impl Orchestrator {
                 }
                 if let Some(draft) = cloud_plan.engine.draft_model_path.as_mut() {
                     if path == *draft {
-                        *draft = downloaded.clone();
+                        *draft = downloaded;
                     }
                 }
             }

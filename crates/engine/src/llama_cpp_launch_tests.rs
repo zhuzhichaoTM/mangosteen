@@ -226,7 +226,7 @@ fn builtin_templates_translate_to_expected_cli() {
         p.mmproj_path = spec.mmproj.clone();
         p.draft_model_path = spec.draft_model.clone();
         p.spec_type = spec.spec_type.clone();
-        p.extra_args = spec.extra_args.clone();
+        p.extra_args = spec.extra_args;
 
         let args = llama_cpp_args(&p, "0.0.0.0", 8080);
         let joined = args.join(" ");

@@ -120,7 +120,7 @@ fn dedupe_by_model(records: Vec<DeploymentRecord>) -> (Vec<DeploymentRecord>, Ve
         if keep_idx.contains(&idx) {
             keep.push(r);
         } else {
-            dup_ids.push(r.plan.id.clone());
+            dup_ids.push(r.plan.id);
         }
     }
     (keep, dup_ids)
@@ -187,7 +187,7 @@ impl Orchestrator {
             let tls = r.plan.cloud.as_ref().map(|c| c.tls).unwrap_or(false);
 
             out.push(ActiveDeployment {
-                id: id.clone(),
+                id,
                 // 用完整模型 ID（`name:quant`）而不是裸模型名：
                 // `/v1/models`、推理请求、推理响应三处必须给出同一个标识，
                 // 否则上层应用做一致性校验会失败。同一模型的不同量化版本
