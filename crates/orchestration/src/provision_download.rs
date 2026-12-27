@@ -46,7 +46,16 @@ fn start_install_heartbeat(
             if let Err(e) = state.touch(&id) {
                 eprintln!("[cloud] ⚠ {id} 引擎安装心跳刷新台账失败：{e}");
             }
-            std::thread::sleep(std::time::Duration::from_secs(30));
+            // 200ms 可中断分片：Drop 设置 stop 后 join 最多等 200ms，
+            // 不再因为一次 `sleep(30)` 给每次部署凭空加 30s 尾延迟。
+            for _ in 0..150 {
+                if stop_inner.load(std::sync::atomic::Ordering::Relaxed)
+                    || std::time::Instant::now() >= deadline
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
         }
     });
     InstallHeartbeat {
@@ -861,6 +870,7 @@ impl Orchestrator {
         }
         perf.leave("模型下载完成");
         perf.finish(true);
+        crate::perf::wall_marker("下载阶段结束，进入 gpu-profile / commit");
 
         // .enc 路径回写（2026-11-19 V100S 部署失败根因）：加密后主模型
         // 路径变为 .enc，必须写回 plan.cloud 供 commit_cloud_inner 的

@@ -235,10 +235,12 @@ pub fn wait_http_ready_full(
     // max_conn_err_streak 次 → 端口不通或协议不符（如 https 打 http 端口），
     // 报错。超时类错误（无响应/超时）继续等——模型加载需要时间。
     let mut conn_err_streak: u32 = 0;
+    let mut attempt: u32 = 0;
     // Strata 22GB 实测加载 ~195s，100 × 2s = 200s 给足余量，
     // 避免加载期间 reset 误杀。
     let max_conn_err_streak: u32 = 100;
     while started.elapsed() < budget {
+        attempt += 1;
         match http_with_key_full(HttpFullParams {
             method: "GET",
             url,
@@ -250,10 +252,16 @@ pub fn wait_http_ready_full(
             Ok(r) if r.is_ok() => return Ok(started.elapsed()),
             Ok(r) => {
                 last = format!("HTTP {}", r.status);
+                if attempt <= 3 {
+                    eprintln!("[health] 探测 {url} 第 {attempt} 次返回 {last}");
+                }
                 // HTTP 层错误（4xx/5xx）说明服务在监听，不算连接失败
                 conn_err_streak = 0;
             }
             Err(e) => {
+                if attempt <= 3 {
+                    eprintln!("[health] 探测 {url} 第 {attempt} 次失败：{e}");
+                }
                 let msg = e.to_string();
                 // 连接层错误：端口不通 / 协议不符 / 网络不可达
                 let is_conn_err = msg.contains("refused")

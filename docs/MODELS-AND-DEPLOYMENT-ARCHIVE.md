@@ -512,7 +512,61 @@ download_all_node_models（provision_download.rs）
 - `99-mangosteen.conf` 权限 `600 root:root`，deploy 用户无法 `grep` 内容导致快速幂等探测恒判 `incomplete`；改为仅核验文件存在（内容由 bootstrap 幂等覆盖写保证）。
 - 复用分支 `deploy_key_target` 在刚开机时可能尚未就绪，20s sshd 探活盲等属于必要兜底，保留；仅对已就绪实例跳过。
 
-**剩余可优化项**：健康检查就绪固定 30.0s（远端 `/health` 已 200 后本地隧道端点仍等待 30s，三轮完全一致），需进一步定位隧道就绪探测与本地网关路由刷新时序；不影响当前 3m43s 的热启动达标。
+**健康检查固定 30.0s 根因（2026-12-27 定位并修复，见 §5.9）**：并非隧道或网关时序问题，而是启动阶段台账心跳线程使用不可中断的 `sleep(30)`，主流程在 `wait_http_ready_full` 秒级返回后 `beat_handle.join()` 必须等满这一轮睡眠；改为 200ms 可中断分片后该阶段降至 <1s。
+
+### 5.9 `qwen2.5-0.5b` 冷部署极致提速：892s → 111s（2026-12-27）
+
+**目标**：从 deploy 指令触发到模型可用（含权重未缓存的 aria2c 下载）端到端 ≤ 5 min（300s）。
+同一实例 `uhost-1ze11p7puexv`（compshare · RTX 3080TI 12G · ¥0.700/h · cn-wlcb），
+每轮均把远端 `models/` 下 GGUF 移走、停止 `llama-server` 并清理该模型台账，确保是**真冷部署**。
+
+#### 基线根因（`892s / 14m52s`）
+
+| 段落 | 基线耗时 | 根因 |
+|---|---:|---|
+| 实例创建 | 62.7 s | 复用 running 实例，但 SSH 探测挂死 |
+| 节点配置 | 128.9 s | `ssh_exec` 的 `timeout_secs` 参数被丢弃，`c.output()` 无进程级 deadline；`ServerAliveCountMax=4 × 15s = 60s` 静默断链检测叠加 2 次尝试，两条 `test -x` 幂等探测挂死 ~120s |
+| 模型下载 | 191.0 s | 469 MiB GGUF 均速 2.45 MiB/s（当时远端链路抖动；同链路复测 aria2c 可达 25 MiB/s） |
+| 拉起 llama.cpp | 64.1 s | 启动脚本含模型加载；叠加辅助 SSH |
+| 健康检查就绪 | 30.0 s | **台账心跳线程不可中断 `sleep(30)` + 主流程 `beat_handle.join()`**，与隧道/引擎无关 |
+| 未计入 perf / 收尾 | 356 s | 两个独立 `DeployPerfTrace` 实例 + 网关恢复隧道 `read_timeout=60s` 空响应等待 |
+| 模板评估误判 | — | `file_size_bytes: 4683073024` 比真实 `491400032` 大 10 倍，触发「4.36 GiB / 74.93 bpw」错误告警 |
+
+#### 代码级优化（全部通用，非模型特判）
+
+1. **`crates/platform/src/remote_ssh.rs`**：`ssh_exec` / `ssh_probe` 的 `timeout_secs` 真正生效——
+   新增 `spawn_with_deadline`，超时即 kill 并归类为可重试连接中断；超过 2s 的命令打 `[ssh] 慢命令` 诊断。
+   *效果：节点配置 128.9s → 3.1s，实例创建 62.7s → 6.6s。*
+2. **`crates/orchestration/src/provision_commit.rs` / `provision_download.rs`**：
+   两处台账心跳线程改用 200ms 可中断分片等待，`stop` 后 `join()` 最多 200ms。
+   *效果：五轮恒定的健康检查 30.0s → 0.2s。*
+3. **`crates/orchestration/src/perf.rs`**：进程级统一起点 `PROCESS_START`，所有 `[perf]` 日志打 `+{:.1}s` 与 `epoch`，
+   汇总表新增「未覆盖」行并统一按进程起点计算墙钟总计；CLI 与 prepare→commit 切换点打 `wall_marker`。
+   *效果：356s 盲区被完整拆分定位。*
+4. **`crates/cli/src/commands/deploy.rs`**：网关恢复隧道 `read_timeout` 60s → 8s；收尾成功不再空等。
+5. **`crates/models/src/qwen25_05b.rs` 与本机 `config.toml`**：`file_size_bytes` 修正为 `491400032`（469 MiB），
+   评估权重 4.36 GiB → 0.46 GiB，消除 bpw 误判告警。
+
+#### 真机 A/B 结果
+
+| 阶段 | 基线 | 优化 A（SSH 超时+计时+网关） | 优化 B（再修心跳 join） |
+|---|---:|---:|---:|
+| 实例创建（running 复用） | 62.7 s | 7.4 s | **6.6 s** |
+| 节点配置 | 128.9 s | 3.3 s | **3.1 s** |
+| 模型下载（469 MiB GGUF 冷拉） | 191.0 s | 45.9 s | **40.6 s** |
+| 拉起 llama.cpp 进程 | 64.1 s | 33.0 s | **33.1 s** |
+| 远端引擎就绪 | 2 s | 0 s | **0 s** |
+| 重建隧道 | 2.7 s | 0.1 s | **0.1 s** |
+| 健康检查就绪 | 30.0 s | 30.0 s | **0.2 s** |
+| 隧道复核 / 会话评估 / Ready | ~35 s | ~15 s | **~10 s** |
+| 网关隧道保持 | 60 s 空响应 | 7 s | **6 s** |
+| **指令触发 → 模型可用（墙钟）** | **892 s（14m52s）** | **165 s（2m45s）** | **111 s（1m51s）** |
+
+> 如实例处于停机状态需先开机，实测开机 + SSH 约 78.9 s，端到端约 **190 s（3m10s）**，仍在 5 min 内。
+> 最终验证：网关 `11516` `/v1/models` 返回 `qwen2.5-0.5b`，`/v1/chat/completions` HTTP 200
+> （「你好，我是Qwen，由阿里云开发的AI助手。」，414 tok/s），会话质量评估 HTTP 200。
+> 剩余最大项是「拉起 llama.cpp 33.1s」（469 MiB 权重入显存 + 256K YaRN KV 初始化，属真实引擎加载）与
+> 下载 40.6s（受远端链路波动，20–46s 区间）；两项合计 ~74s，进一步优化空间已有限。
 
 ---
 

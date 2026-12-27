@@ -452,15 +452,15 @@ pub fn ssh_key_auth_ok(target: &SshTarget) -> bool {
             "-o",
             "PreferredAuthentications=publickey",
         ],
+        15,
     )
     .is_ok()
 }
 
 pub fn ssh_probe(target: &SshTarget, timeout_secs: u64) -> MnResult<bool> {
-    let _ = timeout_secs; // 实际超时由 base_opts 的 ConnectTimeout 约束
-                          // BatchMode=yes：探活必须非交互。password 为 None 时若不加，
-                          // sshd 要求密码认证会让前台 CLI 卡在 `root@host's password:` 提示。
-    match ssh_exec_once_opts(target, "true", &["-o", "BatchMode=yes"]) {
+    // BatchMode=yes：探活必须非交互。password 为 None 时若不加，
+    // sshd 要求密码认证会让前台 CLI 卡在 `root@host's password:` 提示。
+    match ssh_exec_once_opts(target, "true", &["-o", "BatchMode=yes"], timeout_secs) {
         Ok(_) => Ok(true),
         Err(SshFailure::Transient(reason)) => {
             // 连接层失败：真不可达
@@ -481,14 +481,14 @@ pub fn ssh_probe(target: &SshTarget, timeout_secs: u64) -> MnResult<bool> {
     }
 }
 
-pub fn ssh_exec(target: &SshTarget, cmd: &str, _timeout_secs: u64) -> MnResult<String> {
+pub fn ssh_exec(target: &SshTarget, cmd: &str, timeout_secs: u64) -> MnResult<String> {
     // 重试 2 次（总尝试 2）：连接层瞬时中断重发一次通常即可恢复；
     // 5 次会把「实例已关机/失联」的场景拖成数分钟假死（用户实测 stop
     // 卡在 SSH 重试上），而真正不可达的节点重试几次都一样。
     const MAX_ATTEMPTS: u32 = 2;
     let mut last: Option<SshFailure> = None;
     for attempt in 1..=MAX_ATTEMPTS {
-        match ssh_exec_once(target, cmd) {
+        match ssh_exec_once(target, cmd, timeout_secs) {
             Ok(out) => return Ok(out),
             Err(f) => {
                 let transient = matches!(f, SshFailure::Transient(_));
@@ -823,8 +823,8 @@ pub fn ssh_exec_with_sudo(target: &SshTarget, cmd: &str, timeout_secs: u64) -> M
 }
 
 /// 执行一次（无重试）。
-fn ssh_exec_once(target: &SshTarget, cmd: &str) -> Result<String, SshFailure> {
-    ssh_exec_once_opts(target, cmd, &[])
+fn ssh_exec_once(target: &SshTarget, cmd: &str, timeout_secs: u64) -> Result<String, SshFailure> {
+    ssh_exec_once_opts(target, cmd, &[], timeout_secs)
 }
 
 /// [`ssh_exec_once`] 的可注入选项变体。
@@ -835,10 +835,49 @@ fn ssh_exec_once(target: &SshTarget, cmd: &str) -> Result<String, SshFailure> {
 /// 拦下并交互式提示密码，整个部署卡死在 `root@x.x.x.x's password:`。
 /// BatchMode 让认证失败立即返回 Permission denied（探活正确归类为
 /// 「机器活着，凭据进不去」）。
+/// 带进程级 deadline 的子进程执行：超时立即 kill，避免 ssh 挂死阻塞部署链路。
+fn spawn_with_deadline(
+    mut command: Command,
+    timeout: Duration,
+) -> Result<std::process::Output, SshFailure> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| SshFailure::Fatal(format!("无法启动 ssh：{e}")))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(SshFailure::Transient(format!(
+                        "SSH 命令超时（{}s）",
+                        timeout.as_secs()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SshFailure::Fatal(format!("wait 失败：{e}")));
+            }
+        }
+    }
+    child
+        .wait_with_output()
+        .map_err(|e| SshFailure::Fatal(format!("读取 ssh 输出失败：{e}")))
+}
+
 fn ssh_exec_once_opts(
     target: &SshTarget,
     cmd: &str,
     extra_opts: &[&str],
+    timeout_secs: u64,
 ) -> Result<String, SshFailure> {
     let askpass = target
         .write_askpass()
@@ -860,11 +899,24 @@ fn ssh_exec_once_opts(
             c.env("DISPLAY", ":0");
         }
     }
-    let out = c.output();
+    // 进程级硬超时：历史上 `ssh_exec` 的 timeout_secs 参数被丢弃，
+    // 直接 `c.output()` 阻塞等待。ServerAliveCountMax=4 × 15s=60s 的
+    // 静默断链检测叠加应用层 2 次尝试，会让一条幂等探测命令挂死 120s+
+    // （实测 qwen2.5-0.5b 节点配置 128.9s 全部耗在两条 `test -x` 上）。
+    // 现在 deadline 真正生效，超时即 kill 并归类为可重试的连接层中断。
+    let started = Instant::now();
+    let out = spawn_with_deadline(c, Duration::from_secs(timeout_secs.max(1)));
     if let Some(ap) = &askpass {
         ap.cleanup();
     }
-    let out = out.map_err(|e| SshFailure::Fatal(format!("无法启动 ssh：{e}")))?;
+    let elapsed = started.elapsed().as_secs_f64();
+    if elapsed >= 2.0 {
+        eprintln!(
+            "[ssh] 慢命令 {elapsed:.1}s（超时 {timeout_secs}s）：{}",
+            truncate_cmd(cmd)
+        );
+    }
+    let out = out?;
 
     // 诊断（2026-11-18 压测排查）：非 0 退出时把脱敏后的 stderr 打日志，
     // 便于区分「认证失败/连接断/远端被杀」——线上错误的过滤视图经常

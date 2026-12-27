@@ -28,7 +28,39 @@
 //! [perf]   总计           138.7s
 //! ```
 
-use std::time::Instant;
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// 进程级统一起点：CLI deploy 与网关编排库处于同一进程，但历史上存在
+/// 两个独立的 `DeployPerfTrace` 实例，导致阶段汇总与墙钟时间出现大段盲区。
+/// 所有 perf 日志统一打「相对进程起点的秒数」，跨实例即可直接对齐。
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+
+fn process_start() -> Instant {
+    *PROCESS_START.get_or_init(Instant::now)
+}
+
+fn elapsed_tag() -> String {
+    format!("+{:.1}s", process_start().elapsed().as_secs_f64())
+}
+
+fn epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 在 perf 时间线上打一个绝对时间戳标记（用于 CLI 入口、阶段切换、收尾等
+/// 不在 `DeployPerfTrace` 阶段内的动作），便于精确对齐墙钟与阶段汇总。
+pub fn wall_marker(msg: &str) {
+    eprintln!(
+        "[perf] {} [mark] {} (epoch={})",
+        elapsed_tag(),
+        msg,
+        epoch_secs()
+    );
+}
 
 /// 单个阶段的计时器：创建时开始计时，Drop 时输出耗时日志。
 pub struct StageTimer {
@@ -42,7 +74,7 @@ pub struct StageTimer {
 impl StageTimer {
     /// 开始计时一个阶段。
     pub fn start(label: &'static str, deploy_id: &str) -> Self {
-        eprintln!("[perf] ▶ 开始 {label} ({deploy_id})");
+        eprintln!("[perf] {} ▶ 开始 {label} ({deploy_id})", elapsed_tag());
         Self {
             label,
             deploy_id: deploy_id.to_string(),
@@ -55,8 +87,11 @@ impl StageTimer {
     pub fn finish(mut self) {
         let secs = self.start.elapsed().as_secs_f64();
         eprintln!(
-            "[perf] ✓ 完成 {} 耗时 {:.1}s ({})",
-            self.label, secs, self.deploy_id
+            "[perf] {} ✓ 完成 {} 耗时 {:.1}s ({})",
+            elapsed_tag(),
+            self.label,
+            secs,
+            self.deploy_id
         );
         self.finished = true;
     }
@@ -65,8 +100,11 @@ impl StageTimer {
     pub fn fail(mut self, err: &str) {
         let secs = self.start.elapsed().as_secs_f64();
         eprintln!(
-            "[perf] ✗ 失败 {} 耗时 {:.1}s: {err} ({})",
-            self.label, secs, self.deploy_id
+            "[perf] {} ✗ 失败 {} 耗时 {:.1}s: {err} ({})",
+            elapsed_tag(),
+            self.label,
+            secs,
+            self.deploy_id
         );
         // fail 消费 self 但不置 finished——Drop 里不再重复输出
         self.finished = true;
@@ -78,8 +116,11 @@ impl Drop for StageTimer {
         if !self.finished {
             let secs = self.start.elapsed().as_secs_f64();
             eprintln!(
-                "[perf] ✗ 中断 {} 已耗时 {:.1}s（未显式结束，可能提前返回）({})",
-                self.label, secs, self.deploy_id
+                "[perf] {} ✗ 中断 {} 已耗时 {:.1}s（未显式结束，可能提前返回）({})",
+                elapsed_tag(),
+                self.label,
+                secs,
+                self.deploy_id
             );
         }
     }
@@ -92,8 +133,6 @@ pub struct DeployPerfTrace {
     stages: Vec<(&'static str, f64)>,
     /// 当前正在计时的阶段
     current: Option<(&'static str, Instant)>,
-    /// 整个部署的开始时间
-    overall_start: Instant,
     /// 是否已显式 finish（防止 Drop 重复输出汇总）
     finished: bool,
 }
@@ -101,12 +140,15 @@ pub struct DeployPerfTrace {
 impl DeployPerfTrace {
     /// 创建全程计时器。
     pub fn new(deploy_id: &str) -> Self {
-        eprintln!("[perf] ══ 部署开始 ({deploy_id}) ══");
+        eprintln!(
+            "[perf] {} ══ 部署开始 ({deploy_id}, epoch={}) ══",
+            elapsed_tag(),
+            epoch_secs()
+        );
         Self {
             deploy_id: deploy_id.to_string(),
             stages: Vec::new(),
             current: None,
-            overall_start: Instant::now(),
             finished: false,
         }
     }
@@ -115,14 +157,19 @@ impl DeployPerfTrace {
     pub fn enter(&mut self, label: impl Into<String>) {
         self.leave_current();
         let label = label.into();
-        eprintln!("[perf] ▶ 阶段 {} ({})", label, self.deploy_id);
+        eprintln!(
+            "[perf] {} ▶ 阶段 {} ({})",
+            elapsed_tag(),
+            label,
+            self.deploy_id
+        );
         self.current = Some((Box::leak(label.into_boxed_str()), Instant::now()));
     }
 
     /// 结束当前阶段并输出描述。
     pub fn leave(&mut self, msg: &str) {
         self.leave_current();
-        eprintln!("[perf]   · {msg} ({})", self.deploy_id);
+        eprintln!("[perf] {}   · {msg} ({})", elapsed_tag(), self.deploy_id);
     }
 
     fn leave_current(&mut self) {
@@ -130,8 +177,11 @@ impl DeployPerfTrace {
             let secs = start.elapsed().as_secs_f64();
             self.stages.push((label, secs));
             eprintln!(
-                "[perf] ✓ 阶段 {} 耗时 {:.1}s ({})",
-                label, secs, self.deploy_id
+                "[perf] {} ✓ 阶段 {} 耗时 {:.1}s ({})",
+                elapsed_tag(),
+                label,
+                secs,
+                self.deploy_id
             );
         }
     }
@@ -144,8 +194,11 @@ impl DeployPerfTrace {
             .map(|(_, t)| t.elapsed().as_secs_f64())
             .unwrap_or(0.0);
         eprintln!(
-            "[perf]   · {} (阶段内已耗时 {:.1}s) ({})",
-            msg, elapsed, self.deploy_id
+            "[perf] {}   · {} (阶段内已耗时 {:.1}s) ({})",
+            elapsed_tag(),
+            msg,
+            elapsed,
+            self.deploy_id
         );
     }
 
@@ -157,9 +210,14 @@ impl DeployPerfTrace {
     }
 
     fn print_summary(&self, ok: bool) {
-        let total = self.overall_start.elapsed().as_secs_f64();
+        // 以进程统一起点计算墙钟总计，确保与 CLI 端到端时间一致；
+        // 未覆盖 = 墙钟 - 本 trace 已记录阶段，直接暴露计时盲区。
+        let total = process_start().elapsed().as_secs_f64();
+        let covered: f64 = self.stages.iter().map(|(_, s)| *s).sum();
+        let uncovered = (total - covered).max(0.0);
         eprintln!(
-            "[perf] ═══ 部署耗时汇总 ({}) {} ═══",
+            "[perf] {} ═══ 部署耗时汇总 ({}) {} ═══",
+            elapsed_tag(),
             self.deploy_id,
             if ok { "成功" } else { "失败" }
         );
@@ -168,14 +226,23 @@ impl DeployPerfTrace {
             .stages
             .iter()
             .map(|(_, s)| *s)
-            .fold(0.0f64, f64::max)
+            .fold(uncovered, f64::max)
             .max(0.001);
         for (label, secs) in &self.stages {
             let bar_len = ((secs / max) * 40.0).round() as usize;
             let bar = "█".repeat(bar_len);
-            eprintln!("[perf]   {label:<10} {:>8.1}s  {bar}", secs);
+            eprintln!("[perf] {label:<10} {:>8.1}s  {bar}", secs);
         }
-        eprintln!("[perf]   {注:<10} {:>8.1}s", total, 注 = "总计");
+        if uncovered > 0.5 {
+            let bar_len = ((uncovered / max) * 40.0).round() as usize;
+            eprintln!(
+                "[perf] {:<10} {:>8.1}s  {}",
+                "未覆盖",
+                uncovered,
+                "█".repeat(bar_len)
+            );
+        }
+        eprintln!("[perf] {注:<10} {:>8.1}s", total, 注 = "总计");
         eprintln!("[perf] ════════════════════════════");
     }
 }
@@ -188,33 +255,13 @@ impl Drop for DeployPerfTrace {
             return;
         }
         eprintln!(
-            "[perf] ⚠ 部署未显式 finish，Drop 兜底输出失败汇总 ({})",
+            "[perf] {} ⚠ 部署未显式 finish，Drop 兜底输出失败汇总 ({})",
+            elapsed_tag(),
             self.deploy_id
         );
-        // 先结算当前阶段（与 finish 一致），再输出汇总。
-        if let Some((label, start)) = self.current.take() {
-            let secs = start.elapsed().as_secs_f64();
-            self.stages.push((label, secs));
-            eprintln!(
-                "[perf] ✓ 阶段 {} 耗时 {:.1}s ({})",
-                label, secs, self.deploy_id
-            );
-        }
-        let total = self.overall_start.elapsed().as_secs_f64();
-        eprintln!("[perf] ═══ 部署耗时汇总 ({}) 失败 ═══", self.deploy_id);
-        let max = self
-            .stages
-            .iter()
-            .map(|(_, s)| *s)
-            .fold(0.0f64, f64::max)
-            .max(0.001);
-        for (label, secs) in &self.stages {
-            let bar_len = ((secs / max) * 40.0).round() as usize;
-            let bar = "█".repeat(bar_len);
-            eprintln!("[perf]   {label:<10} {:>8.1}s  {bar}", secs);
-        }
-        eprintln!("[perf]   {注:<10} {:>8.1}s", total, 注 = "总计");
-        eprintln!("[perf] ════════════════════════════");
+        self.leave_current();
+        self.print_summary(false);
+        self.finished = true;
     }
 }
 

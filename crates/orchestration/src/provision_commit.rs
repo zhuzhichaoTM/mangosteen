@@ -25,6 +25,7 @@ impl Orchestrator {
     ) -> MnResult<DeploymentPlan> {
         use crate::progress::DeployStage;
 
+        crate::perf::wall_marker("commit_cloud_inner 入口");
         let PreparedCloud {
             id,
             plan,
@@ -436,7 +437,14 @@ impl Orchestrator {
             let stop = beat_stop.clone();
             std::thread::spawn(move || {
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_secs(30));
+                    // 可中断分片等待：health 快速返回后主流程 `beat_handle.join()`
+                    // 只需 ≤200ms，而不是等满 30s sleep（实测五轮恒定 30.0s 根因）。
+                    for _ in 0..150 {
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
                     if stop.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }

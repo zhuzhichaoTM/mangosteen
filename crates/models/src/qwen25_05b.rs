@@ -55,7 +55,7 @@ model_params:
   embedding_dim: 896
   vocab_size: 151936
   native_context: 262144
-  file_size_bytes: 4683073024
+  file_size_bytes: 491400032
 # ---- 节点选择所需资源信息 ----
 # 磁盘：0.5B Q4 权重 ~4.4GB + llama.cpp 缓存；100G 盘扣 50G 系统/引擎
 # 依赖后模型可用 50G，归属 100G 盘档（无需扩容付费）。

@@ -147,8 +147,19 @@ fn print_deploy_help() {
     println!("更多信息：docs/USAGE.md");
 }
 
+/// CLI 侧墙钟打点（epoch 秒），与编排层 `[perf]` 的 epoch 对齐，
+/// 用于暴露 CLI 入口 → prepare → commit → 收尾之间未计入 perf 的耗时。
+fn cli_wall_mark(msg: &str) {
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    eprintln!("[perf] [cli epoch={epoch}] {msg}");
+}
+
 /// 共享实现。
 fn execute(args: Args) -> MnResult<i32> {
+    cli_wall_mark("CLI 入口");
     reject_unknown_options(&args, ALLOWED)?;
 
     let model = args.positionals.get(1).cloned().ok_or_else(|| {
@@ -362,6 +373,7 @@ fn execute(args: Args) -> MnResult<i32> {
     // 1. 模型在台账中（已 models add 或之前部署过）→ 直接 gw.deploy
     // 2. 模型不在台账但有配置模板（如 qwen3.8-27b）→ 用模板信息做估算评估，
     //    然后走 prepare + commit（与 UI 部署页一致）
+    cli_wall_mark("评估与调度开始");
     let result = if gw.evaluate(&req).is_ok() {
         // 路径 1：模型已在台账，直接部署
         gw.deploy(&req)
@@ -373,6 +385,7 @@ fn execute(args: Args) -> MnResult<i32> {
         gw.deploy(&req)
     };
     spinner.finish();
+    cli_wall_mark("部署主流程返回");
 
     let plan = match result {
         Ok(p) => p,
@@ -423,10 +436,12 @@ fn execute(args: Args) -> MnResult<i32> {
         .map(|r| r.status == DeploymentStatus::Ready)
         .unwrap_or(false);
     if deployed_ready {
+        cli_wall_mark("网关隧道保持开始");
         if let Err(e) = ensure_gateway_running(&gw, &plan.id) {
             output::print_warning(&format!("网关隧道保持失败：{e}"));
         }
     }
+    cli_wall_mark("CLI 退出");
 
     Ok(0)
 }
@@ -613,7 +628,9 @@ fn notify_gateway_restore_tunnel(port: u16, deploy_id: &str) -> MnResult<()> {
             reason: "网关连接失败，可执行 `mangosteen ui restart` 恢复隧道".to_string(),
         });
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    // 网关恢复隧道是本地回环调用，8s 足够；此前 60s 会在旧网关卡住时
+    // 白白拖长部署收尾（qwen2.5-0.5b 实测末尾空响应等待）。
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let body = format!("{{\"deployment_id\":\"{deploy_id}\"}}");
@@ -997,7 +1014,9 @@ fn deploy_from_template(
     let evaluated = gw.evaluate_estimated(est_name, est_quant, est_size, &req_with_download);
 
     // 准备（评估 → 选设备 → 配置 → 落台账）
+    cli_wall_mark("prepare_with_progress 开始");
     let prepared = gw.prepare_with_progress(evaluated, &req_with_download, &noop_sink)?;
+    cli_wall_mark("prepare_with_progress 结束，commit_cloud 开始");
 
     // 提交（启动实例、下载模型、启动引擎）
     match prepared {
