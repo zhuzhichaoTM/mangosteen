@@ -143,7 +143,7 @@ mangosteen ui --no-open  # 只起服务（SSH / 无桌面环境）
 | `qwen4-35b-a3b-fp8` | vLLM | 131072 | 48 / 32 / 20 GiB（`/models` 外挂权重） | 100G | FP8 KV / indexer、工具调用、推理解析 | ⏳ 待续验 |
 | `minimax-h3` | ComfyUI | 4096（占位，不适用对话上下文） | 24 / 64 / 10 GiB（`/models` 外挂权重） | 100G | 7 条作者工作流、音视频生成 | ⏸ 豁免 64K 红线 |
 
-> 系统盘档位由模板 `resource_disk_bytes` 统一推导：默认 100G 盘中系统镜像与推理引擎依赖约占 50G，模型可用约 50G；超出部分按 39G 步长自动扩容（100G → 139G → 178G），仅在需要 139G 及以上时产生额外磁盘费用。平台只读共享卷 `/model`（同构 UPFS）由通用探测层在下载阶段前置校验：命中仓库即逐文件核验主权重与必需分片，直接读取 `/model` 实现零下载（Strata qwen4 建只读软链）；当前 9 个内置模型中 6 个可命中，未命中的 3 个自动回落 aria2c 下载。详见 [`docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md`](docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md) §5.5。
+> 系统盘档位由模板 `resource_disk_bytes` 统一推导：默认 100G 盘中系统镜像与推理引擎依赖约占 50G，模型可用约 50G；超出部分按 39G 步长自动扩容（100G → 139G → 178G），仅在需要 139G 及以上时产生额外磁盘费用。平台只读共享卷 `/model`（同构 UPFS）由通用探测层在下载阶段前置校验：命中仓库即逐文件核验主权重与必需分片，直接读取 `/model` 实现零下载（Strata qwen4 建只读软链）；当前 9 个内置模型中 6 个可命中，未命中的 3 个自动回落 aria2c 下载。2026-12-27 已在 ¥0.700/h 的 RTX 3080TI 上用 `qwen3-0.6b-vllm-smoke` 完成真机验证：模型下载阶段仅 0.6s、本地模型目录 4.0K 无权重、无 aria2c/hf download 进程，64K 上下文与工具调用均 200；指令触发到模型可用共 13m29s（含首次冷启动安装 vLLM）。详见 [`docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md`](docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md) §5.5–§5.6。
 
 ### 可支持的 GPU 规格与验证标识
 

@@ -424,6 +424,31 @@ download_all_node_models（provision_download.rs）
 
 > 判定口径是**逐文件校验**而非「目录存在即命中」：云端 `/model` 实际挂载内容、可用区与文件清单以节点现场为准；若共享卷缺少模板所需文件（如量化档位不同、可选辅助缺失），自动回落既有下载链路，不静默使用残缺权重。
 
+### 5.6 真机零下载验证与部署时长统计（2026-12-27）
+
+在最便宜可用节点 `compshare · RTX 3080TI 12G · ¥0.700/h · cn-wlcb`
+（`3080Ti/1x12c/32g`，实例 `uhost-1zdyspqo9lwy`）上部署 `qwen3-0.6b-vllm-smoke`（vLLM 整仓库分支）：
+
+| 证据项 | 实测结果 |
+|---|---|
+| 共享卷命中 | `[stage:downloading] 命中平台共享模型卷 /model，跳过权重下载：/model/ModelScope/Qwen/Qwen3-0.6B`，**模型下载阶段耗时 0.6s** |
+| 远端文件 | `/model/ModelScope/Qwen/Qwen3-0.6B` 1.5 GiB（含 `model.safetensors` 1.5G）；`/home/deploy/mangosteen/models` 仅 4.0K 空目录 |
+| 下载进程 | `pgrep -af "aria2c|hf download|modelscope|python.*download"` 无下载进程 |
+| 引擎启动 | `vllm serve /model/ModelScope/Qwen/Qwen3-0.6B ... --max-model-len 65536 --hf-overrides '{"rope_scaling":...}' --enable-auto-tool-choice --tool-call-parser hermes` |
+| 接口验证 | `/v1/models` 返回 `root=/model/ModelScope/Qwen/Qwen3-0.6B`、`max_model_len=65536`；对话 200；工具调用 200（生成 `get_weather` 调用）；60014 prompt tokens 长上下文 200 |
+
+**部署时长（指令触发 → 模型可用）**：09:52:06 发出 `deploy` → 10:05:35 台账 `ready`，共 **809 s（13m29s）**；`--watch` 于 10:05:47 退出（821 s）。
+
+| 阶段 | 耗时 | 占比 | 说明 |
+|---|---:|---:|---|
+| 实例创建（等待 Running + SSH 确认） | 503.4 s | 62% | 云侧创建、SSH 加固、基础包与首次 vLLM pip 安装（冷启动主因） |
+| 节点配置（依赖安装 + 引擎准备） | 38.3 s | 5% | 依赖复核与 vLLM 0.31.0 可执行确认 |
+| **模型下载（零下载复用）** | **0.6 s** | **0.07%** | 命中 `/model` 即短路，无权重传输 |
+| 启动模型（拉引擎 + 健康检查） | 244.3 s | 30% | 拉起 vLLM 16.4 s + 远端 `/health` 就绪轮询 192 s + 健康检查/隧道 30.6 s |
+| 前置评估/选点、会话质量评估与状态落盘 | ~22 s | 3% | perf 汇总外开销 |
+
+> 热启动复用已装好 vLLM 的同型实例时，实例创建与引擎安装两段可大幅压缩；零下载把权重获取从数十分钟降至亚秒级。验证完成后已 `stop --all` 并 `cloud instances destroy` 销毁实例与磁盘，无计费节点残留。
+
 ---
 
 ## 六、安全与资源约束
