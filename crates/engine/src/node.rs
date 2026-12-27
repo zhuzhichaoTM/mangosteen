@@ -43,6 +43,7 @@ pub struct EngineInstallParams<'a> {
     pub github_proxy: &'a str,
     pub sha256: Option<&'a str>,
     pub gpu_model: Option<&'a str>,
+    pub venv_snapshot_url: Option<&'a str>,
 }
 
 pub fn install_engine(p: EngineInstallParams<'_>) -> MnResult<()> {
@@ -54,6 +55,7 @@ pub fn install_engine(p: EngineInstallParams<'_>) -> MnResult<()> {
         github_proxy,
         sha256,
         gpu_model,
+        venv_snapshot_url,
     } = p;
     let engine = engine.unwrap_or(mangosteen_core::config::InferenceEngine::LlamaCpp);
     // 引擎准备：统一走 EnginePlugin 多态方法（2026-11-23 用户裁决：
@@ -70,6 +72,7 @@ pub fn install_engine(p: EngineInstallParams<'_>) -> MnResult<()> {
             github_proxy,
             sha256: sha256.unwrap_or(""),
             gpu_model,
+            venv_snapshot_url,
         })?,
         None => {
             // 未插件化的引擎（vLLM/SGLang 等）：保守返回错误，
@@ -235,6 +238,7 @@ pub fn ensure_engine_binary(p: EngineInstallParams<'_>) -> MnResult<()> {
         github_proxy,
         sha256,
         gpu_model,
+        venv_snapshot_url,
     } = p;
     let engine = engine.unwrap_or(mangosteen_core::config::InferenceEngine::LlamaCpp);
     let plugin = crate::builtin_plugin(engine);
@@ -247,6 +251,7 @@ pub fn ensure_engine_binary(p: EngineInstallParams<'_>) -> MnResult<()> {
                 github_proxy,
                 sha256: sha256.unwrap_or(""),
                 gpu_model,
+                venv_snapshot_url,
             })
         })
         .unwrap_or_else(|| Ok(None))

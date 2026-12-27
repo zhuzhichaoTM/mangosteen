@@ -239,6 +239,17 @@ pub struct CloudConfig {
     /// 如 `https://ghfast.top/https://github.com/Niko1221/Strata/releases/latest/download`。
     #[serde(default)]
     pub strata_feed: String,
+    /// vLLM venv 快照基址（可选，冷启动提速 P2）。
+    ///
+    /// 指向已预装 vLLM ≥0.31.0 的虚拟环境压缩包目录（HTTP/HTTPS），
+    /// 按 Python 版本自动拼接 `vllm-venv.tar.zst`（常规）或
+    /// `vllm-venv312.tar.zst`（nightly）。新节点安装前优先下载解压
+    /// 快照，校验版本达标后跳过数 GB torch/CUDA wheel 冷装；下载或
+    /// 解压失败自动回落 uv 安装链路，不阻断部署。
+    ///
+    /// 快照可由 `vllm_snapshot_save_script` 在已安装节点生成后上传托管。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vllm_venv_snapshot_base_url: Option<String>,
 }
 
 fn default_strata_install_url() -> String {
@@ -362,6 +373,7 @@ impl Default for CloudConfig {
             stop_keep_ciphertext: default_keep_ciphertext(),
             strata_install_url: default_strata_install_url(),
             strata_feed: String::new(),
+            vllm_venv_snapshot_base_url: None,
         }
     }
 }

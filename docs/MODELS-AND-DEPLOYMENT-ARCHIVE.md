@@ -472,10 +472,21 @@ download_all_node_models（provision_download.rs）
 | ready-poll 5s→2s、健康检查 2s→1s | `provision_commit.rs` | ~5–10 s |
 | 模板新增 `enforce_eager: on` → `--enforce-eager`，0.6B 冒烟模板启用 | `model_schema.rs`、`qwen3_0_6b_vllm_smoke.rs`、`vllm.rs::vllm_flag_kind` | 跳过 CUDA graph capture，预计 60–120 s |
 
-**后续 P2（消除 503s 冷装，达成全链路 5–10 min 的关键）**：
-1. **实例复用优先**：按 §六新口径只关机保留，venv + uv cache + torchinductor cache 全部留在盘上，同型实例热启动预计全链路 2–4 min。
-2. **venv / 编译缓存快照**：把已装好的 `~/.local/share/mangosteen/vllm-venv` 与 `.cache/mangosteen` 打成快照供新节点秒级解压（或构建预装 vLLM ≥0.31.0 的自定义镜像；平台现成镜像最高仅 v0.25.1），可把冷装 503s 压到 ~60s。
-3. **首启并行化**：bootstrap 中 TLS 证书/model-key/host-key 钉扎与引擎预下载无依赖，可并行执行；`engine_pre_download` 与 `apt` 也可并行。
+**P2 落地（2026-12-27，消除 503s 冷装）**：
+
+1. **停机实例热启动复用**（零外部依赖、默认生效）：按 §六新口径只关机保留实例与磁盘；`provision_resources` 的 `find_reusable_instance` 按 GPU 型号 + 镜像自动匹配 `Stopped/Created/Starting/Running` 实例，复用分支完全跳过 `bootstrap_deploy_target` 的 12+ 次 SSH、apt 与 `engine_pre_download`，venv / JIT 缓存 / 权重全留在盘上。本轮进一步压缩：
+
+   | 改动 | 代码 | 预期节省 |
+   |---|---|---|
+   | 单台实例 `wait_until_running` 轮询粒度 30s→8s（新实例批量创建仍 30s 防 226619 限频） | `orchestrator_impl.rs`、`orchestrator_lifecycle.rs` | ~15–22 s |
+   | `bootstrap_deploy_target` 增加快速幂等探测：单条 SSH 核验 workdir / `.model_key` / TLS / sshd 加固，全齐直接返回 | `orchestrator_ssh.rs` | ~8–15 s（省 4–5 次 SSH + su 提权） |
+   | 已加固实例跳过复用分支的 20s sshd 探活盲等 | `orchestrator_lifecycle.rs` | ~20 s |
+
+2. **vLLM venv 快照下载恢复**（覆盖新建实例 / 换卡型场景）：
+   - `[cloud] vllm_venv_snapshot_base_url` 指向预装 vLLM ≥0.31.0 的 venv 快照目录；按 Python 版本自动拼接 `vllm-venv.tar.gz`（稳定版）或 `vllm-venv312.tar.gz`（nightly）。
+   - 引擎探测版本不达标时，优先 `curl -fLsS --retry 2 <base>/<venv>.tar.gz | tar -xzf` 恢复到 `$HOME/.local/share/mangosteen`，再校验 `vllm --version`；达标即跳过数 GB wheel 冷装，下载/解压失败自动回落 uv 安装，不阻断部署。
+   - 常规 uv 安装成功后，后台 `setsid nohup` 打包当前 venv 到节点 `$HOME/.cache/mangosteen/vllm-snapshots/<venv>.tar.gz`（`GZIP=-1` + 排除 `__pycache__`/`*.pyc`），不阻塞部署；将该文件托管到 HTTP/OSS 并在配置里填入基址，后续新节点即可秒级恢复。
+   - 实现位于 `crates/engine/src/vllm_snapshot.rs`（配置字段贯穿 `core::CloudConfig` → `gateway` → `EngineInstallParams` / `EngineDownloadParams` → `vllm.rs`），含本地 `file://` fixture 端到端恢复与幂等单测。
 
 **目标口径**：热启动（复用停机实例）2–4 min；新实例 + venv 快照 5–6 min；纯新实例冷装经 P0+P1 后约 9–10 min。
 

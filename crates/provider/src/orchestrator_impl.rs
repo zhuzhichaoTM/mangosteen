@@ -255,7 +255,7 @@ impl CloudOrchestrator {
                     }
                 };
 
-            match self.wait_until_running(driver, &mut instance, engine_port) {
+            match self.wait_until_running(driver, &mut instance, engine_port, 30) {
                 Ok(()) => {}
                 Err(e) => {
                     eprintln!("[cloud] ✗ {} 启动失败：{e}", instance.id);
@@ -293,11 +293,14 @@ impl CloudOrchestrator {
     ///
     /// `engine_port` 只用于超时错误里的提示（`None` 表示这次创建没有绑定
     /// 推理端口，例如「只开一台机器」的裸创建）。
+    /// `poll_secs` 为描述轮询粒度：新实例/批量创建用 30s 防 226619 限频；
+    /// 复用单台已知停机实例用 8s（仅查这一台，省 15–22s 开机等待）。
     fn wait_until_running(
         &self,
         driver: &dyn mangosteen_core::cloud::ProviderDriver,
         instance: &mut Instance,
         engine_port: Option<u16>,
+        poll_secs: u64,
     ) -> MnResult<()> {
         let deadline = Instant::now() + self.config.start_timeout;
         let mut started = false;
@@ -360,8 +363,10 @@ impl CloudOrchestrator {
                                 }
                             }
                             eprintln!(
-                                "[cloud] ⚠ 实例 {} 启动指令失败（{}），30s 后重试",
-                                instance.id, e
+                                "[cloud] ⚠ 实例 {} 启动指令失败（{}），{}s 后重试",
+                                instance.id,
+                                e,
+                                poll_secs.max(2)
                             );
                         }
                     }
@@ -396,7 +401,7 @@ impl CloudOrchestrator {
             // 把「等待中」误判成「部署失败」）。注意 poll_interval（2s）
             // 仍用于本地 HTTP 探活（wait_http_ready），那是本机 curl，
             // 不经过厂商 API，无需放宽。
-            std::thread::sleep(Duration::from_secs(30));
+            std::thread::sleep(Duration::from_secs(poll_secs.max(2)));
             *instance = driver.describe(&instance.id)?;
             if instance.network.ssh_password.is_none() {
                 instance.network.ssh_password = login_password.clone();
@@ -695,7 +700,7 @@ impl CloudOrchestrator {
         if instance.state == InstanceState::Stopped || instance.state == InstanceState::Created {
             instance = driver.start(instance_id)?;
         }
-        self.wait_until_running(driver, &mut instance, None)
+        self.wait_until_running(driver, &mut instance, None, 8)
     }
 
     /// 开机实例并等到 Running。
@@ -708,7 +713,7 @@ impl CloudOrchestrator {
         if instance.state == InstanceState::Stopped || instance.state == InstanceState::Created {
             instance = driver.start(instance_id)?;
         }
-        self.wait_until_running(driver, &mut instance, Some(plan.engine_port))
+        self.wait_until_running(driver, &mut instance, Some(plan.engine_port), 8)
     }
 
     /// 按 `(provider, instance_id)` 精确查找用户指定复用的实例。

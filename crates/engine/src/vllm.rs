@@ -32,6 +32,13 @@
 //! 「下到哪里」与「启动读哪里」始终是同一路径。返回 `Ok(Some(path))`
 //! 短路编排层默认 manifest 下载流程。
 
+#[path = "vllm_snapshot.rs"]
+mod vllm_snapshot;
+use vllm_snapshot::{
+    probe_version_ok, probe_vllm_version, trigger_background_snapshot,
+    vllm_snapshot_restore_script, vllm_version_line,
+};
+
 #[cfg(test)]
 use mangosteen_core::config::InferenceEngine;
 use mangosteen_core::engine_catalog::EngineDescriptor;
@@ -329,6 +336,7 @@ impl EnginePlugin for VllmEngine {
         let _github_proxy = p.github_proxy;
         let _sha256 = p.sha256;
         let _gpu_model = p.gpu_model;
+        let snapshot_base_url = p.venv_snapshot_url;
         // Triton/torch.compile JIT 需要 Python.h——很多 GPU 镜像无 python-dev
         // 且无 root，用户级解包 + sysconfig 覆盖（2080 节点实测必需）。
         // 必须在幂等短路**之前**：已装 vLLM 但缺头文件的节点同样会 JIT 失败。
@@ -350,29 +358,29 @@ impl EnginePlugin for VllmEngine {
         // PATH 需补 uv venv 与 ~/.local/bin：非交互 SSH 默认 PATH 不含。
         // 首行回传 `command -v` 的完整路径——编排层随后 `test -x <路径>`
         // 就绪检查；裸 `vllm` 相对路径会退出码 1（2026-12-07 实测）。
-        let probe = remote::ssh_exec(
-            target,
-            &format!(
-                "{VLLM_PATH_EXPORT}; \
-                 p=\"$(command -v vllm 2>/dev/null)\"; \
-                 if [ -n \"$p\" ]; then echo \"$p\"; vllm --version 2>/dev/null; \
-                 else echo missing; fi"
-            ),
-            60,
-        )?;
-        let probe = probe.trim();
+        let mut probe = probe_vllm_version(target)?.trim().to_string();
+        // P2 冷启动提速：版本不达标且配置了 venv 快照源时，优先下载解压
+        // 预装 venv（跳过数 GB torch/CUDA wheel 安装）；下载/校验失败
+        // 静默回落原 uv 安装，不阻断部署。
+        if !probe_version_ok(&probe, min_version) {
+            if let Some(base) = snapshot_base_url.map(str::trim).filter(|s| !s.is_empty()) {
+                let script = vllm_snapshot_restore_script(needs_nightly, base);
+                match remote::ssh_exec(target, &script, 900) {
+                    Ok(out) if out.contains("VLLM_SNAPSHOT_RESTORED=1") => {
+                        eprintln!("[vllm] ✓ venv 快照已恢复，重新校验版本");
+                        probe = probe_vllm_version(target)?.trim().to_string();
+                    }
+                    Ok(out) => eprintln!(
+                        "[vllm] ⚠ venv 快照未命中，回落 uv 安装：{}",
+                        out.trim().lines().last().unwrap_or("")
+                    ),
+                    Err(e) => eprintln!("[vllm] ⚠ venv 快照恢复失败（{e}），回落 uv 安装"),
+                }
+            }
+        }
         if probe != "missing" && !probe.is_empty() {
-            // probe 形如 `/usr/local/bin/vllm\n0.25.1` 或
-            // `/.../vllm\n0.36.0rc1.dev834+g489ff478f`；预发布版本含 rc/dev
-            // 段，不能要求所有点分数字都是 u64，否则夜间版永远被判为缺失。
-            let version_line = probe
-                .lines()
-                .map(str::trim)
-                .find(|l| {
-                    matches!(l.chars().next(), Some(c) if c.is_ascii_digit()) && l.contains('.')
-                })
-                .unwrap_or("");
-            if !version_line.is_empty() && version_at_least(version_line, min_version) {
+            let version_line = vllm_version_line(&probe);
+            if probe_version_ok(&probe, min_version) {
                 let bin = probe
                     .lines()
                     .find(|l| l.starts_with('/'))
@@ -427,6 +435,11 @@ impl EnginePlugin for VllmEngine {
             });
         }
         eprintln!("[vllm] 引擎已安装：{bin}");
+        // 后台打包 venv 快照（不阻塞本次部署）：节点可复用时首次安装只付
+        // 一次冷装成本，随后把 `$HOME/.cache/mangosteen/vllm-snapshots/`
+        // 下的 tar.gz 托管到 HTTP 并配置 `[cloud] vllm_venv_snapshot_base_url`，
+        // 新节点即可秒级恢复，避免重复下载数 GB wheel。
+        trigger_background_snapshot(target, needs_nightly);
         Ok(Some(bin))
     }
 

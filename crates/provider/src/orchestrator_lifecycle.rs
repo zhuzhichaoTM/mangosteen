@@ -100,7 +100,7 @@ impl CloudOrchestrator {
                     eprintln!("[cloud] ⚠ 实例 {} 启动指令失败：{e}", instance.id);
                 }
             }
-            self.wait_until_running(driver, &mut instance, Some(plan.engine_port))?;
+            self.wait_until_running(driver, &mut instance, Some(plan.engine_port), 8)?;
             force_reboot_if_unreachable(driver, &mut instance, &self.config)?;
             // 开机后恢复登录凭证：统一重置为固定密码 "1qaz@WSX"
             restore_login_credential(driver, &mut instance, &self.config);
@@ -193,7 +193,7 @@ impl CloudOrchestrator {
                         eprintln!("[cloud] ⚠ 实例 {} 启动指令失败：{e}", instance.id);
                     }
                 }
-                self.wait_until_running(driver, &mut instance, Some(plan.engine_port))?;
+                self.wait_until_running(driver, &mut instance, Some(plan.engine_port), 8)?;
                 eprintln!("[cloud] ✓ 实例 {} 已进入 Running 状态", instance.id);
                 // ## 优化：用探活循环替代固定 sleep(5)
                 //
@@ -201,7 +201,9 @@ impl CloudOrchestrator {
                 // 是盲等：就绪快的白等 5 秒，就绪慢的 5 秒又不够。
                 // 改为「探活成功或到达上限」的短轮询：就绪即走，最坏也不比
                 // 原来慢（上限 20s，仍给密码重置留足生效窗口）。
-                {
+                // 热启动已加固实例（deploy 密钥就绪）无需此盲等：密码重置
+                // 会被 restore_login_credential 幂等短路，直接进 SSH 验活。
+                if deploy_key_target(&instance).is_none() {
                     let host = instance.network.ssh_host.clone();
                     if let Some(h) = host {
                         let probe = mangosteen_platform::remote::SshTarget {

@@ -108,6 +108,8 @@ pub struct EngineDownloadParams<'a> {
     pub github_proxy: &'a str,
     pub sha256: &'a str,
     pub gpu_model: Option<&'a str>,
+    /// vLLM venv 快照基址（`[cloud] vllm_venv_snapshot_base_url`），其它引擎忽略。
+    pub venv_snapshot_url: Option<&'a str>,
 }
 
 /// 命中平台共享模型卷 `/model` 后的引擎侧落地参数（军规十一：入参 ≤5）。

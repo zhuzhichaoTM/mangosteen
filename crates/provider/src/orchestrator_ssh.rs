@@ -60,10 +60,39 @@ fn bootstrap_deploy_target(
     //    no，用户裁决）——root_key_target 验证失败，补装自然跳过；
     //    而补装内容在引导链 4b/4d 已做过，跳过无影响。补装兜底只对
     //    「未加固存量实例」（root 密码/密钥可用）有意义。
+    let workdir = config.remote_workdir.trim_end_matches('/').to_string();
+    let supports_tls = engine
+        .map(|e| e.capabilities().supports_tls)
+        .unwrap_or(true);
     if let Some(target) = deploy_key_target(instance) {
+        // 热启动快速幂等探测（2026-12-27）：停机实例复用时所有补齐项通常
+        // 已在首轮引导完成。先以**单条 SSH** 核验 workdir / .model_key /
+        // TLS / sshd 加固，全齐则直接返回，省去下方 4–5 次串行 SSH
+        // （含一次 su 提权加固），把热启动引导压到 ~1s。
+        let tls_check = if supports_tls {
+            "[ -s \"$d/tls/server.crt\" ] && [ -s \"$d/tls/server.key\" ] && "
+        } else {
+            ""
+        };
+        let quick = format!(
+            "d='{workdir}'; \
+             [ -d \"$d\" ] && [ -s \"$d/tls/.model_key\" ] && {tls_check}\
+             [ -f /etc/ssh/sshd_config.d/99-mangosteen.conf ] && \
+             grep -q '^PermitRootLogin no' /etc/ssh/sshd_config.d/99-mangosteen.conf && \
+             echo ready || echo incomplete"
+        );
+        if mangosteen_platform::remote::ssh_exec(&target, &quick, 10)
+            .map(|out| out.contains("ready"))
+            .unwrap_or(false)
+        {
+            eprintln!(
+                "[cloud] ✓ 实例 {} deploy 密钥认证已就绪（快速幂等命中，跳过补齐）",
+                instance.id
+            );
+            return Ok(target);
+        }
         // deploy 密钥通道可用（加固后仍有效）——用 deploy 身份（家目录可写）
         // 幂等补齐 workdir / aria2 / TLS 证书；均不需要 root。
-        let workdir = config.remote_workdir.trim_end_matches('/').to_string();
         // workdir 残留清理（2026-11-19 实测根因）：root 引导链（4d-4）
         // 下载的损坏 llama.tar.gz 属主 root，deploy 的 node-config
         // rm/覆盖均 Permission denied → 部署死路。
@@ -110,9 +139,6 @@ fn bootstrap_deploy_target(
         // 引擎能力判断（2026-11-25 用户裁决）：仅 supports_tls=true 的
         // 引擎（llama.cpp）生成证书并打印就绪日志；Strata 等不支持的
         // 引擎跳过生成与日志。engine=None（旧调用路径）按生成处理。
-        let supports_tls = engine
-            .map(|e| e.capabilities().supports_tls)
-            .unwrap_or(true);
         if supports_tls {
             let tls_cmd = format!(
                 "mkdir -p {workdir}/tls && \

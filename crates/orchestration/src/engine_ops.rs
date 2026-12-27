@@ -128,6 +128,7 @@ pub fn engine_pre_download_hook(
     llama_server_url: String,
     github_proxy: String,
     llama_server_sha256: String,
+    vllm_venv_snapshot_base_url: Option<String>,
 ) -> mangosteen_provider::orchestrator::EnginePreDownloadHook {
     std::sync::Arc::new(move |target, workdir, engine, gpu_model| {
         mangosteen_engine::node::ensure_engine_binary(mangosteen_engine::EngineInstallParams {
@@ -138,6 +139,7 @@ pub fn engine_pre_download_hook(
             github_proxy: &github_proxy,
             sha256: Some(&llama_server_sha256),
             gpu_model,
+            venv_snapshot_url: vllm_venv_snapshot_base_url.as_deref(),
         })
     })
 }

@@ -513,6 +513,7 @@ impl Orchestrator {
                 github_proxy: &cfg.cloud.github_proxy,
                 sha256: Some(&cfg.cloud.llama_server_sha256),
                 gpu_model: gpu_model.as_deref(),
+                venv_snapshot_url: cfg.cloud.vllm_venv_snapshot_base_url.as_deref(),
             })
         {
             return Err(stage_fail(sink, DeployStage::Configuring, e.to_string()));
@@ -806,6 +807,7 @@ impl Orchestrator {
                 github_proxy: &cfg.cloud.github_proxy,
                 sha256: Some(&cfg.cloud.llama_server_sha256),
                 gpu_model: gpu_model.as_deref(),
+                venv_snapshot_url: cfg.cloud.vllm_venv_snapshot_base_url.as_deref(),
             })
         {
             return Err(stage_fail(sink, DeployStage::Configuring, e.to_string()));

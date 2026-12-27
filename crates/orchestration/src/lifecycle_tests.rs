@@ -313,6 +313,7 @@ fn test_orchestrator(driver: MockDriver) -> (Orchestrator, Arc<AtomicU64>) {
             String::new(),
             String::new(),
             String::new(),
+            None,
         )),
         ..OrchestratorConfig::default()
     };

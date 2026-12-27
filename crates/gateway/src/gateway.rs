@@ -183,6 +183,7 @@ impl GatewayBuilder {
                         self.config.cloud.llama_server_url.clone(),
                         self.config.cloud.github_proxy.clone(),
                         self.config.cloud.llama_server_sha256.clone(),
+                        self.config.cloud.vllm_venv_snapshot_base_url.clone(),
                     ),
                 ),
                 ..Default::default()
