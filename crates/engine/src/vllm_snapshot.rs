@@ -83,11 +83,14 @@ pub(super) fn vllm_snapshot_save_script(py312: bool) -> String {
          [ -x \"$VENV/bin/python\" ] || exit 0\n\
          SNAPDIR=\"$HOME/.cache/mangosteen/vllm-snapshots\"\n\
          mkdir -p \"$SNAPDIR\" || exit 0\n\
+         LOG=\"$SNAPDIR/build.log\"\n\
+         echo \"[$(date +%FT%T)] snapshot start $NAME\" >> \"$LOG\"\n\
          TMP=\"$SNAPDIR/.$NAME.tar.gz.$$\"\n\
          if GZIP=-1 tar --exclude='__pycache__' --exclude='*.pyc' -czf \"$TMP\" -C \"$DEST\" \"$NAME\"; then\n\
            mv -f \"$TMP\" \"$SNAPDIR/$NAME.tar.gz\"\n\
-           echo \"[vllm] venv 快照已生成：$SNAPDIR/$NAME.tar.gz\"\n\
+           echo \"[$(date +%FT%T)] snapshot ready $SNAPDIR/$NAME.tar.gz\" >> \"$LOG\"\n\
          else\n\
+           echo \"[$(date +%FT%T)] snapshot failed\" >> \"$LOG\"\n\
            rm -f \"$TMP\"\n\
          fi"
     )

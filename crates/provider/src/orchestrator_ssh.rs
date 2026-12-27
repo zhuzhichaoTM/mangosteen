@@ -74,11 +74,12 @@ fn bootstrap_deploy_target(
         } else {
             ""
         };
+        // 注意：99-mangosteen.conf 权限 600 root:root，deploy 无法读取内容，
+        // 只核验文件存在（sshd 加固由 bootstrap 幂等覆盖写保证内容正确）。
         let quick = format!(
             "d='{workdir}'; \
              [ -d \"$d\" ] && [ -s \"$d/tls/.model_key\" ] && {tls_check}\
              [ -f /etc/ssh/sshd_config.d/99-mangosteen.conf ] && \
-             grep -q '^PermitRootLogin no' /etc/ssh/sshd_config.d/99-mangosteen.conf && \
              echo ready || echo incomplete"
         );
         if mangosteen_platform::remote::ssh_exec(&target, &quick, 10)
