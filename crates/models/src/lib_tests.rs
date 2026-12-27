@@ -1127,3 +1127,18 @@ fn auto_context_tier_scales_64k_to_128k_and_256k_by_vram() {
         "native 32K 最多 2× 外推到 64K，不强推 128K/256K"
     );
 }
+
+#[test]
+fn qwen3_0_6b_smoke_enforce_eager_skips_cuda_graph_capture() {
+    use crate::qwen3_0_6b_vllm_smoke;
+    let spec = resolve(
+        qwen3_0_6b_vllm_smoke::MODEL_ID,
+        qwen3_0_6b_vllm_smoke::TEMPLATE,
+    )
+    .expect("内置 0.6B 模板解析");
+    assert!(
+        spec.extra_args.iter().any(|a| a == "--enforce-eager"),
+        "0.6B 冒烟模板应跳过 CUDA graph capture 以压缩冷启动耗时：{:?}",
+        spec.extra_args
+    );
+}

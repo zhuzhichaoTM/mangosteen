@@ -33,6 +33,8 @@ max_num_seqs: 16
 max_num_batched_tokens: 16384
 enable_prefix_caching: on
 enable_chunked_prefill: on
+# 0.6B 冒烟模型跳过 CUDA graph capture / torch.compile，压缩冷启动耗时
+enforce_eager: on
 gpu_memory_utilization: 0.85
 rope_scaling: yarn
 rope_factor: 2

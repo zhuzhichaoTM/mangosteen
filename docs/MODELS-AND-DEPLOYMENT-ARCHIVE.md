@@ -447,7 +447,37 @@ download_all_node_models（provision_download.rs）
 | 启动模型（拉引擎 + 健康检查） | 244.3 s | 30% | 拉起 vLLM 16.4 s + 远端 `/health` 就绪轮询 192 s + 健康检查/隧道 30.6 s |
 | 前置评估/选点、会话质量评估与状态落盘 | ~22 s | 3% | perf 汇总外开销 |
 
-> 热启动复用已装好 vLLM 的同型实例时，实例创建与引擎安装两段可大幅压缩；零下载把权重获取从数十分钟降至亚秒级。验证完成后已 `stop --all` 并 `cloud instances destroy` 销毁实例与磁盘，无计费节点残留。
+> 热启动复用已装好 vLLM 的同型实例时，实例创建与引擎安装两段可大幅压缩；零下载把权重获取从数十分钟降至亚秒级。该轮验证按当时口径已销毁实例与磁盘；**2026-12-27 起新口径见 §六：验证完成后只关机不销毁**。
+
+### 5.7 部署耗时代码级剖析与提速方案（2026-12-27）
+
+以 0.6B 冒烟实测 809s 为样本，逐段定位代码位置与根因：
+
+| 阶段 | 实测 | 代码位置 | 根因 |
+|---|---:|---|---|
+| 实例创建 + SSH 引导 | 503.4 s（62%） | `provision_download.rs:637` → `orchestrator_lifecycle.rs::provision_resources` → `orchestrator_impl.rs::wait_until_running` → `orchestrator_ssh.rs::bootstrap_deploy_target` | ① 平台最高 vLLM 镜像 `compshareImage-1t4y5aeosple` 为 **vLLM v0.25.1**，而 `VLLM_MIN_VERSION=0.31.0`，必须在 `engine_pre_download` 里 `uv pip install --upgrade-package vllm` 拉数 GB torch/CUDA wheel（uv 与腾讯云源已启用，pip 不是瓶颈）；② `wait_until_running` 为防 226619 限频按 **30s** 粒度 describe 轮询；③ bootstrap 串行 12+ 次 SSH；④ `uv cache clean` 清空 wheel 缓存，同型新实例无法复用 |
+| 节点配置 | 38.3 s（5%） | `orchestrator_node.rs::prepare_node_environment` + `engine::node::install_engine` + `vllm.rs::ensure_python_dev_headers` | bootstrap 已 apt 装 5 个包，node-config 因缺 `git` 再跑一次 `apt-get update && install` 并升级 curl/wget/tar/perl；`vllm --version` 同步 import 约 10s |
+| 模型下载 | 0.6 s | `provision_shared_model.rs` | 命中 `/model` 短路，已达最优 |
+| 拉起 vLLM 进程 | 16.4 s | `vllm.rs::start` | 同步 `vllm --version` + `sleep 3` 白等 |
+| 远端引擎就绪 | 192 s（24%） | `provision_commit.rs:266` ready-poll（原 5s 间隔） | 0.6B 权重仅 1.5G，加载不是主因；主要是 vLLM 首次 `torch.compile` / Triton JIT + CUDA graph capture；`TORCHINDUCTOR_CACHE_DIR` 默认 `/tmp`，关机即丢 |
+| 健康检查 | 30.0 s（4%） | `provision_commit.rs:421` `wait_http_ready_full`（原 2s 间隔） | 远端 `/health` 已 200 后本地隧道仍等待，需补诊断日志进一步定位 |
+
+**已落地提速改动（P0+P1，门禁全绿）**：
+
+| 改动 | 代码 | 预期节省 |
+|---|---|---|
+| bootstrap 一次装齐下载依赖（含 `git`），消除 node-config 第二次 apt | `orchestrator_ssh.rs::deps_cmd` | ~25–30 s |
+| 启动脚本移除同步 `vllm --version`、`sleep 3`→`sleep 1` | `vllm.rs::start` | ~10–14 s |
+| 编译缓存持久化到 `$HOME/.cache/mangosteen`（`TORCHINDUCTOR_CACHE_DIR` / `VLLM_CACHE_ROOT` / `XDG_CACHE_HOME`） | `vllm.rs::start` | 同节点重启复用 JIT，数十秒～分钟级 |
+| ready-poll 5s→2s、健康检查 2s→1s | `provision_commit.rs` | ~5–10 s |
+| 模板新增 `enforce_eager: on` → `--enforce-eager`，0.6B 冒烟模板启用 | `model_schema.rs`、`qwen3_0_6b_vllm_smoke.rs`、`vllm.rs::vllm_flag_kind` | 跳过 CUDA graph capture，预计 60–120 s |
+
+**后续 P2（消除 503s 冷装，达成全链路 5–10 min 的关键）**：
+1. **实例复用优先**：按 §六新口径只关机保留，venv + uv cache + torchinductor cache 全部留在盘上，同型实例热启动预计全链路 2–4 min。
+2. **venv / 编译缓存快照**：把已装好的 `~/.local/share/mangosteen/vllm-venv` 与 `.cache/mangosteen` 打成快照供新节点秒级解压（或构建预装 vLLM ≥0.31.0 的自定义镜像；平台现成镜像最高仅 v0.25.1），可把冷装 503s 压到 ~60s。
+3. **首启并行化**：bootstrap 中 TLS 证书/model-key/host-key 钉扎与引擎预下载无依赖，可并行执行；`engine_pre_download` 与 `apt` 也可并行。
+
+**目标口径**：热启动（复用停机实例）2–4 min；新实例 + venv 快照 5–6 min；纯新实例冷装经 P0+P1 后约 9–10 min。
 
 ---
 

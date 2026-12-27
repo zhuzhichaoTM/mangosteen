@@ -304,7 +304,8 @@ impl Orchestrator {
                         );
                         break;
                     }
-                    std::thread::sleep(Duration::from_secs(5));
+                    // 2s 短轮询：远端就绪后立刻推进，省去 5s 粒度量化延迟。
+                    std::thread::sleep(Duration::from_secs(2));
                 }
             }
         }
@@ -463,7 +464,7 @@ impl Orchestrator {
             let mut last = mangosteen_engine::remote::wait_http_ready_full(
                 &health,
                 slice,
-                Duration::from_secs(2),
+                Duration::from_secs(1),
                 api_key,
                 cacert,
             );
@@ -480,7 +481,7 @@ impl Orchestrator {
                 last = mangosteen_engine::remote::wait_http_ready_full(
                     &health,
                     slice,
-                    Duration::from_secs(2),
+                    Duration::from_secs(1),
                     api_key,
                     cacert,
                 );
@@ -490,7 +491,7 @@ impl Orchestrator {
             mangosteen_engine::remote::wait_http_ready_full(
                 &health,
                 timeout,
-                Duration::from_secs(2),
+                Duration::from_secs(1),
                 api_key,
                 cacert,
             )

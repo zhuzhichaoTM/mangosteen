@@ -668,6 +668,11 @@ impl ModelTemplateSchema for Qwen4VllmSchema {
         if raw.get_bool("enable_prefix_caching").unwrap_or(true) {
             extra_args.push("--enable-prefix-caching".into());
         }
+        // 小模型/冒烟模板可声明 enforce_eager: on 跳过 CUDA graph capture
+        // 与 torch.compile 编译，显著压缩首次拉起耗时（0.6B 实测可省分钟级）。
+        if raw.get_bool("enforce_eager").unwrap_or(false) {
+            extra_args.push("--enforce-eager".into());
+        }
         extra_args.push("--gpu-memory-utilization".into());
         extra_args.push(
             raw.get("gpu_memory_utilization")

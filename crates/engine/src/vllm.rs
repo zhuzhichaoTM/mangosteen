@@ -626,6 +626,12 @@ impl EnginePlugin for VllmEngine {
              # vLLM 启动脚本（由 mangosteen 自动生成）\n\
              # uv venv 安装的 vllm 在 ~/.local/share/mangosteen/vllm-venv/bin\n\
              {VLLM_PATH_EXPORT}\n\
+             # 持久编译缓存：默认 TORCHINDUCTOR_CACHE_DIR 在 /tmp，实例关机即丢；\n\
+             # 指向 $HOME 下的持久目录后，同节点重启可复用 Triton/torch.compile 产物。\n\
+             export XDG_CACHE_HOME=\"$HOME/.cache/mangosteen\"\n\
+             export TORCHINDUCTOR_CACHE_DIR=\"$HOME/.cache/mangosteen/torchinductor\"\n\
+             export VLLM_CACHE_ROOT=\"$HOME/.cache/mangosteen/vllm\"\n\
+             mkdir -p \"$TORCHINDUCTOR_CACHE_DIR\" \"$VLLM_CACHE_ROOT\"\n\
              {write_key}\
              # 密钥经环境变量注入（600 文件读取，不进 argv；见 download 上方说明）\n\
              if [ -s {key_file} ]; then export VLLM_API_KEY=\"$(cat {key_file})\"; fi\n\
@@ -642,12 +648,12 @@ impl EnginePlugin for VllmEngine {
              fi\n\
              pkill -9 -f '[v]llm serve' 2>/dev/null || true\n\
              sleep 1\n\
-             echo '=== vLLM 版本 ==='\n\
-             vllm --version 2>&1 | head -2\n\
+             # 不在启动关键路径同步执行 `vllm --version`（单次 import 约 10-15s）；\n\
+             # 版本已在引擎安装阶段确认，此处仅异步记入日志供排障。\n\
              echo '=== 启动 vLLM ... ==='\n\
              setsid nohup vllm {args_str} >> \"$LOG\" 2>&1 < /dev/null &\n\
              echo $! > \"$PID\"\n\
-             sleep 3\n\
+             sleep 1\n\
              echo started\n",
             probe_prefix = mangosteen_platform::curl::shell_prefix(&[], 3),
             VLLM_PATH_EXPORT = VLLM_PATH_EXPORT
@@ -891,6 +897,7 @@ fn vllm_flag_kind(flag: &str) -> VllmFlagKind {
         "--enable-auto-tool-choice",
         "--disable-flashinfer-autotune",
         "--language-model-only",
+        "--enforce-eager",
     ];
     if VALUE_FLAGS.contains(&flag) {
         VllmFlagKind::Value
@@ -1312,6 +1319,14 @@ mod served_name_and_offload_tests {
         assert!(matches!(
             vllm_flag_kind("--cpu-offload-gb"),
             VllmFlagKind::Value
+        ));
+    }
+
+    #[test]
+    fn enforce_eager_is_allowed_vllm_switch() {
+        assert!(matches!(
+            vllm_flag_kind("--enforce-eager"),
+            VllmFlagKind::Switch
         ));
     }
 

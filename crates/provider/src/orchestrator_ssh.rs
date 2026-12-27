@@ -248,20 +248,23 @@ fn bootstrap_deploy_target(
     // 快速路径：全部依赖已存在时跳过 apt-get update，避免在重试/复用实例上重复
     // 拉取软件包索引（全新实例首次仍会走 apt，但已装过的节点即秒过）。
     {
+        // 一次装齐 node-config 所需的全部下载依赖（含 git），避免后续
+        // prepare_node_environment 再触发一次 apt-get update + install。
+        // 2026-12-27 实测两次 apt 串行浪费 ~30s（第二次还升级 curl/wget/tar/perl）。
         let deps_cmd = "export DEBIAN_FRONTEND=noninteractive; \
             if command -v aria2c >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 && \
                command -v wget >/dev/null 2>&1 && command -v tar >/dev/null 2>&1 && \
-               command -v unzip >/dev/null 2>&1; then \
+               command -v unzip >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then \
               printf 'deps:'; \
-              for c in aria2c curl wget tar unzip; do printf \" $c\"; done; \
+              for c in aria2c curl wget tar unzip git; do printf \" $c\"; done; \
               echo ' (cached)'; \
             else \
               (apt-get update -y >/dev/null 2>&1 || true); \
-              (apt-get install -y aria2 curl wget tar unzip 2>/dev/null || \
-               dnf install -y aria2 curl wget tar unzip 2>/dev/null || \
-               yum install -y aria2 curl wget tar unzip 2>/dev/null || true); \
+              (apt-get install -y aria2 curl wget tar unzip git 2>/dev/null || \
+               dnf install -y aria2 curl wget tar unzip git 2>/dev/null || \
+               yum install -y aria2 curl wget tar unzip git 2>/dev/null || true); \
               printf 'deps:'; \
-              for c in aria2c curl wget tar unzip; do command -v $c >/dev/null 2>&1 && printf \" $c\"; done; \
+              for c in aria2c curl wget tar unzip git; do command -v $c >/dev/null 2>&1 && printf \" $c\"; done; \
               echo; \
             fi";
         // 网络瞬断重试（2026-12-03 用户裁决）：基础包安装经 su 提权走一条
