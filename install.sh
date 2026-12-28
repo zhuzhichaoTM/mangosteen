@@ -148,19 +148,23 @@ ensure_path() {
     *) export PATH="${INSTALL_DIR}:${PATH}" ;;
   esac
 
-  local shell_base profile candidates=()
+  local shell_base profile candidates=() preferred=""
   shell_base=$(basename "${SHELL:-/bin/sh}")
   case "$shell_base" in
     zsh)
-      candidates=("$HOME/.zshrc" "$HOME/.profile")
+      preferred="$HOME/.zshrc"
+      candidates=("$HOME/.zshrc" "$HOME/.zprofile" "$HOME/.profile")
       ;;
     bash)
+      preferred="$HOME/.bashrc"
       candidates=("$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile")
       ;;
     fish)
+      preferred="$HOME/.config/fish/config.fish"
       candidates=("$HOME/.config/fish/config.fish")
       ;;
     *)
+      preferred="$HOME/.profile"
       candidates=("$HOME/.profile")
       ;;
   esac
@@ -177,14 +181,11 @@ ensure_path() {
       ok "已写入 PATH 配置：${profile}"
     fi
   done
-  if [ "$written" -eq 0 ] && [ ! -f "$HOME/.profile" ] && [ "$shell_base" != "fish" ]; then
-    printf '\n# Added by Mangosteen installer\n%s\n' "$line" >> "$HOME/.profile"
-    ok "已写入 PATH 配置：${HOME}/.profile"
-  fi
-  if [ "$written" -eq 0 ] && [ "$shell_base" = "fish" ] && [ ! -f "$HOME/.config/fish/config.fish" ]; then
-    mkdir -p "$HOME/.config/fish"
-    printf '\n# Added by Mangosteen installer\n%s\n' "$line" >> "$HOME/.config/fish/config.fish"
-    ok "已写入 PATH 配置：${HOME}/.config/fish/config.fish"
+  # 交互 zsh/bash 不读 ~/.profile：默认配置缺失时按当前 shell 创建对应文件
+  if [ "$written" -eq 0 ] && [ ! -f "$preferred" ]; then
+    mkdir -p "$(dirname "$preferred")"
+    printf '\n# Added by Mangosteen installer\n%s\n' "$line" >> "$preferred"
+    ok "已写入 PATH 配置：${preferred}"
   fi
 }
 
