@@ -4,7 +4,7 @@
 环境变量：
   AUDIO_TASK       asr | tts
   AUDIO_BACKEND    whisper | kokoro
-  AUDIO_MODEL_DIR  模型目录（引擎建好的 /model 只读软链）
+  AUDIO_MODEL_DIR  模型目录（引擎建好的 /model 只读软链或私有卷本地副本）
   AUDIO_PORT       默认 8001
   AUDIO_DEVICE     auto | cpu | cuda
 """
@@ -33,7 +33,7 @@ def _select_device():
 
 
 def load_whisper():
-    """优先 CTranslate2（faster-whisper），否则直接加载 OpenAI .pt（transformers）。"""
+    """优先 CTranslate2（faster-whisper），否则加载 transformers Whisper 权重目录。"""
     if os.path.isfile(os.path.join(MODEL_DIR, "model.bin")):
         from faster_whisper import WhisperModel
 
@@ -43,29 +43,51 @@ def load_whisper():
             "kind": "faster-whisper",
             "model": WhisperModel(MODEL_DIR, device=device, compute_type=compute),
         }
-    if os.path.isfile(os.path.join(MODEL_DIR, "model.pt")) or os.path.isfile(
-        os.path.join(MODEL_DIR, "pytorch_model.bin")
-    ):
+    transformers_ok = any(
+        os.path.isfile(os.path.join(MODEL_DIR, name))
+        for name in ("model.safetensors", "model.pt", "pytorch_model.bin")
+    )
+    if transformers_ok and os.path.isfile(os.path.join(MODEL_DIR, "config.json")):
         import torch
         from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
         device = _select_device()
         dtype = torch.float16 if device == "cuda" else torch.float32
-        processor = WhisperProcessor.from_pretrained(MODEL_DIR)
+        processor = WhisperProcessor.from_pretrained(MODEL_DIR, local_files_only=True)
         model = WhisperForConditionalGeneration.from_pretrained(
-            MODEL_DIR, torch_dtype=dtype
+            MODEL_DIR, torch_dtype=dtype, local_files_only=True
         ).to(device)
         model.eval()
         return {"kind": "transformers", "model": model, "processor": processor, "device": device}
-    raise RuntimeError(f"Whisper 权重目录缺少 model.bin 或 model.pt：{MODEL_DIR}")
+    raise RuntimeError(
+        f"Whisper 权重目录缺少 model.bin 或（model.safetensors/model.pt + config.json）：{MODEL_DIR}"
+    )
 
 
 def load_kokoro():
-    from kokoro import KPipeline
+    """从本地目录加载 kokoro-v1_0.pth + config.json，绝不触发 HuggingFace 联网下载。"""
+    from kokoro import KModel, KPipeline
 
-    if not os.path.isdir(MODEL_DIR):
-        raise RuntimeError(f"Kokoro 权重目录不存在：{MODEL_DIR}")
-    return {"kind": "kokoro", "pipeline": KPipeline(lang_code="a", repo_folder=MODEL_DIR)}
+    cfg = os.path.join(MODEL_DIR, "config.json")
+    weights = os.path.join(MODEL_DIR, "kokoro-v1_0.pth")
+    if not os.path.isfile(cfg) or not os.path.isfile(weights):
+        raise RuntimeError(f"Kokoro 权重目录缺少 config.json 或 kokoro-v1_0.pth：{MODEL_DIR}")
+    device = _select_device()
+    kmodel = KModel(config=cfg, model=weights).to(device).eval()
+    return {
+        "kind": "kokoro",
+        "pipeline": KPipeline(lang_code="a", model=kmodel),
+        "voices_dir": os.path.join(MODEL_DIR, "voices"),
+    }
+
+
+def kokoro_voice_path(voice: str) -> str:
+    voices_dir = _engine["voices_dir"]
+    candidate = os.path.join(voices_dir, f"{voice}.pt")
+    if not os.path.isfile(candidate):
+        raise HTTPException(status_code=400, detail=f"本地 voices 目录缺少音色：{voice}")
+    # KPipeline.load_single_voice 对 .pt 结尾路径直接 torch.load，不走 HF Hub
+    return candidate
 
 
 def transcribe_whisper(audio_bytes: bytes, language=None, task="transcribe"):
@@ -95,9 +117,8 @@ def transcribe_whisper(audio_bytes: bytes, language=None, task="transcribe"):
     processor, model, device = eng["processor"], eng["model"], eng["device"]
     inputs = processor(samples, sampling_rate=16000, return_tensors="pt")
     input_features = inputs.input_features.to(device=device, dtype=model.dtype)
-    forced = processor.get_decoder_prompt_ids(language=language, task=task)
     with torch.no_grad():
-        predicted = model.generate(input_features, forced_decoder_ids=forced)
+        predicted = model.generate(input_features, language=language, task=task)
     text = processor.batch_decode(predicted, skip_special_tokens=True)[0]
     return text.strip(), {"language": language, "task": task}
 
@@ -106,8 +127,9 @@ def synthesize_kokoro(text: str, voice: str, speed: float, fmt: str):
     import numpy as np
 
     pipeline = _engine["pipeline"]
+    voice_file = kokoro_voice_path(voice)
     chunks = []
-    for _graphemes, _phonemes, audio in pipeline(text, voice=voice, speed=speed):
+    for _graphemes, _phonemes, audio in pipeline(text, voice=voice_file, speed=speed):
         chunks.append(np.asarray(audio, dtype=np.float32))
     if not chunks:
         raise RuntimeError("Kokoro 未生成音频")

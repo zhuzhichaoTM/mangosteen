@@ -109,14 +109,16 @@ impl GatewayServer {
             parsed.height = h;
         }
 
-        let model_hint = req.header("x-model").map(str::to_string);
+        // 优先 x-model 头，其次 JSON body 的 model 字段：OpenAI 风格客户端
+        // 通常只在请求体里传 model，不应该强制要求额外设置 x-model。
+        let model_hint = model_hint_from_request(req);
         let target = match self.backend_for_model(model_hint.as_deref()) {
             Ok(t) => t,
             Err(e) => return Response::error(&e),
         };
 
         let cfg = self.gateway.config();
-        let provider_id = cfg.media.provider_for_model(model_hint.as_deref());
+        let provider_id = cfg.media.provider_for_model(Some(&target.model_id));
         let provider = match provider_for(provider_id) {
             Some(p) => p,
             None => {

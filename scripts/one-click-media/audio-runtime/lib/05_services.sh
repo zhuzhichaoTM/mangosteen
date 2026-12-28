@@ -2,8 +2,8 @@
 services_main() {
     info "========== L4 启停服务 =========="
     ensure_dir "$LOG_DIR"
-    local start_sh="$WORKSPACE_DIR/audio_qi_dong.sh"
-    local stop_sh="$WORKSPACE_DIR/audio_guan_bi.sh"
+    local start_sh="$WORKSPACE_DIR/audio_qi_dong_$AUDIO_PORT.sh"
+    local stop_sh="$WORKSPACE_DIR/audio_guan_bi_$AUDIO_PORT.sh"
     cat > "$start_sh" <<EOF
 #!/usr/bin/env bash
 set -e

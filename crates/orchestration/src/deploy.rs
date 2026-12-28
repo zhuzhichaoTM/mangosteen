@@ -167,6 +167,15 @@ impl Orchestrator {
         //
         // 在 purge 前先保留同模型历史端口对，部署时直接复用，
         // 避免端口重新分配导致跳变（历史用 11435/8080，新部署却分到 11436/8081）。
+        // 但只有当该本地端口**未被其它活跃部署占用**时才允许复用——历史脏台账
+        // 可能都写着 11435，盲目复用会让多个模型抢同一个本地隧道端口。
+        let active_local_ports: std::collections::BTreeSet<u16> = self
+            .state
+            .list()?
+            .into_iter()
+            .filter(|rec| rec.status.is_active())
+            .filter_map(|rec| rec.plan.cloud.as_ref().map(|c| c.local_port))
+            .collect();
         let reuse_port_pair = self
             .state
             .list()?
@@ -181,7 +190,8 @@ impl Orchestrator {
             })
             .and_then(|rec| {
                 let c = rec.plan.cloud.as_ref()?;
-                Some((c.local_port, c.engine_port))
+                (c.local_port != 0 && !active_local_ports.contains(&c.local_port))
+                    .then_some((c.local_port, c.engine_port))
             });
         self.purge_model_deployments(&wanted_id)?;
 
@@ -322,41 +332,46 @@ impl Orchestrator {
     /// ## 映射规则
     ///
     /// `local_port = 11435 + N`，`remote_port = 8080 + N`，N 从 0 开始递增。
-    /// 端口对作为整体分配：本地端口唯一，远端端口跟随本地端口递增。
+    /// **本地端口全局唯一**：只看 `local_port` 是否被占用，不按
+    /// `(local_port, engine_port)` 端口对比较——因为媒体/音频引擎的远端
+    /// 端口由模板独占声明（8001/8002/8189/8188 等），不再随 N 递增。
     ///
     /// ## 分配策略
     ///
-    /// 1. 扫描台账中所有活跃部署的 `(local_port, engine_port)` 对；
-    /// 2. 找最小未被占用的偏移量 N；
+    /// 1. 扫描台账中所有活跃部署的 `local_port`；
+    /// 2. 找最小未被活跃部署占用、且本机 loopback 可绑定的偏移量 N；
     /// 3. 返回 `(11435+N, 8080+N)`。
     ///
     /// 只有 `ready` / `provisioning` 的记录才算占用——`stopped` / `failed`
     /// 的记录已释放端口，不阻塞新分配。
     pub(crate) fn allocate_port_pair(&self) -> (u16, u16) {
-        const LOCAL_BASE: u16 = 11435;
-        const REMOTE_BASE: u16 = 8080;
-        const MAX_PORTS: u32 = 565; // 11435..=11999 对应 8080..=8644
-
-        // 收集活跃部署已占用的 (local_port, engine_port) 对
-        let used_pairs: std::collections::BTreeSet<(u16, u16)> = self
+        let used_locals: std::collections::BTreeSet<u16> = self
             .state
             .list()
             .unwrap_or_default()
             .into_iter()
             .filter(|r| r.status.is_active())
-            .filter_map(|r| {
-                let c = r.plan.cloud?;
-                Some((c.local_port, c.engine_port))
-            })
+            .filter_map(|r| r.plan.cloud.as_ref().map(|c| c.local_port))
             .collect();
+        Self::pick_port_pair(&used_locals)
+    }
 
-        // 找最小未占用的偏移量 N
+    /// 纯函数版端口选择：跳过活跃部署占用的本地端口与本机已监听端口。
+    fn pick_port_pair(used_locals: &std::collections::BTreeSet<u16>) -> (u16, u16) {
+        const LOCAL_BASE: u16 = 11435;
+        const REMOTE_BASE: u16 = 8080;
+        const MAX_PORTS: u32 = 565; // 11435..=11999 对应 8080..=8644
+
         for n in 0..MAX_PORTS {
             let local = LOCAL_BASE + n as u16;
-            let remote = REMOTE_BASE + n as u16;
-            if !used_pairs.contains(&(local, remote)) {
-                return (local, remote);
+            if used_locals.contains(&local) {
+                continue;
             }
+            // 避开网关自身监听端口（如 11516）与其它本机进程占用的端口
+            if std::net::TcpListener::bind(("127.0.0.1", local)).is_err() {
+                continue;
+            }
+            return (local, REMOTE_BASE + n as u16);
         }
 
         // 端口耗尽时退回基准（让启动阶段报错而非分配阶段）
@@ -463,5 +478,38 @@ impl Orchestrator {
                 stock: spec.stock,
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod port_allocation_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn local_port_is_globally_unique_even_when_engine_ports_differ() {
+        // 两个活跃部署都写着 11435，但远端端口不同（8001/8002/8189）：
+        // 新部署绝不能拿到已占用的本地端口；远端端口按同序号顺延。
+        // 不固定断言 11436，因为本机可能已有活跃隧道监听该端口。
+        let used: BTreeSet<u16> = [11435].into_iter().collect();
+        let (local, remote) = Orchestrator::pick_port_pair(&used);
+        assert!(!used.contains(&local), "local port {local} 与活跃部署重叠");
+        assert_eq!(local as u32 - 11435, remote as u32 - 8080);
+        assert!(std::net::TcpListener::bind(("127.0.0.1", local)).is_ok());
+    }
+
+    #[test]
+    fn skips_locally_bound_ports() {
+        let bound = (11435..=11999).find_map(|p| {
+            std::net::TcpListener::bind(("127.0.0.1", p))
+                .ok()
+                .map(|l| (p, l))
+        });
+        let Some((port, listener)) = bound else {
+            return;
+        };
+        let (local, _) = Orchestrator::pick_port_pair(&BTreeSet::new());
+        assert_ne!(local, port);
+        drop(listener);
     }
 }

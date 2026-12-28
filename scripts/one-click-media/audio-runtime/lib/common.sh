@@ -1,5 +1,6 @@
 #!/bin/bash
 log()  { echo "[audio] $*"; }
+info() { log "$*"; }
 ok()   { echo "[audio][OK] $*"; }
 warn() { echo "[audio][WARN] $*" >&2; }
 err()  { echo "[audio][ERR] $*" >&2; }

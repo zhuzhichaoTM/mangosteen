@@ -37,7 +37,7 @@ pub const SDXL_REPLICA_BUNDLE: &[u8] =
 
 /// SDXL 载荷 SHA256（`bash scripts/one-click-media/build-bundles.sh` 固化）。
 pub const SDXL_REPLICA_BUNDLE_SHA256: &str =
-    "7dcd9aeab8b4ac0496545eacd335fadac5f2788ae660d274677a48a7d63c7043";
+    "97e2287fdefd36b859bdb26886c37d0859bf67bc4cd65fd1cce5d3d48054d56a";
 
 /// 通用内嵌部署载荷描述（编译期字节 + SHA256 + 远端解包目录）。
 #[derive(Debug, Clone, Copy)]

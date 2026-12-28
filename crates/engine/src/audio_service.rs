@@ -6,7 +6,8 @@
 //! `/v1/audio/transcriptions`、`/v1/audio/translations`、`/v1/audio/speech`。
 //! 运行时代码与冻结依赖由 `scripts/one-click-media/audio-runtime` 生成的
 //! `audio-runtime/deploy-bundle.tar.gz` 编译期内嵌，经 SSH stdin 上传 + SHA256
-//! 强校验 + 幂等 `install.sh` 落位；权重从 `/model` 只读共享卷建软链，零下载。
+//! 强校验 + 幂等 `install.sh` 落位；权重从 `/model` 共享卷复用（公开卷只读软链，
+//! root-only 私有卷经平台提权通道本地拷贝到 workdir，绝不写共享卷或联网下载）。
 
 use mangosteen_core::engine_catalog::EngineDescriptor;
 #[cfg(test)]
@@ -31,7 +32,7 @@ pub const AUDIO_RUNTIME_BUNDLE: &[u8] =
 
 /// 载荷 SHA256（`bash scripts/one-click-media/build-bundles.sh` 固化）。
 pub const AUDIO_RUNTIME_BUNDLE_SHA256: &str =
-    "96a6bf75c935194f0331b48a7b60017a2475882cf5748a4c081d99bf7c60942d";
+    "6066e12c19a080a468a99853c9f8bf125a54ed139546731573a90d67c1aacd62";
 
 pub const AUDIO_BUNDLE: NamedBundle = NamedBundle {
     name: "audio-runtime",
@@ -75,12 +76,95 @@ impl AudioServiceEngine {
             .unwrap_or(8001)
     }
 
-    fn repo_from_url(download_url: Option<&str>) -> String {
+    fn repo_from_args_or_url(extra_args: &[String], download_url: Option<&str>) -> String {
+        let from_flag = Self::flag_value(extra_args, "--audio-repo");
+        if !from_flag.is_empty() {
+            return from_flag.to_string();
+        }
         shared_model_candidates(download_url)
             .first()
             .and_then(|c| c.rsplit('/').next())
             .unwrap_or("")
             .to_string()
+    }
+
+    /// 探测单个目录是否包含可直接读取的权重文件。
+    fn probe_weights(target: &SshTarget, dir: &str, sudo: bool) -> bool {
+        let cmd = format!(
+            "d={dir}; [ -d \"$d\" ] || exit 1; \
+             for f in \"$d\"/model.bin \"$d\"/model.pt \"$d\"/pytorch_model.bin \
+                       \"$d\"/model.safetensors \"$d\"/*.onnx \"$d\"/*.pth; do \
+               [ -s \"$f\" ] && exit 0; \
+             done; exit 1",
+            dir = shell_quote(dir),
+        );
+        let out = if sudo {
+            remote::ssh_exec_with_sudo(target, &cmd, 60)
+        } else {
+            remote::ssh_exec(target, &cmd, 30)
+        };
+        out.is_ok()
+    }
+
+    /// 平台私有共享卷（root 700）经提权通道拷贝为 workdir 本地实体目录，不写 `/model`。
+    fn copy_private_weights(
+        target: &SshTarget,
+        workdir: &str,
+        port: u16,
+        src: &str,
+    ) -> MnResult<String> {
+        // 权重目录独立于 bundle 且按端口隔离：bundle 重新解压或其它音频
+        // 部署都不会触碰本端口的提权拷贝文件，避免权限与权重覆盖冲突。
+        let root = format!("{}/audio-models/{port}", workdir.trim_end_matches('/'));
+        let dst = format!("{root}/active");
+        let owner = &target.user;
+        let cmd = format!(
+            "set -e; root={root}; dst={dst}; mark=\"$dst/.shared-origin\"; \
+             if [ -f \"$mark\" ] && [ \"$(cat \"$mark\")\" = {src} ]; then exit 0; fi; \
+             rm -rf \"$dst\"; mkdir -p \"$dst\"; cp -a {src}/. \"$dst\"/; \
+             chown -R {owner}:{owner} \"$root\"; \
+             echo {src} > \"$mark\"; chown {owner}:{owner} \"$mark\"; echo copied",
+            root = shell_quote(&root),
+            dst = shell_quote(&dst),
+            src = shell_quote(src),
+            owner = shell_quote(owner),
+        );
+        remote::ssh_exec_with_sudo(target, &cmd, 600)?;
+        Ok(dst)
+    }
+
+    /// 统一解析音频权重目录：优先公开卷只读软链，私有卷提权本地拷贝。
+    fn ensure_weights(
+        target: &SshTarget,
+        workdir: &str,
+        repo: &str,
+        port: u16,
+        preferred: Option<&str>,
+    ) -> MnResult<String> {
+        let dirs: Vec<String> = match preferred {
+            Some(dir) => vec![dir.to_string()],
+            None => vec![
+                format!("/model/ModelScope/{repo}"),
+                format!("/model/HuggingFace/{repo}"),
+                format!("/model/Sinapisai/{repo}"),
+            ],
+        };
+        for dir in &dirs {
+            if Self::probe_weights(target, dir, false) {
+                return Ok(dir.clone());
+            }
+        }
+        for dir in &dirs {
+            if Self::probe_weights(target, dir, true) {
+                return Self::copy_private_weights(target, workdir, port, dir);
+            }
+        }
+        Err(MnError::Network {
+            stage: "音频共享权重探测".to_string(),
+            reason: format!(
+                "未在 /model 共享卷找到 `{repo}` 的有效权重（需要 model.bin / model.pt / model.safetensors / *.onnx / *.pth）。现象：共享卷未命中或私有目录不可读；上下文：audio-service 仅支持 /model 零外网下载复用；建议：确认节点已挂载 40T 只读共享卷、包含该仓库，且平台提权凭证可用后重试"
+            ),
+        })
     }
 
     /// 安装 audio-runtime 并软链共享权重（两种 provisioning 路径共用）。
@@ -90,23 +174,16 @@ impl AudioServiceEngine {
         workdir: &str,
         extra_args: &[String],
         shared_dir: &str,
+        repo: &str,
     ) -> MnResult<()> {
         let wd = workdir.trim_end_matches('/');
         let task = Self::flag_value(extra_args, "--audio-task");
         let backend = Self::flag_value(extra_args, "--audio-backend");
-        let repo = shared_dir
-            .rsplit('/')
-            .take(2)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("/");
         let model_id = repo.rsplit('/').next().unwrap_or("audio-model").to_string();
         let env: &[(&str, &str)] = &[
             ("AUDIO_TASK", task),
             ("AUDIO_BACKEND", backend),
-            ("AUDIO_REPO", repo.as_str()),
+            ("AUDIO_REPO", repo),
             ("AUDIO_MODEL_ID", model_id.as_str()),
             ("AUDIO_MODEL_DIR", shared_dir),
             ("AUDIO_PORT", &Self::port_from_args(extra_args).to_string()),
@@ -159,38 +236,20 @@ impl EnginePlugin for AudioServiceEngine {
         Ok(Some(install_sh))
     }
 
-    /// 通用 framework 所有权：在编排层 30s 心跳保护下安装运行时 + 软链共享权重。
+    /// 通用 framework 所有权：在编排层 30s 心跳保护下安装运行时 + 准备共享权重。
     fn download_model(
         &self,
         target: &SshTarget,
         workdir: &str,
         plan: &mangosteen_core::plan::CloudPlan,
     ) -> MnResult<Option<String>> {
-        let repo = Self::repo_from_url(plan.download_url.as_deref());
-        let check = format!(
-            "for d in /model/ModelScope/{repo} /model/HuggingFace/{repo} /model/Sinapisai/{repo}; do \
-               [ -d \"$d\" ] || continue; \
-               for f in \"$d\"/model.bin \"$d\"/model.pt \"$d\"/pytorch_model.bin \"$d\"/*.onnx \"$d\"/*.safetensors; do \
-                 [ -s \"$f\" ] && {{ echo \"$d\"; exit 0; }}; \
-               done; \
-             done; exit 1",
-            repo = shell_quote(&repo),
-        );
-        let shared = remote::ssh_exec(target, &check, 30)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let Some(shared_dir) = shared else {
-            return Err(MnError::Network {
-                stage: "音频共享权重探测".to_string(),
-                reason: format!(
-                    "未在 /model 共享卷找到 `{repo}` 的有效权重（需要 model.bin / model.pt / *.onnx / *.safetensors）。现象：共享卷未命中；上下文：audio-service 仅支持 /model 零下载复用；建议：确认节点已挂载 40T 只读共享卷并包含该仓库后重试"
-                ),
-            });
-        };
-        self.install_runtime(target, workdir, &plan.engine.extra_args, &shared_dir)?;
+        let repo =
+            Self::repo_from_args_or_url(&plan.engine.extra_args, plan.download_url.as_deref());
+        let port = Self::port_from_args(&plan.engine.extra_args);
+        let shared_dir = Self::ensure_weights(target, workdir, &repo, port, None)?;
+        self.install_runtime(target, workdir, &plan.engine.extra_args, &shared_dir, &repo)?;
         Ok(Some(format!(
-            "{}/audio-runtime/models/active",
+            "{}/audio-runtime/models/active_{port}",
             workdir.trim_end_matches('/')
         )))
     }
@@ -205,13 +264,23 @@ impl EnginePlugin for AudioServiceEngine {
         format!("{}/audio-runtime/models", workdir.trim_end_matches('/'))
     }
 
-    /// 共享卷命中时仍须完成 audio-runtime 的安装（pip 依赖 + 服务代码 + 软链）。
+    /// 共享卷命中时仍须完成 audio-runtime 的安装（pip 依赖 + 服务代码 + 软链/本地副本）。
     fn prepare_shared_model(&self, params: SharedModelReadyParams<'_>) -> MnResult<()> {
+        let repo = Self::repo_from_args_or_url(params.extra_args, None);
+        let port = Self::port_from_args(params.extra_args);
+        let shared_dir = Self::ensure_weights(
+            params.target,
+            params.workdir,
+            &repo,
+            port,
+            Some(params.shared_dir),
+        )?;
         self.install_runtime(
             params.target,
             params.workdir,
             params.extra_args,
-            params.shared_dir,
+            &shared_dir,
+            &repo,
         )
     }
 
@@ -223,8 +292,8 @@ impl EnginePlugin for AudioServiceEngine {
     ) -> MnResult<()> {
         let wd = workdir.trim_end_matches('/');
         let port = Self::port_from_args(&launch.args);
-        let script = format!("{wd}/audio_qi_dong.sh");
-        let stop = format!("{wd}/audio_guan_bi.sh");
+        let script = format!("{wd}/audio_qi_dong_{port}.sh");
+        let stop = format!("{wd}/audio_guan_bi_{port}.sh");
         let log = format!("{wd}/audio-{port}.log");
         let pid = format!("{wd}/audio-{port}.pid");
         let probe = format!(
@@ -234,6 +303,8 @@ impl EnginePlugin for AudioServiceEngine {
         let remote_script = format!(
             r#"#!/usr/bin/env bash
 set -u
+LOG={log}
+PID={pid}
 if {probe} >/dev/null 2>&1 && pgrep -f '[a]udio_server:app.*--port {port}' >/dev/null 2>&1; then
   echo 'audio-service 已在运行，跳过启动'
   exit 0
@@ -274,7 +345,7 @@ echo started
 
     fn stop_on_port(&self, target: &SshTarget, workdir: &str, port: u16) -> MnResult<()> {
         let wd = workdir.trim_end_matches('/');
-        let stop = format!("{wd}/audio_guan_bi.sh");
+        let stop = format!("{wd}/audio_guan_bi_{port}.sh");
         let pid_file = format!("{wd}/audio-{port}.pid");
         let script = format!(
             r#"#!/usr/bin/env bash
@@ -309,11 +380,13 @@ echo stopped"#,
         let wd = workdir.trim_end_matches('/');
         let cmd = format!(
             "echo '--- audio-{port}.log ---'; tail -30 {log} 2>/dev/null || true; \
-             echo '--- audio-install.log ---'; tail -20 {wd}/audio-runtime-install.log 2>/dev/null || true; \
+             echo '--- audio-install.log ---'; tail -20 {install_log} 2>/dev/null || true; \
              echo '--- nvidia-smi ---'; nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv 2>/dev/null || true",
             port = port,
             log = shell_quote(&format!("{wd}/audio-{port}.log")),
-            wd = shell_quote(wd),
+            install_log = shell_quote(&format!(
+                "{wd}/audio-install-logs-{port}/install.log"
+            )),
         );
         let tail =
             remote::ssh_exec(target, &cmd, 30).unwrap_or_else(|_| "(远端诊断失败)".to_string());

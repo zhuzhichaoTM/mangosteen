@@ -955,6 +955,10 @@ impl ModelTemplateSchema for AudioServiceSchema {
             extra_args.push("--audio-runtime-bundle".into());
             extra_args.push(bundle.trim().to_string());
         }
+        if let Some(repo) = raw.get("repository") {
+            extra_args.push("--audio-repo".into());
+            extra_args.push(repo.trim().to_string());
+        }
 
         Ok(ModelDeploySpec {
             template_name: raw.name.clone(),

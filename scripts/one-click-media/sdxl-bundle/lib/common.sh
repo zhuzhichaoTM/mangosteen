@@ -2,6 +2,7 @@
 # 通用日志与工具函数
 
 log()  { echo "[sdxl] $*"; }
+info() { log "$*"; }
 ok()   { echo "[sdxl][OK] $*"; }
 warn() { echo "[sdxl][WARN] $*" >&2; }
 err()  { echo "[sdxl][ERR] $*" >&2; }

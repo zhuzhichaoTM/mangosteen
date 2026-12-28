@@ -2,7 +2,8 @@
 # L3/L4 权重软链与资产：只读 /model 共享卷，零下载复用
 
 link_shared_dir() {
-    local name="$1" src="$2" dst="$COMFY_DIR/models/$name"
+    local name="$1" src="$2"
+    local dst="$COMFY_DIR/models/$name"
     [ -d "$src" ] || return 0
     if [ -L "$dst" ]; then
         [ "$(readlink "$dst")" = "$src" ] && return 0
@@ -42,7 +43,9 @@ models_main() {
     info "========== L3 权重软链与资产 =========="
     ensure_dir "$COMFY_DIR/models" "$COMFY_DIR/input" "$COMFY_DIR/output" "$COMFY_DIR/user/default/workflows"
     local d
-    for d in checkpoints diffusion_models loras controlnet vae text_encoders upscale_models embeddings clip clip_vision style_models; do
+    # checkpoints 必须保持 workdir 内实体目录：主权重软链要写入其中，
+    # 若把整个目录链到只读 /model/comfyui/models/checkpoints 会写共享卷失败。
+    for d in diffusion_models loras controlnet vae text_encoders upscale_models embeddings clip clip_vision style_models; do
         if [ "$SKIP_MODEL_DOWNLOAD" != "1" ]; then
             link_shared_dir "$d" "$SHARED_COMFY_MODELS/$d"
         fi
