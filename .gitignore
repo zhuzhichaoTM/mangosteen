@@ -69,3 +69,7 @@ config/config.toml
 *.temp
 # 官方工作流模板的本地校准副本（非运行时依赖）
 /scripts/one-click-media/.refs/
+
+# Python 字节码缓存
+__pycache__/
+*.pyc

@@ -73,3 +73,32 @@ mangosteen deploy cosyvoice3-0.5b --gpu-model RTX4090 --watch
   `AutoModel` 前仅替换 CosyVoice 的 `load_wav` 为 `soundfile.read` + `torchaudio.transforms.Resample`，
   并在依赖阶段卸载 `torchcodec`，不改动共享卷或基础镜像。
 
+## CosyVoice3-0.5B 能力测试
+
+`test_cosyvoice3_capabilities.py`（仅标准库）覆盖中文短句、长句与数字标点、
+中英混读、语速调节、流式 PCM、3 秒零样本音色克隆、音色注册→合成→删除闭环、错误输入与
+`X-AIGC-Generated: 1` 显式标识，并校验 WAV/PCM 采样率、时长与非静音 RMS。
+
+经平台网关测试 OpenAI 兼容 `/v1/audio/speech`：
+
+```bash
+python3 scripts/one-click-media/test_cosyvoice3_capabilities.py \
+  --base http://127.0.0.1:11516/v1 \
+  --api-key-file "$HOME/Library/Application Support/mangosteen/gateway.key" \
+  --save-dir /tmp/cosyvoice3-samples
+```
+
+直连部署隧道测试全部能力（含克隆、音色注册、流式 PCM；参考音频取 CosyVoice 仓库
+`asset/zero_shot_prompt.wav`，约 3.5 秒 24kHz）：
+
+```bash
+python3 scripts/one-click-media/test_cosyvoice3_capabilities.py \
+  --base http://127.0.0.1:11435 --extended \
+  --prompt-wav /tmp/cosyvoice3-samples/zero_shot_prompt.wav \
+  --save-dir /tmp/cosyvoice3-samples
+```
+
+网关当前仅收口 `/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations`，
+并透传 `X-AIGC-Generated: 1`（不透传 `X-Sample-Rate`，采样率以 WAV fmt 为准）；
+`/v1/audio/speech/clone`、`/v1/voices/*` 与 `/health` 等扩展端点需直连部署隧道或远端 8003。
+
