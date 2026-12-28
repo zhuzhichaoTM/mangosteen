@@ -87,84 +87,25 @@ mangosteen stop <部署ID>       # 或 mangosteen stop --all --yes
 
 完整命令见 [`docs/COMMANDS.md`](docs/COMMANDS.md)，上手流程见 [`docs/FIRST-USE.md`](docs/FIRST-USE.md)。
 
-## 架构（UML 4+1 视图）
+## 架构
 
-### 用例视图（Use Case）
-
-参与者：终端用户、CLI / Web 控制台、外部 AI 客户端（WorkBuddy、Claude Code、OpenAI SDK）。
-
-| 用例 | 流程 |
-|------|------|
-| 安装与自检 | 一键安装 → `mangosteen doctor`（硬件、配置、端口、云厂商、网关密钥 5 项全 OK） |
-| 配置云凭证 | 注册优云智算 → `mangosteen cloud key` 写入 AccessKey，自动启用厂商 |
-| 选点预览 | `cloud pick --explain` / `cloud cheapest`（不创建实例、不计费） |
-| 部署模型 | `deploy <模型>` → 评估 → 选点 → 配置 → 下载 → 启动 → SSH 隧道 → 就绪 |
-| 推理调用 | 通过 `http://127.0.0.1:11516/v1` 使用 OpenAI / Anthropic 协议、流式与 Agent 工具调用 |
-| 接入外部客户端 | `connect agent workbuddy` / `connect agent claude` 写入客户端配置 |
-| 生命周期管理 | `ui` / `serve` / `status` / `ps` / `stop`（台账即时落盘，避免忘关计费） |
-
-### 逻辑视图（Logical）
-
-五层静态结构，依赖严格自上而下，`platform` 为唯一最底层：
+分层依赖自上而下，由 `cargo test -p mangosteen-cli --test layering` 强制校验：
 
 ```
-cli / webui / session      交互层（只与网关对话，不直连引擎/厂商）
+cli / webui / session      交互层（只与网关对话）
         ↓
-gateway                    HTTP 服务、路由、OpenAI / Anthropic 协议（唯一收口）
+gateway                    HTTP 服务、路由、OpenAI 协议（唯一收口）
         ↓
-orchestration              资源评估、调度决策、部署编排、生命周期
+orchestration              资源评估、调度决策、部署与生命周期
         ↓
-engine / provider          引擎插件（llama.cpp / Strata / vLLM / ComfyUI） / GPU 节点供给
+engine / provider          推理引擎插件 / GPU 节点供给
         ↓
-core / models              领域契约、估算打分、内置模型模板
+core / models              领域模型、估算打分、内置模型模板
         ↓
-platform                   路径/进程/硬件/SSH/监控等 OS 适配（#[cfg] 内联）
+platform                   操作系统差异与基础能力（最底层）
 ```
 
-`engine` 与 `provider` 平级独立，由 `orchestration` 串联；分层约束由 `cargo test -p mangosteen-cli --test layering` 强制校验。
-
-### 进程视图（Process）
-
-网关进程（8 worker 线程池，监听 11516）统一接收 CLI / 前端 / 外部客户端请求，编排层驱动部署状态机；后台线程 `runprobe`（5s 探活 + 隧道自愈）、`sshmon`（20s 刷新登录信息）、`cloudmon`（5s 采集实例指标）维护运行态，部署阶段与状态即时落盘 `state.json`。
-
-```
-CLI / WebUI / WorkBuddy / Claude ──HTTP /v1/* & /api/*──▶ 网关进程 (127.0.0.1:11516)
-                                                        │ SSE 流式转发 · 部署状态机 · 台账落盘
-                                                        ▼
-                                               SSH 隧道（本地端口 → 云端引擎端口）
-                                                        ▼
-                                              云端节点：推理引擎进程
-```
-
-部署阶段：`评估 → 选点 → 节点配置 → 模型下载 → 启动引擎 → 隧道 → Ready`；状态机 `Planned → Provisioning → Ready → Stopped → Destroyed`（含 `Failed` 与探测自愈放行）。
-
-### 开发视图（Development）
-
-| 模块 | 职责 |
-|------|------|
-| `crates/cli` / `webui` / `session` | 命令行、内嵌单文件 HTML 控制台、会话持久化 |
-| `crates/gateway` | HTTP 服务、协议适配、54 条路由 |
-| `crates/orchestration` | 评估、调度、部署编排、生命周期 |
-| `crates/engine` / `provider` | 引擎插件与运行时 / 云厂商驱动与 SSH 隧道 |
-| `crates/core` / `models` / `platform` | 领域契约与纯算法 / 声明式内置模板（编译期自动发现）/ OS 适配 |
-| `scripts/` | 跨平台 Release 构建、模型权重预取 |
-
-### 物理视图（Physical）
-
-```
-本地（macOS / Linux / Windows Git Bash·WSL）
-  ├─ mangosteen 二进制 + 内嵌 WebUI（~/.local/bin）
-  ├─ 配置、secrets/cloud-*、gateway.key、部署台账 state.json
-  └─ 127.0.0.1:11516（OpenAI 入口 /v1，控制台 /）
-        │  SSH 隧道（ExitOnForwardFailure + 保活 + 自动重建）
-        ▼
-云端 GPU 节点（优云智算 compshare，按量计费）
-  ├─ 100G / 139G 系统盘 + 推理引擎 + 模型权重
-  ├─ 只读共享卷 /model（命中即零下载）
-  └─ 推理引擎进程（监听节点本地端口）
-```
-
-详细设计见 [`docs/DESIGN.md`](docs/DESIGN.md)。
+源码位于 `crates/`，详细设计见 [`docs/DESIGN.md`](docs/DESIGN.md)。
 
 ## 文档
 
