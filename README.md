@@ -115,7 +115,7 @@ platform                   操作系统差异与基础能力（最底层）
 ## 文档
 
 - [使用指南](docs/USAGE.md) · [命令全集](docs/COMMANDS.md) · [首次使用](docs/FIRST-USE.md)
-- [架构设计](docs/DESIGN.md) · [与 Ollama 的对比](docs/VERSUS-OLLAMA.md)
+- [架构设计](docs/DESIGN.md) · [MiniMax-H3 音视频工作流](docs/MINIMAX-H3-USAGE.md)
 - [模型与部署档案](docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md) · [模型权重清单](docs/MODEL-FILES-MANIFEST.md) · [公共模型库](docs/COMPSHARE-MODEL-LIBRARY.md)
 - [更新日志](docs/CHANGELOG.md)
 
