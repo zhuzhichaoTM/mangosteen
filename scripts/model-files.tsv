@@ -1,4 +1,5 @@
 # model_id|engine|repo|file|local_rel|size_bytes|sha256|role|required|strata_done
+# 范围：仅列走 aria2c 下载的 9 个内置模型；第 1/2 批 6 个媒体模型通过 /model 共享卷或内嵌 bundle 零下载复用，不在此清单内（见 scripts/one-click-media/README.md）
 qwen2.5-0.5b|llama.cpp|Qwen/Qwen2.5-0.5B-Instruct-GGUF|qwen2.5-0.5b-instruct-q4_k_m.gguf|models/qwen2.5-0.5b-instruct-q4_k_m.gguf|491400032|74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db|主权重 Q4_K_M|1|0
 qwen3.8-27b|llama.cpp|unsloth/Qwen3.8-27B-GGUF|Qwen3.8-27B-UD-Q4_K_M.gguf|models/Qwen3.8-27B-UD-Q4_K_M.gguf|16564259744|1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529|主权重 UD-Q4_K_M|1|0
 qwen3.8-27b|llama.cpp|unsloth/Qwen3.8-27B-GGUF|mmproj-BF16.gguf|models/mmproj-BF16.gguf|931146432|83ee4f4f205fa514161778c41df1ea14144faa0f713510893b63c2395f5c2d53|视觉编码器 mmproj（可选）|0|0

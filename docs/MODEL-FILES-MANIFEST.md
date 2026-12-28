@@ -1,7 +1,9 @@
 # Mangosteen 支持模型文件清单与 aria2c 一键下载
 
-> 数据来源：9 个内置 `default` 模型模板（`crates/models/src/*.rs` 的 `HASHES` 常量与模板正文）+ HuggingFace / hf-mirror 仓库元数据（`?blobs=true`）。
+> 数据来源：9 个走 aria2c 下载的 `default` 模型模板（`crates/models/src/*.rs` 的 `HASHES` 常量与模板正文）+ HuggingFace / hf-mirror 仓库元数据（`?blobs=true`）。
 > 本表由 `scripts/model-files.tsv` 生成，与 `scripts/download-models.sh --table` 严格同源；新增/调整模型时只需更新 TSV，脚本与文档同步生效。
+>
+> **范围说明（2026-12-28）**：当前内置模板共 15 个，其余 6 个媒体模型（`sdxl-base`、`z-image-turbo`、`qwen-image-edit-2511`、`kokoro-82m`、`whisper-large-v3-turbo`、`cosyvoice3-0.5b`）通过 `/model` 只读共享卷或编译期内嵌 `deploy-bundle.tar.gz` 实现零下载复用，不经过本清单的 aria2c 下载链路；`minimax-h3` 同为引擎自管 bundle，仅在此保留外挂权重说明。
 
 ## 一、模型总览
 

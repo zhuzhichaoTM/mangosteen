@@ -1613,13 +1613,39 @@ Tabs.register("deploy", (() => {
       (m.templates || []).forEach((t) => { slots[t.slot] = t.text; });
       if (Object.keys(slots).length) templates[m.model] = slots;
     });
+    syncModels(r);
     return true;
   }
 
-  const models = [
+  // 部署页模型下拉的真相源是后端 `supported`（编译期内置模板自动发现），
+  // 与设置页「系统已支持」清单保持一致；以下两项仅作离线兜底与历史 source 保留。
+  let models = [
     { id: "qwen2.5-0.5b", name: "Qwen2.5-0.5B", source: "hf:Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf" },
     { id: "qwen3.8-27b", name: "Qwen3.8-27B", source: "hf:unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_M.gguf" },
   ];
+
+  /// 按后端支持清单补齐部署页模型列表，避免新增模型只在 CLI / 设置页可见。
+  /// 新增模型以自身模型 ID 作 source：部署真源是 config_template_text，
+  /// 内嵌 bundle / 共享卷复用路径由模板解析给出，不依赖下载源字符串。
+  function syncModels(r) {
+    const supported = Array.isArray(r.supported) ? r.supported : [];
+    if (!supported.length) return;
+    const display = {};
+    (r.models || []).forEach((m) => {
+      if (m && m.model) display[m.model] = m.display_name || m.model;
+    });
+    const existing = new Map(models.map((x) => [x.id, x]));
+    const next = supported.map((id) => existing.get(id) || { id, name: display[id] || id, source: id });
+    if (next.length === models.length && next.every((x, i) => x.id === models[i].id && x.name === models[i].name)) return;
+    models = next;
+    const msel = $("dp-model-sel");
+    if (msel && msel.dataset.built) {
+      const prev = msel.value;
+      msel.innerHTML = models.map((x) => '<option value="' + esc(x.id) + '">' + esc(x.name) + "</option>").join("");
+      if (models.some((x) => x.id === prev)) msel.value = prev;
+      else if (models.length) msel.value = models[0].id;
+    }
+  }
   // ---- 云端搜索环节（新增）----
 //
 // 模型评估完成后直接跳转到云端搜索（不再卡在「模型评估」阶段）

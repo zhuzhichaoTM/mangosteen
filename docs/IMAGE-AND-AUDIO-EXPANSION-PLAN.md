@@ -1,6 +1,7 @@
 # 图像生成与编辑、音频与语音能力扩展方案
 
-> 目标：在遵守 `docs/RULES.md` 全部 11 条军规、且不影响现有 9 个内置模型与 MiniMax-H3 7 工作流的前提下，把 Mangosteen 从「对话推理 + 单点视频复刻」扩展为覆盖图像生成/编辑与音频/语音的完整平台。
+> 目标：在遵守 `docs/RULES.md` 全部 11 条军规、且不影响当初现有 9 个内置模型与 MiniMax-H3 7 工作流的前提下，把 Mangosteen 从「对话推理 + 单点视频复刻」扩展为覆盖图像生成/编辑与音频/语音的完整平台。
+> **落地现状（2026-12-28）**：方案第 1/2 批已按此架构合入 `main`，`sdxl-base` / `z-image-turbo` / `qwen-image-edit-2511` 与 `kokoro-82m` / `whisper-large-v3-turbo` / `cosyvoice3-0.5b` 全部真机验收通过；当前共 15 个内置模板、5 个引擎插件（含 `audio-service`）、7 条完全独立的部署路径，细节见 [`scripts/one-click-media/README.md`](../scripts/one-click-media/README.md)。下文保留方案撰写时的现状与推荐清单作为历史基线。
 > 依据：2026-12-27 优云智算模型库全量归档（`docs/COMPSHARE-MODEL-LIBRARY.md`，732 仓库 / 708 Active / 24 Offline）与当前源码（`crates/models`、`crates/engine`、`crates/gateway`、`crates/orchestration`）。
 
 ---

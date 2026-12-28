@@ -28,7 +28,7 @@
 | 音频与语音 | 32 | 4.4% | 342.68 GiB | 语音合成 TTS、语音识别 ASR、音乐生成、音频 VAE | Whisper-large-v3、Qwen3-TTS-1.7B、IndexTTS、Kokoro-82M、MOSS-Music-8B、Ming-3.0-tts |
 | **合计** | **732** | **100%** | **31.85 TiB** | — | — |
 
-## 三、与 Mangosteen 当前 9 个内置模型的匹配
+## 三、与 Mangosteen 内置模型的匹配（含 2026-12-28 补记）
 
 匹配口径：仓库名（`RepoName`）不区分大小写精确一致；「库内容量」为平台预置的**全档位**大小，Mangosteen 模板实际只取其中指定量化文件（见 [`MODEL-FILES-MANIFEST.md`](MODEL-FILES-MANIFEST.md)）。
 
@@ -44,7 +44,17 @@
 | `qwen4-35b-a3b-fp8` | `Qwen/Qwen4-35B-A3B-FP8` | ✅ 精确命中（ModelScope） | `/models/ModelScope/Qwen/Qwen4-35B-A3B-FP8` | 56.07 GiB | 56.07 GiB | 与模板清单字节数一致，外挂卷零下载 |
 | `minimax-h3` | `Comfy-Org/MiniMax-H3` | ✅ 精确命中（ModelScope 489.12 GiB + HuggingFace 3.96 GiB） | `/models/ModelScope/Comfy-Org/MiniMax-H3` | 489.12 GiB | 约 121.7 GB（10 个权威权重） | 已实际挂载为只读 UPFS `/model`，零下载，22 个软链接入 ComfyUI |
 
-**结论：6/9 个内置模型在模型库中精确命中仓库**，已全部接入 [`docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md`](MODELS-AND-DEPLOYMENT-ARCHIVE.md) §5.5 的**全引擎通用 `/model` 零下载流程**：部署时由 `provision_shared_model` 从 `download_url` 推导仓库候选目录，逐文件核验主权重与必需辅助分片后直接读取 `/model`（Strata qwen4 家族建只读软链），命中即短路下载阶段；剩余 3 个（`qwen2.5-0.5b`、`qwen3.6-35b-a3b`、`qwen3.8-flash-next-125b`）所需 GGUF 量化仓库尚未入库，自动回落 aria2c 下载链路，也可通过 [`scripts/download-models.sh`](../scripts/download-models.sh) 预取。
+> **2026-12-28 补记**：上表与「6/9」结论为 2026-12-27 的首批 9 个内置模型快照。
+> 第 1/2 批落地后内置模板已增至 15 个，新增的 6 个媒体模型全部命中本归档中的活跃仓库，
+> 合计 **12/15 个内置模型零下载**：
+> `stabilityai/stable-diffusion-xl-base-1.0`（`sdxl-base`）、
+> `Comfy-Org/z_image_turbo`（`z-image-turbo`）、
+> `Comfy-Org/Qwen-Image-Edit_ComfyUI` + `Comfy-Org/Qwen-Image_ComfyUI`（`qwen-image-edit-2511`）、
+> `hexgrad/kokoro-82m` 与 `openai/whisper-large-v3-turbo`（`/model/Sinapisai` 私有卷，提权本地拷贝）、
+> `FunAudioLLM/Fun-CosyVoice3-0.5B-2512`（`cosyvoice3-0.5b`）。
+> 其中 Sinapisai 前缀为 `root:root 700`，部署阶段按端口隔离拷贝到 `{workdir}`，不写 `/model`、不联网下载。
+
+**结论（2026-12-27 快照）：6/9 个内置模型在模型库中精确命中仓库**，已全部接入 [`docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md`](MODELS-AND-DEPLOYMENT-ARCHIVE.md) §5.5 的**全引擎通用 `/model` 零下载流程**：部署时由 `provision_shared_model` 从 `download_url` 推导仓库候选目录，逐文件核验主权重与必需辅助分片后直接读取 `/model`（Strata qwen4 家族建只读软链），命中即短路下载阶段；剩余 3 个（`qwen2.5-0.5b`、`qwen3.6-35b-a3b`、`qwen3.8-flash-next-125b`）所需 GGUF 量化仓库尚未入库，自动回落 aria2c 下载链路，也可通过 [`scripts/download-models.sh`](../scripts/download-models.sh) 预取。
 
 > 注意：模型库按**仓库级**入库，平台预置的完整档位可能包含模板未使用的量化；通用探测会按 `docs/MODEL-FILES-MANIFEST.md` 的文件名做逐文件非空/分片数核验，只有模板所需文件齐全才跳过下载，否则自动回落，不会静默使用残缺权重。
 
