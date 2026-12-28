@@ -75,37 +75,96 @@ mangosteen stop <部署ID>       # 或 mangosteen stop --all --yes
 | 命令 | 说明 |
 |------|------|
 | `deploy <模型>` / `run <模型>` | 部署模型 / 部署并前台保持运行 |
-| `stop <ID> \| --all` | 停止部署并释放云端资源 |
+| `stop <ID>` / `stop --all` | 停止部署并释放云端资源 |
 | `status` / `ps` | 查看活跃部署 / 全部部署台账 |
 | `ui` | 启动 Web 控制台并打开浏览器（`--no-open` 仅起服务） |
 | `serve` / `tui` | 只启动 API 网关 / 全屏交互界面 |
 | `cloud pick --explain` | 查看选点打分明细（不创建实例） |
 | `cloud cheapest --min-vram 24` | 查询满足显存要求的最低价规格 |
 | `models search/pull/add` | 搜索、下载、登记本地模型文件 |
-| `connect agent workbuddy\|claude` | 把已就绪模型接入 WorkBuddy / Claude Code |
+| `connect agent workbuddy` / `connect agent claude` | 把已就绪模型接入 WorkBuddy / Claude Code |
 | `doctor` / `config` | 环境自检 / 配置管理 |
 
 完整命令见 [`docs/COMMANDS.md`](docs/COMMANDS.md)，上手流程见 [`docs/FIRST-USE.md`](docs/FIRST-USE.md)。
 
-## 架构
+## 架构（UML 4+1 视图）
 
-分层依赖自上而下，由 `cargo test -p mangosteen-cli --test layering` 强制校验：
+### 用例视图（Use Case）
+
+参与者：终端用户、CLI / Web 控制台、外部 AI 客户端（WorkBuddy、Claude Code、OpenAI SDK）。
+
+| 用例 | 流程 |
+|------|------|
+| 安装与自检 | 一键安装 → `mangosteen doctor`（硬件、配置、端口、云厂商、网关密钥 5 项全 OK） |
+| 配置云凭证 | 注册优云智算 → `mangosteen cloud key` 写入 AccessKey，自动启用厂商 |
+| 选点预览 | `cloud pick --explain` / `cloud cheapest`（不创建实例、不计费） |
+| 部署模型 | `deploy <模型>` → 评估 → 选点 → 配置 → 下载 → 启动 → SSH 隧道 → 就绪 |
+| 推理调用 | 通过 `http://127.0.0.1:11516/v1` 使用 OpenAI / Anthropic 协议、流式与 Agent 工具调用 |
+| 接入外部客户端 | `connect agent workbuddy` / `connect agent claude` 写入客户端配置 |
+| 生命周期管理 | `ui` / `serve` / `status` / `ps` / `stop`（台账即时落盘，避免忘关计费） |
+
+### 逻辑视图（Logical）
+
+五层静态结构，依赖严格自上而下，`platform` 为唯一最底层：
 
 ```
-cli / webui / session      交互层（只与网关对话）
+cli / webui / session      交互层（只与网关对话，不直连引擎/厂商）
         ↓
-gateway                    HTTP 服务、路由、OpenAI 协议（唯一收口）
+gateway                    HTTP 服务、路由、OpenAI / Anthropic 协议（唯一收口）
         ↓
-orchestration              资源评估、调度决策、部署与生命周期
+orchestration              资源评估、调度决策、部署编排、生命周期
         ↓
-engine / provider          推理引擎插件 / GPU 节点供给
+engine / provider          引擎插件（llama.cpp / Strata / vLLM / ComfyUI） / GPU 节点供给
         ↓
-core / models              领域模型、估算打分、内置模型模板
+core / models              领域契约、估算打分、内置模型模板
         ↓
-platform                   操作系统差异与基础能力（最底层）
+platform                   路径/进程/硬件/SSH/监控等 OS 适配（#[cfg] 内联）
 ```
 
-源码位于 `crates/`，详细设计见 [`docs/DESIGN.md`](docs/DESIGN.md)。
+`engine` 与 `provider` 平级独立，由 `orchestration` 串联；分层约束由 `cargo test -p mangosteen-cli --test layering` 强制校验。
+
+### 进程视图（Process）
+
+网关进程（8 worker 线程池，监听 11516）统一接收 CLI / 前端 / 外部客户端请求，编排层驱动部署状态机；后台线程 `runprobe`（5s 探活 + 隧道自愈）、`sshmon`（20s 刷新登录信息）、`cloudmon`（5s 采集实例指标）维护运行态，部署阶段与状态即时落盘 `state.json`。
+
+```
+CLI / WebUI / WorkBuddy / Claude ──HTTP /v1/* & /api/*──▶ 网关进程 (127.0.0.1:11516)
+                                                        │ SSE 流式转发 · 部署状态机 · 台账落盘
+                                                        ▼
+                                               SSH 隧道（本地端口 → 云端引擎端口）
+                                                        ▼
+                                              云端节点：推理引擎进程
+```
+
+部署阶段：`评估 → 选点 → 节点配置 → 模型下载 → 启动引擎 → 隧道 → Ready`；状态机 `Planned → Provisioning → Ready → Stopped → Destroyed`（含 `Failed` 与探测自愈放行）。
+
+### 开发视图（Development）
+
+| 模块 | 职责 |
+|------|------|
+| `crates/cli` / `webui` / `session` | 命令行、内嵌单文件 HTML 控制台、会话持久化 |
+| `crates/gateway` | HTTP 服务、协议适配、54 条路由 |
+| `crates/orchestration` | 评估、调度、部署编排、生命周期 |
+| `crates/engine` / `provider` | 引擎插件与运行时 / 云厂商驱动与 SSH 隧道 |
+| `crates/core` / `models` / `platform` | 领域契约与纯算法 / 声明式内置模板（编译期自动发现）/ OS 适配 |
+| `scripts/` | 跨平台 Release 构建、模型权重预取 |
+
+### 物理视图（Physical）
+
+```
+本地（macOS / Linux / Windows Git Bash·WSL）
+  ├─ mangosteen 二进制 + 内嵌 WebUI（~/.local/bin）
+  ├─ 配置、secrets/cloud-*、gateway.key、部署台账 state.json
+  └─ 127.0.0.1:11516（OpenAI 入口 /v1，控制台 /）
+        │  SSH 隧道（ExitOnForwardFailure + 保活 + 自动重建）
+        ▼
+云端 GPU 节点（优云智算 compshare，按量计费）
+  ├─ 100G / 139G 系统盘 + 推理引擎 + 模型权重
+  ├─ 只读共享卷 /model（命中即零下载）
+  └─ 推理引擎进程（监听节点本地端口）
+```
+
+详细设计见 [`docs/DESIGN.md`](docs/DESIGN.md)。
 
 ## 文档
 
@@ -138,33 +197,20 @@ Apache-2.0
 
 ---
 
-## 附录：已验证模型 × 显卡价格与真机记录
+## 附录：已支持模型验证列表
 
-优云智算（compshare）可选 GPU 规格与参考时价（实时价格以 `mangosteen cloud cheapest` 为准；显存不足 64K 门槛的卡在选卡阶段直接排除，不静默降档）：
+内置 9 个模型模板（编译期自动发现），除 `minimax-h3` 豁免外对话模型均满足 ≥ 64K 上下文。显卡报价为优云智算（compshare）参考时价，实时价格以 `mangosteen cloud cheapest` 为准。
 
-| GPU 型号 | 显存 | 规格（vCPU / 内存） | 参考时价 | 可承载模型（64K 起） | 验证状态 |
-|---|---|---|---|---|---|
-| **RTX 3080Ti** | 12 GiB | 1x12c / 32g | ¥0.700/h | `qwen3-0.6b-vllm-smoke` | ✅ 已验证 @ 64K |
-| **RTX 3090** | 24 GiB | 1x16c / 64g | ¥1.130/h | `qwen4-35b-a3b`、`qwen3.8-flash-next-125b`（139G） | ✅ 已验证 @ 64K |
-| **V100S** | 32 GiB | 1x10c / 64g | ¥1.340/h | llama.cpp / Strata 中显存门槛 ≤32 GiB 的模型（vLLM 黑名单排除） | ✅ 已验证 @ 64K / 256K |
-| **RTX 4090** | 24 GiB | 1x14c / 32g、1x16c / 64g | ¥2.030–2.250/h | `qwen3.6-35b-a3b`、`qwen4-35b-a3b`、`qwen3.8-flash-next-125b` | ⏳ 139G 节点已创建，模型 Ready 待续验 |
-| **RTX 4090-48G** | 48 GiB | 1x20c / 64g、1x16c / 96g | ¥3.270–3.610/h | 全部 8 个对话模型（含 `qwen4-35b-a3b-fp8`） | ✅ 已验证 @ 64K / 256K |
-| **RTX 5090** | 32 GiB | 1x14c / 48g、1x16c / 96g | ¥3.960–4.550/h | 32 GiB 门槛模型（不含需 48 GiB 的 `qwen4-35b-a3b-fp8`） | ⬜ 未验证 |
-
-> 历史测试卡 RTX 2080（11 GiB）曾完成 `qwen3-0.6b-vllm-smoke` 的 8K 冒烟闭环，64K 红线后已被显存门槛排除；vLLM 0.31.0 在引擎级排除 V100 / V100S / P40 / P100 / K80（CC ≤ 7.0，无对应内核）。
-
-### 真机测试记录
-
-| 模型 | 已验证显卡 | 生效上下文 | 引擎 | 网关实测项 |
+| 模型 ID | 引擎 | 上下文 | 已验证显卡（参考时价） | 验证状态与真机测试记录 |
 |---|---|---|---|---|
-| `qwen3-0.6b-vllm-smoke` | RTX 3080Ti 12G | 65536 | vLLM | `/v1/models`、普通对话、60,014 prompt tokens 长输入、Agent 工具调用、`/v1/messages`、WorkBuddy / Claude 接入 ✅ |
-| `qwen2.5-0.5b` | V100S 32G | 262144 | llama.cpp | chat / tools / anthropic 全 200，工具调用 `get_weather({"city":"北京"})` ✅ |
-| `qwen3.8-27b` | V100S 32G | 65536 | llama.cpp | chat / tools / anthropic 全 200，工具调用正确 ✅ |
-| `qwen3.8-27b-uncensored` | RTX 4090-48G | 65536 | llama.cpp | chat / tools / anthropic 全 200，工具调用正确 ✅ |
-| `qwen3.6-35b-a3b` | RTX 4090-48G | 262144 | Strata | chat / tools / anthropic 全 200（1024 token 预算下工具调用正确）✅ |
-| `qwen3.8-flash-next-125b` | RTX 3090 24G | 65536 | Strata | `/v1/models`、普通对话、Agent 工具调用、WorkBuddy 接入 ✅ |
-| `qwen4-35b-a3b` | RTX 3090 24G | 65536 | Strata | 会话质量评估 200、普通对话、Agent 工具调用、WorkBuddy 接入 ✅ |
+| `qwen3-0.6b-vllm-smoke` | vLLM | 65536 | RTX 3080Ti 12G（¥0.700/h） | ✅ `/v1/models`、普通对话、60,014 prompt tokens 长输入、Agent 工具调用、`/v1/messages`、WorkBuddy / Claude 接入；零下载复用 0.6s、端到端 13m29s |
+| `qwen2.5-0.5b` | llama.cpp | 262144 | V100S 32G（¥1.340/h） | ✅ chat / tools / anthropic 全 200，工具调用 `get_weather({"city":"北京"})` |
+| `qwen3.8-27b` | llama.cpp | 65536 | V100S 32G（¥1.340/h） | ✅ chat / tools / anthropic 全 200，工具调用正确 |
+| `qwen3.8-27b-uncensored` | llama.cpp | 65536 | RTX 4090-48G（¥3.270–3.610/h） | ✅ chat / tools / anthropic 全 200，工具调用正确 |
+| `qwen3.6-35b-a3b` | Strata | 65536 → 262144 | RTX 4090-48G（¥3.270–3.610/h） | ✅ chat / tools / anthropic 全 200（1024 token 预算下工具调用正确） |
+| `qwen4-35b-a3b` | Strata | 65536 → 262144 | RTX 3090 24G（¥1.130/h，139G 盘） | ✅ 会话质量评估 200、普通对话、Agent 工具调用、WorkBuddy 接入；aria2c 预取权重跳过重复下载 |
+| `qwen3.8-flash-next-125b` | Strata | 65536 | RTX 3090 24G（¥1.130/h，139G 盘） | ✅ `/v1/models`、普通对话、Agent 工具调用、WorkBuddy 接入 |
+| `qwen4-35b-a3b-fp8` | vLLM | 131072 | —（需 ≥ 48 GiB，如 RTX 4090-48G） | ⏳ 待续验；FP8 KV / indexer、工具调用 |
+| `minimax-h3` | ComfyUI | 4096（占位） | — | ⏸ 豁免 64K 红线；7 条作者工作流、音视频生成 |
 
-- **零下载复用**：2026-12-27 在 ¥0.700/h 的 RTX 3080Ti 上用 `qwen3-0.6b-vllm-smoke` 完成真机验证——模型下载阶段 0.6s、本地模型目录 4.0K 无权重，64K 上下文与工具调用均 200；指令触发到模型可用共 13m29s（含首次冷启动安装 vLLM）。9 个内置模型中 6 个命中只读卷 `/model`。
-- **下载提速**：`qwen4-35b-a3b` 由框架先用 `aria2c -x16 -s16` 从 hf-mirror 预取权重并写 `.done` 标记，Strata 启动时直接复用本地权重、跳过重复下载。
-- 完整规格、模板契约、部署实现与排障记录见 [`docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md`](docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md)；权重文件与本地落位见 [`docs/MODEL-FILES-MANIFEST.md`](docs/MODEL-FILES-MANIFEST.md)。
+> 其他可选规格：RTX 4090 24G（¥2.030–2.250/h，139G 节点已创建待续验）、RTX 5090 32G（¥3.960–4.550/h，未验证）。显存不足 64K 门槛的卡在选卡阶段直接排除（含历史测试卡 RTX 2080 11G）；vLLM 0.31.0 在引擎级排除 V100 / V100S / P40 / P100 / K80（CC ≤ 7.0，无对应内核）。9 个内置模型中 6 个命中只读卷 `/model` 实现零下载。完整规格、模板契约与排障记录见 [`docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md`](docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md)，权重清单见 [`docs/MODEL-FILES-MANIFEST.md`](docs/MODEL-FILES-MANIFEST.md)。
