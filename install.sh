@@ -2,7 +2,7 @@
 # Mangosteen 一键安装脚本 —— macOS / Linux / Git Bash / WSL
 #
 # 用法（推荐：实测可直接执行的 CDN 源，@main 有缓存滞后故绑定 tag）：
-#   curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.0/install.sh | bash
+#   curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.1/install.sh | bash
 # 备用（实时跟随 main）：
 #   curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
 #

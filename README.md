@@ -31,13 +31,13 @@ $ mangosteen deploy qwen2.5-7b --context 8192
 macOS / Linux / WSL / Git Bash（实测可直接执行的 CDN 链接）：
 
 ```bash
-curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.0/install.sh | bash
+curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.1/install.sh | bash
 ```
 
 Windows PowerShell：
 
 ```powershell
-irm https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.0/install.ps1 | iex
+irm https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.1/install.ps1 | iex
 ```
 
 若需实时跟随 `main` 分支，或网络可直连 GitHub Raw，可使用：
@@ -49,7 +49,7 @@ curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/zhuzhichaoTM/m
 curl -fsSL https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
 ```
 
-> 为什么不用 `blob` 链接：`https://github.com/zhuzhichaoTM/mangosteen/blob/main/install.sh` 返回的是 **HTML 网页**（`text/html`，约 290 KB），只能用于浏览器查看/手动下载，直接 `| bash` 会报错；`github.com/.../raw/main/install.sh` 会 302 重定向到 `raw.githubusercontent.com`，同样受网络限制。jsDelivr 直接返回仓库原始脚本（`application/x-sh`），实测 SHA-256 与仓库文件完全一致。注意 jsDelivr 的 `@main` 存在 CDN 缓存滞后，因此主推 `@v0.2.0`（随 tag 更新）；备用：`https://gcore.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.0/install.sh`、`https://ghproxy.net/https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh?t=$(date +%s)`。
+> 为什么不用 `blob` 链接：`https://github.com/zhuzhichaoTM/mangosteen/blob/main/install.sh` 返回的是 **HTML 网页**（`text/html`，约 290 KB），只能用于浏览器查看/手动下载，直接 `| bash` 会报错；`github.com/.../raw/main/install.sh` 会 302 重定向到 `raw.githubusercontent.com`，同样受网络限制。jsDelivr 直接返回仓库原始脚本（`application/x-sh`），实测 SHA-256 与仓库文件完全一致。注意 jsDelivr 对已存在的 `@main` 和被强制更新过的 `@v0.2.0` 缓存不会立即失效，因此主推新 tag `@v0.2.1`（无缓存滞后；程序版本仍为 0.2.0）；备用：`https://gcore.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.1/install.sh`、`https://gh-proxy.com/https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh`。
 
 默认安装到 `~/.local/bin`（Windows 为 `%LOCALAPPDATA%\Mangosteen\bin`），可用 `MANGOSTEEN_INSTALL_DIR` 指定目录、`MANGOSTEEN_VERSION=v0.2.0` 固定版本、`MANGOSTEEN_RELEASE_BASE` 指定下载镜像。脚本会自动探测 Release 下载源：优先官方 `github.com/.../releases/download`，不可达时自动回退到 `gh-proxy.com` 镜像，并对每个源执行 SHA-256 校验（GitHub Release 资产会 302 到 `release-assets.githubusercontent.com`，部分网络可访问脚本 CDN 但无法连接该资产域名）。脚本会自动执行 `mangosteen config init`（已有配置时保留不覆盖）、**`mangosteen ui restart`（以新二进制刷新 UI/API 网关并恢复隧道）**与 `mangosteen doctor`。若 `/usr/local/bin` 已在 PATH 且可写，脚本还会建立软链接，使**当前已打开的终端**无需重启即可直接运行 `mangosteen`；否则执行 `source ~/.zshrc`（或重新打开终端）以刷新 PATH。
 
