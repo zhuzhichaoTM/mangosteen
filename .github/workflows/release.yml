@@ -209,7 +209,23 @@ jobs:
 
             个人级大模型部署客户端 —— 本地算力优先 + 云端算力弹性补位。
 
-            ### 安装
+            ### 一键安装（推荐）
+
+            macOS / Linux / WSL / Git Bash：
+
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
+            ```
+
+            Windows PowerShell：
+
+            ```powershell
+            irm https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.ps1 | iex
+            ```
+
+            脚本自动识别系统架构、下载并校验 SHA-256、安装到 PATH、执行 `config init` 与 `doctor`。
+
+            ### 手动安装
 
             下载对应平台的压缩包解压，把 `mangosteen` 放入 PATH。
             然后安装推理引擎（llama.cpp 的 `llama-server`）：
