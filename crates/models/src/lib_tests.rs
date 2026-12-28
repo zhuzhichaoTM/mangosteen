@@ -1042,15 +1042,14 @@ fn apply_gpu_profile_keeps_template_context_for_all_engines() {
 
 #[test]
 fn all_builtin_llm_templates_meet_64k_context_floor() {
-    // 64K 上下文窗口红线：除 minimax-h3（ComfyUI 音视频工作流，非对话 LLM）
-    // 外，所有内置模板上下文必须 >= 65536；gpu_profiles 中不得保留低上下文档位，
-    // 避免与「不支持 64K 的 GPU 卡排除忽略」策略冲突。
+    // 64K 上下文窗口红线：仅约束对话 LLM 模板；非对话引擎（扩散图像/音频服务）
+    // 的 context 字段只是占位值，不参与 KV 缓存预算，按引擎声明通用排除。
     for (model_id, _, _, text) in BUILTIN_TEMPLATES {
-        if *model_id == "minimax-h3" {
-            continue;
-        }
         let spec =
             resolve(model_id, text).unwrap_or_else(|e| panic!("内置模板 {model_id} 解析失败：{e}"));
+        if matches!(spec.engine.as_deref(), Some("comfyui" | "audio-service")) {
+            continue;
+        }
         assert!(
             spec.context >= 65536,
             "{model_id} 上下文 {} < 65536",

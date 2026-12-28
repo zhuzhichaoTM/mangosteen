@@ -2,12 +2,13 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 模态：图像 / 视频。
+/// 模态：图像 / 视频 / 音频。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Modality {
     Image,
     Video,
+    Audio,
 }
 
 impl Modality {
@@ -15,6 +16,7 @@ impl Modality {
         match self {
             Self::Image => "image",
             Self::Video => "video",
+            Self::Audio => "audio",
         }
     }
 }
@@ -177,6 +179,7 @@ mod tests {
     #[test]
     fn modality_and_status_strings() {
         assert_eq!(Modality::Video.as_str(), "video");
+        assert_eq!(Modality::Audio.as_str(), "audio");
         assert_eq!(JobStatus::InProgress.as_str(), "in_progress");
     }
 }

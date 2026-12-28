@@ -36,6 +36,9 @@ pub fn schema_for_text_with_model(
     if engine == "comfyui" {
         return Some(&ComfyUISchema);
     }
+    if engine == "audio-service" {
+        return Some(&AudioServiceSchema);
+    }
     if engine == "vllm" {
         return Some(&Qwen4VllmSchema);
     }
@@ -78,6 +81,7 @@ static SCHEMAS: &[&dyn ModelTemplateSchema] = &[
     &QwenFlashNextSchema,
     &Qwen4VllmSchema,
     &ComfyUISchema,
+    &AudioServiceSchema,
 ];
 
 /// 当前支持的模型清单（从 BUILTIN_TEMPLATES 提取，供 CLI/UI 展示与校验）。
@@ -821,23 +825,27 @@ pub struct ComfyUISchema;
 
 impl ModelTemplateSchema for ComfyUISchema {
     fn model_names(&self) -> &'static [&'static str] {
-        &["minimax-h3"]
+        &["minimax-h3", "sdxl-base"]
     }
 
     fn parse(&self, raw: &RawTemplate) -> MnResult<ModelDeploySpec> {
-        // 引擎自管模式：无 framework manifest 文件，占位值仅供台账字段非空
-        let (model_file, download_url, aux_files) = if raw
-            .get("model_provisioning")
-            .is_some_and(|v| v.trim() == "engine_managed")
-        {
-            ("h3-replica-bundle".to_string(), String::new(), Vec::new())
+        let provisioning = raw.get("model_provisioning").unwrap_or("").trim();
+        // 引擎自管模式：无 framework manifest 文件，占位值仅供台账字段非空。
+        // `bundle_id` 缺省保持 `h3-replica-bundle`，保证 minimax-h3 零回归。
+        let (model_file, download_url, aux_files) = if provisioning == "engine_managed" {
+            let bundle = raw
+                .get("comfyui_bundle")
+                .unwrap_or("h3-replica-bundle")
+                .trim()
+                .to_string();
+            (bundle, String::new(), Vec::new())
         } else {
             let model_file = require(raw, "model")?;
             let download_url = main_url(raw, &model_file)?;
             (model_file, download_url, Vec::new())
         };
 
-        // ComfyUI 专属参数 → extra_args（仅保留通用端口/监听与 H3 验收参数）
+        // ComfyUI 专属参数 → extra_args（端口/监听、bundle 分派与 H3 验收参数）
         let mut extra_args: Vec<String> = Vec::new();
         if let Some(port) = raw.get("comfyui_port") {
             extra_args.push("--comfyui-port".into());
@@ -846,6 +854,13 @@ impl ModelTemplateSchema for ComfyUISchema {
         if let Some(listen) = raw.get("comfyui_listen") {
             extra_args.push("--comfyui-listen".into());
             extra_args.push(listen.trim().to_string());
+        }
+        if let Some(bundle) = raw.get("comfyui_bundle") {
+            extra_args.push("--comfyui-bundle".into());
+            extra_args.push(bundle.trim().to_string());
+        }
+        if provisioning == "comfyui_shared" {
+            extra_args.push("--comfyui-shared".into());
         }
         if let Some(duration) = raw.get("h3_duration") {
             extra_args.push("--h3-duration".into());
@@ -900,6 +915,92 @@ impl ModelTemplateSchema for ComfyUISchema {
             draft_cache_v: None,
             spec_type: None,
             extra_args,
+            model_params: parse_model_params(raw),
+            gpu_profiles: parse_gpu_profiles(raw)?,
+        })
+    }
+}
+
+/* ============================================================ AudioService schema */
+
+/// 常驻音频服务 schema（`engine: audio-service` 分发）。
+///
+/// 与对话/扩散模型的差别：**服务形态由 `audio_task` 与 `audio_backend` 表达**
+///（如 `asr/whisper`、`tts/kokoro`），两者作为 `extra_args` 透传给
+/// `audio-service` 引擎插件；权重落位仍复用框架通用 `provision_shared_model`
+///（`/model/ModelScope|HuggingFace|Sinapisai/<repo>`）与 `prepare_shared_model`，
+/// 模板只声明 `source` / `repository` / `model` 与资源预算。
+pub struct AudioServiceSchema;
+
+impl ModelTemplateSchema for AudioServiceSchema {
+    fn model_names(&self) -> &'static [&'static str] {
+        &["whisper-large-v3-turbo", "kokoro-82m"]
+    }
+
+    fn parse(&self, raw: &RawTemplate) -> MnResult<ModelDeploySpec> {
+        let model_file = require(raw, "model")?;
+        let download_url = main_url(raw, &model_file)?;
+        let mut extra_args: Vec<String> = Vec::new();
+        for key in ["audio_task", "audio_backend"] {
+            if let Some(v) = raw.get(key) {
+                extra_args.push(format!("--{}", key.replace('_', "-")));
+                extra_args.push(v.trim().to_string());
+            }
+        }
+        if let Some(port) = raw.get("audio_port") {
+            extra_args.push("--audio-port".into());
+            extra_args.push(port.trim().to_string());
+        }
+        if let Some(bundle) = raw.get("audio_runtime_bundle") {
+            extra_args.push("--audio-runtime-bundle".into());
+            extra_args.push(bundle.trim().to_string());
+        }
+        if let Some(repo) = raw.get("repository") {
+            extra_args.push("--audio-repo".into());
+            extra_args.push(repo.trim().to_string());
+        }
+
+        Ok(ModelDeploySpec {
+            template_name: raw.name.clone(),
+            engine: raw
+                .get("engine")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            sha256: raw
+                .get("sha256")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            alias: raw
+                .get("alias")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            image_id: raw
+                .get("image_id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            engine_install_requirement: None,
+            model_file,
+            download_url,
+            aux_files: Vec::new(),
+            context: raw.get_u32("context").unwrap_or(4096),
+            gpu_layers: 99,
+            batch: 1,
+            ubatch: 1,
+            threads: None,
+            cache_k: "f16".into(),
+            cache_v: "f16".into(),
+            flash_attn: false,
+            mmproj: None,
+            draft_model: None,
+            draft_gpu_layers: None,
+            draft_n_max: None,
+            draft_cache_k: None,
+            draft_cache_v: None,
+            spec_type: None,
+            extra_args,
+            resource_vram_bytes: raw.get_u64("resource_vram_bytes"),
+            resource_memory_bytes: raw.get_u64("resource_memory_bytes"),
+            resource_disk_bytes: raw.get_u64("resource_disk_bytes"),
             model_params: parse_model_params(raw),
             gpu_profiles: parse_gpu_profiles(raw)?,
         })

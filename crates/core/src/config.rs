@@ -1105,9 +1105,14 @@ pub struct MediaConfig {
 
 impl Default for MediaConfig {
     fn default() -> Self {
+        // 内置音频模型声明式路由（不引入任何引擎分支到 handler/router）。
+        // 用户可在设置页通过 media.model_bindings 覆盖或扩展。
+        let mut model_bindings = BTreeMap::new();
+        model_bindings.insert("whisper-".to_string(), "audio-service".to_string());
+        model_bindings.insert("kokoro-".to_string(), "audio-service".to_string());
         Self {
             provider: default_media_provider(),
-            model_bindings: BTreeMap::new(),
+            model_bindings,
         }
     }
 }

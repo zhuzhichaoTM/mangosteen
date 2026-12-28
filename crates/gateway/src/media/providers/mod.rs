@@ -3,15 +3,22 @@
 //! 新增后端 = 新建一个 `providers/<name>.rs` 实现 `MediaProvider`，
 //! 在本清单加一行。网关 handler / 路由 / core / engine 框架代码零改动。
 
+pub mod audio_service;
 pub mod comfyui;
 
 use super::provider::MediaProviderRegistration;
 
 /// 内置媒体 provider 清单（唯一来源）。
-pub static BUILTIN_MEDIA_PROVIDERS: &[MediaProviderRegistration] = &[MediaProviderRegistration {
-    id: "comfyui",
-    factory: comfyui::comfyui_provider,
-}];
+pub static BUILTIN_MEDIA_PROVIDERS: &[MediaProviderRegistration] = &[
+    MediaProviderRegistration {
+        id: "comfyui",
+        factory: comfyui::comfyui_provider,
+    },
+    MediaProviderRegistration {
+        id: "audio-service",
+        factory: audio_service::audio_service_provider,
+    },
+];
 
 #[cfg(test)]
 mod tests {

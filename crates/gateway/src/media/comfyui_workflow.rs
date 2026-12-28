@@ -50,6 +50,62 @@ pub static H3_WORKFLOWS: &[(&str, &[&str], &str)] = &[
     ("h3-t8-4step", &["h3-t8-4step", "t8-4step"], H3_T8_4STEP),
 ];
 
+/* ------------------------------------------------------------------ 通用工作流包 */
+
+const SDXL_T2I: &str = include_str!("assets/workflows/sdxl_t2i.json");
+const SDXL_I2I: &str = include_str!("assets/workflows/sdxl_i2i.json");
+
+/// SDXL Base 文生图 / 图生图工作流（已是 ComfyUI API prompt 格式，零自定义节点）。
+pub static SDXL_WORKFLOWS: &[(&str, &[&str], &str)] = &[
+    ("sdxl-t2i", &["sdxl-t2i", "t2i", "文生图"], SDXL_T2I),
+    ("sdxl-i2i", &["sdxl-i2i", "i2i", "图生图"], SDXL_I2I),
+];
+
+/// 工作流包：按 `model_hint` 子串匹配模型，声明工作流集合与正文格式。
+pub struct WorkflowPack {
+    /// 模型名子串（空串 = 兜底包）。
+    pub model_hint: &'static str,
+    pub workflows: &'static [(&'static str, &'static [&'static str], &'static str)],
+    /// true = 正文即 ComfyUI API prompt；false = 新版 UI 图，需 `/object_info` 转换。
+    pub api_format: bool,
+}
+
+/// 全部内置工作流包（单一真相源；新增通用 ComfyUI 模型只加一条）。
+pub static WORKFLOW_PACKS: &[WorkflowPack] = &[
+    WorkflowPack {
+        model_hint: "sdxl",
+        workflows: SDXL_WORKFLOWS,
+        api_format: true,
+    },
+    WorkflowPack {
+        model_hint: "",
+        workflows: H3_WORKFLOWS,
+        api_format: false,
+    },
+];
+
+fn pack_for_model(model_id: &str) -> &'static WorkflowPack {
+    let lower = model_id.trim().to_ascii_lowercase();
+    WORKFLOW_PACKS
+        .iter()
+        .find(|p| !p.model_hint.is_empty() && lower.contains(p.model_hint))
+        .unwrap_or_else(|| WORKFLOW_PACKS.last().expect("至少有一个兜底工作流包"))
+}
+
+fn find_in_all_packs(
+    workflow_id: &str,
+) -> Option<(&'static WorkflowPack, &'static str, &'static str)> {
+    let key = workflow_id.trim().to_ascii_lowercase();
+    for pack in WORKFLOW_PACKS {
+        for (id, aliases, body) in pack.workflows {
+            if *id == key || aliases.contains(&key.as_str()) {
+                return Some((pack, id, body));
+            }
+        }
+    }
+    None
+}
+
 const WIDGET_TYPES: &[&str] = &["INT", "FLOAT", "STRING", "BOOLEAN"];
 
 /// 中文界面本地化 COMBO 显示值 → 内部枚举值。
@@ -66,50 +122,69 @@ const LOCALIZED_COMBO_ALIASES: &[(&str, &str)] = &[
     ("原图尺寸", "original"),
 ];
 
-/// 按 `model_id` 与可选 `workflow` 选择 7 条作者工作流之一。
+/// 按 `model_id` 与可选 `workflow` 选择工作流包内的一条工作流。
+///
+/// 显式 `workflow` 跨全部包查找（兼容只传 `t2i`/`i2i` 短名）；未指定时
+/// 按模型所属包选默认工作流，保证 SDXL 与 MiniMax-H3 零串台。
 pub fn select_workflow(model_id: &str, workflow: Option<&str>) -> &'static str {
     let key = workflow.unwrap_or("").trim().to_ascii_lowercase();
     if !key.is_empty() {
-        for (id, aliases, _) in H3_WORKFLOWS {
-            if *id == key || aliases.contains(&key.as_str()) {
-                return id;
-            }
+        if let Some((_, id, _)) = find_in_all_packs(&key) {
+            return id;
+        }
+        let pack = pack_for_model(model_id);
+        let prefixed = format!("{}-{}", pack.model_hint, key);
+        if let Some((_, id, _)) = find_in_all_packs(&prefixed) {
+            return id;
         }
     }
     let model = model_id.trim().to_ascii_lowercase();
-    if model.contains("easy") {
-        "h3-easy"
-    } else if model.contains("cinematic") || model.contains("电影") {
-        "h3-cinematic"
-    } else if model.contains("ref2va") || model.contains("多参") {
-        "h3-ref2va"
-    } else if model.contains("t8-8step") {
-        "h3-t8-8step"
-    } else if model.contains("t8-4step") {
-        "h3-t8-4step"
-    } else if model.contains("i2v") || model.contains("图生") {
-        "h3-i2v"
+    let pack = pack_for_model(model_id);
+    if !pack.api_format {
+        // MiniMax-H3 7 条作者工作流
+        if model.contains("easy") {
+            return "h3-easy";
+        } else if model.contains("cinematic") || model.contains("电影") {
+            return "h3-cinematic";
+        } else if model.contains("ref2va") || model.contains("多参") {
+            return "h3-ref2va";
+        } else if model.contains("t8-8step") {
+            return "h3-t8-8step";
+        } else if model.contains("t8-4step") {
+            return "h3-t8-4step";
+        } else if model.contains("i2v") || model.contains("图生") {
+            return "h3-i2v";
+        } else {
+            return "h3-t2v";
+        }
+    }
+    // 通用 API format 包：按模型名/别名选图生或文生
+    if model.contains("i2i") || model.contains("图生") {
+        "sdxl-i2i"
     } else {
-        "h3-t2v"
+        "sdxl-t2i"
     }
 }
 
-/// 按 workflow_id 取内嵌 JSON 正文。
+/// 按 workflow_id 取内嵌 JSON 正文（跨全部工作流包）。
 pub fn workflow_json(workflow_id: &str) -> MnResult<&'static str> {
-    H3_WORKFLOWS
-        .iter()
-        .find(|(id, _, _)| *id == workflow_id)
-        .map(|(_, _, body)| *body)
+    find_in_all_packs(workflow_id)
+        .map(|(_, _, body)| body)
         .ok_or_else(|| {
+            let all: Vec<&str> = WORKFLOW_PACKS
+                .iter()
+                .flat_map(|p| p.workflows.iter().map(|(id, _, _)| *id))
+                .collect();
             MnError::bad_request(format!(
-                "未知 MiniMax-H3 工作流 `{workflow_id}`。可用：{}",
-                H3_WORKFLOWS
-                    .iter()
-                    .map(|(id, _, _)| *id)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "未知工作流 `{workflow_id}`。可用：{}",
+                all.join(", ")
             ))
         })
+}
+
+/// 按 `model_id` 与 `workflow_id` 取所属工作流包（供提交入口分派 UI/API 格式）。
+pub fn pack_for_workflow(workflow_id: &str) -> Option<&'static WorkflowPack> {
+    find_in_all_packs(workflow_id).map(|(pack, _, _)| pack)
 }
 
 /* ------------------------------------------------------------------ UI → API 转换 */
@@ -710,6 +785,88 @@ pub fn build_prompt(
     Ok(api)
 }
 
+/// 通用 API-format 工作流控件注入（SDXL 等标准节点图）：无需 `/object_info` 转换。
+fn inject_api_controls(api: &mut Value, req: &GenerationRequest, first: Option<&str>) {
+    let Some(nodes) = api.as_object_mut() else {
+        return;
+    };
+    let mut sorted: Vec<String> = nodes.keys().cloned().collect();
+    sorted.sort_by_key(|k| k.parse::<u64>().unwrap_or(u64::MAX));
+    let (mut w, mut h) = req.image_size();
+    w = w.clamp(512, 2048) / 8 * 8;
+    h = h.clamp(512, 2048) / 8 * 8;
+    let mut clip_seen = 0u32;
+    for nid in &sorted {
+        let Some(node) = nodes.get_mut(nid) else {
+            continue;
+        };
+        let Some(class_type) = node
+            .get("class_type")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Some(ins) = node.get_mut("inputs").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        match class_type.as_str() {
+            "CLIPTextEncode" => {
+                // 标准双 CLIPTextEncode：第一条正向、第二条负向
+                if ins.get("clip").is_some() {
+                    clip_seen += 1;
+                    let text = if clip_seen == 1 {
+                        req.prompt.clone()
+                    } else {
+                        req.negative_prompt.clone().unwrap_or_default()
+                    };
+                    ins.insert("text".into(), Value::String(text));
+                }
+            }
+            "EmptyLatentImage" => {
+                ins.insert("width".into(), Value::from(w));
+                ins.insert("height".into(), Value::from(h));
+            }
+            "KSampler" => {
+                if req.seed != 0 {
+                    ins.insert("seed".into(), Value::from(req.seed));
+                }
+                if req.steps > 0 {
+                    ins.insert("steps".into(), Value::from(req.steps.clamp(1, 60)));
+                }
+            }
+            "LoadImage" => {
+                if let Some(image) = first {
+                    ins.insert("image".into(), Value::String(image.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 按工作流包格式分派：H3 UI 图走 `/object_info` 转换；API-format 包直接注入控件。
+pub fn build_prompt_for(
+    base_url: &str,
+    workflow_id: &str,
+    req: &GenerationRequest,
+    first: Option<&str>,
+    last: Option<&str>,
+) -> MnResult<Value> {
+    let pack = pack_for_workflow(workflow_id)
+        .ok_or_else(|| MnError::bad_request(format!("未知工作流包所属工作流：{workflow_id}")))?;
+    if pack.api_format {
+        let body = workflow_json(workflow_id)?;
+        let mut api: Value = serde_json::from_str(body).map_err(|e| {
+            MnError::bad_request(format!("内嵌工作流 {workflow_id} JSON 损坏：{e}"))
+        })?;
+        inject_api_controls(&mut api, req, first);
+        eprintln!("[comfyui-workflow] {workflow_id} → API prompt 注入完成");
+        return Ok(api);
+    }
+    build_prompt(base_url, workflow_id, req, first, last)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,6 +901,44 @@ mod tests {
         assert_eq!(select_workflow("minimax-h3-easy", None), "h3-easy");
         assert_eq!(select_workflow("minimax-h3-t8-4step", None), "h3-t8-4step");
         assert_eq!(select_workflow("minimax-h3", None), "h3-t2v");
+    }
+
+    #[test]
+    fn sdxl_workflow_pack_selects_t2i_and_i2i() {
+        assert_eq!(select_workflow("sdxl-base", None), "sdxl-t2i");
+        assert_eq!(select_workflow("sdxl-base-i2i", None), "sdxl-i2i");
+        assert_eq!(select_workflow("sdxl-base", Some("i2i")), "sdxl-i2i");
+        assert_eq!(select_workflow("minimax-h3", Some("h3-t2v")), "h3-t2v");
+        for (id, _, body) in SDXL_WORKFLOWS {
+            let v: Value = serde_json::from_str(body).unwrap();
+            assert!(v.is_object(), "{id} 应为 API prompt 格式");
+        }
+    }
+
+    #[test]
+    fn inject_api_controls_fills_sdxl_prompt_and_size() {
+        let body = workflow_json("sdxl-t2i").unwrap();
+        let mut api: Value = serde_json::from_str(body).unwrap();
+        let mut req = GenerationRequest::from_image(
+            "a red fox".into(),
+            Some("blurry".into()),
+            "896x1152".into(),
+            99,
+            28,
+        );
+        req.steps = 28;
+        inject_api_controls(&mut api, &req, None);
+        assert_eq!(api["2"]["inputs"]["text"], "a red fox");
+        assert_eq!(api["3"]["inputs"]["text"], "blurry");
+        assert_eq!(api["4"]["inputs"]["width"], 896);
+        assert_eq!(api["4"]["inputs"]["height"], 1152);
+        assert_eq!(api["5"]["inputs"]["seed"], 99);
+        assert_eq!(api["5"]["inputs"]["steps"], 28);
+
+        let mut i2i: Value = serde_json::from_str(workflow_json("sdxl-i2i").unwrap()).unwrap();
+        inject_api_controls(&mut i2i, &req, Some("mangosteen_i2v_first.png"));
+        assert_eq!(i2i["4"]["inputs"]["image"], "mangosteen_i2v_first.png");
+        assert_eq!(i2i["6"]["inputs"]["denoise"], 0.55);
     }
 
     #[test]

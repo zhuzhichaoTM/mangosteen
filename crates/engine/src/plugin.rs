@@ -110,6 +110,8 @@ pub struct EngineDownloadParams<'a> {
     pub gpu_model: Option<&'a str>,
     /// vLLM venv 快照基址（`[cloud] vllm_venv_snapshot_base_url`），其它引擎忽略。
     pub venv_snapshot_url: Option<&'a str>,
+    /// 模板透传的引擎专属参数，供插件按 `bundle_id` 等通用元数据分派载荷。
+    pub extra_args: Option<&'a [String]>,
 }
 
 /// 命中平台共享模型卷 `/model` 后的引擎侧落地参数（军规十一：入参 ≤5）。
@@ -146,6 +148,15 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
     /// 引擎能力表（从 descriptor 派生，健康检查路径 / 端口 / TLS 等）。
     fn capabilities(&self) -> EngineCapabilities {
         self.descriptor().capabilities
+    }
+
+    /// 模板为当前部署声明的独占监听端口（同引擎多 bundle 隔离用）。
+    ///
+    /// 编排层只调用本方法，不解释模板 flags；`None` 时回退
+    /// `capabilities().fixed_port`。这样图像 / 视频 / 音频 bundle 可在
+    /// 同一节点使用互不冲突的端口，且 core / orchestration 零引擎字面量。
+    fn declared_port(&self, _extra_args: &[String]) -> Option<u16> {
+        None
     }
 
     /// 为目标节点生成标准化进程启动配置。
@@ -619,6 +630,7 @@ pub static BUILTIN_REGISTRATIONS: &[&EngineRegistration] = &[
     &crate::strata::REGISTRATION,
     &crate::vllm::REGISTRATION,
     &crate::comfyui::REGISTRATION,
+    &crate::audio_service::REGISTRATION,
 ];
 
 // ============================================================ 注册表
@@ -813,9 +825,11 @@ mod tests {
         assert!(r.has(InferenceEngine::Vllm));
         // ComfyUI 已实现（2026-12：diffusion 图像/视频生成）
         assert!(r.has(InferenceEngine::ComfyUI));
+        // audio-service 已实现（2026-12：OpenAI 兼容 ASR/TTS）
+        assert!(r.has(InferenceEngine::new("audio-service")));
         // Ollama 已移除（2026-11-23 用户裁决）
         assert!(!r.has(InferenceEngine::Ollama));
-        assert_eq!(r.registered().len(), 4);
+        assert_eq!(r.registered().len(), 5);
     }
 
     /// 部署链路按推理名称选择插件；未知名字明确返回 None。

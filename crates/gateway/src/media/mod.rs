@@ -37,7 +37,7 @@ pub mod provider;
 pub mod providers;
 
 pub use model::{GenerationRequest, JobStatus, MediaAsset, MediaJob, Modality, SubmitResult};
-pub use provider::{provider_for, MediaProvider, ProviderContext};
+pub use provider::{provider_for, AudioEndpoint, MediaProvider, ProviderContext};
 
 /// 已注册 provider id 列表（供错误提示，不暴露具体后端给上层业务）。
 pub fn registered_provider_ids() -> Vec<&'static str> {

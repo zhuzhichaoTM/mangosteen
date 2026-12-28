@@ -698,11 +698,11 @@ fn c3_unimplemented_engines_are_absent_from_registry() {
     let seg = &code[i..];
     let end = seg.find(';').unwrap_or(seg.len());
     let body = &seg[..end];
-    // 只允许登记已实现的引擎（llama.cpp + Strata + vLLM + ComfyUI）
+    // 只允许登记已实现的引擎（llama.cpp + Strata + vLLM + ComfyUI + audio-service）
     let registrations = body.matches("::REGISTRATION").count();
     assert_eq!(
-        registrations, 4,
-        "内置注册应只登记已实现的引擎（llama.cpp + Strata + vLLM + ComfyUI），实际 {registrations} 项"
+        registrations, 5,
+        "内置注册应只登记已实现的引擎（llama.cpp + Strata + vLLM + ComfyUI + audio-service），实际 {registrations} 项"
     );
     // Ollama 已删除（2026-11-23 用户裁决）
     assert!(

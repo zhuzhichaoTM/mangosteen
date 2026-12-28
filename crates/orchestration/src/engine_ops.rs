@@ -140,6 +140,7 @@ pub fn engine_pre_download_hook(
             sha256: Some(&llama_server_sha256),
             gpu_model,
             venv_snapshot_url: vllm_venv_snapshot_base_url.as_deref(),
+            extra_args: None,
         })
     })
 }

@@ -77,13 +77,15 @@ mangosteen stop <部署ID>       # 或 mangosteen stop --all --yes
 | `deploy <模型>` / `run <模型>` | 部署模型 / 部署并前台保持运行 |
 | `stop <ID>` / `stop --all` | 停止部署并释放云端资源 |
 | `status` / `ps` | 查看活跃部署 / 全部部署台账 |
-| `ui` | 启动 Web 控制台并打开浏览器（`--no-open` 仅起服务） |
+| `ui` | 启动 Web 控制台并打开浏览器（`--no-open` 仅起服务）；含「对话」「部署」「设备」「设置」页签 |
 | `serve` / `tui` | 只启动 API 网关 / 全屏交互界面 |
 | `cloud pick --explain` | 查看选点打分明细（不创建实例） |
 | `cloud cheapest --min-vram 24` | 查询满足显存要求的最低价规格 |
-| `models search/pull/add` | 搜索、下载、登记本地模型文件 |
+| `models search` / `models pull` / `models sources` / `models add` | 搜索模型源、下载与登记本地模型文件 |
 | `connect agent workbuddy` / `connect agent claude` | 把已就绪模型接入 WorkBuddy / Claude Code |
 | `doctor` / `config` | 环境自检 / 配置管理 |
+
+云端部署前会展示预估时价并要求确认，避免误开计费实例。
 
 完整命令见 [`docs/COMMANDS.md`](docs/COMMANDS.md)，上手流程见 [`docs/FIRST-USE.md`](docs/FIRST-USE.md)。
 

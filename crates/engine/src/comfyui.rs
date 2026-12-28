@@ -13,7 +13,7 @@
 //! | `download_engine` | 上传内嵌 bundle（SHA256 强校验）并解包到 `{workdir}/h3-deploy`，仅秒级操作、不执行安装（`install_engine` 阶段无心跳，避免 10 分钟看门狗误杀） |
 //! | `download_model` | 在编排层 30s 心跳保护下执行 `install.sh`：冻结依赖、内核 `d88d77de` + 18 插件精确 commit、`StringFormat` RCE 加固、7 工作流/素材/settings、启停脚本；权重部署（同构 UPFS 零下载复用或下载 10 权威权重 + 6 附加模型）；可选先拉起 ComfyUI 再跑 7 工作流 5/10/15s 全量验收；返回 `Some(models_dir)` 短路 framework manifest |
 //! | `start` | 执行 `{workdir}/start.d/YYZS_qi_dong.sh`（内部 `exec h3_launcher.py`，自动按 sm_86 / sm_89 选择后端） |
-//! | `stop_on_port` | 执行 `{workdir}/guan_bi.sh`：仅清理 8188 LISTEN inode 与 `main.py|h3_launcher.py`，不触碰 llama.cpp/Strata 8080、vLLM 8000 |
+//! | `stop_on_port` | 按 workdir 内 bundle 标记分派：通用 bundle 执行 `sdxl-guan-bi.sh`（仅 8189 + `ComfyUI-sdxl`），H3 保留 `guan_bi.sh`（仅 8188 + `h3_launcher.py`），互不触碰 |
 //!
 //! ## 隔离保证
 //!
@@ -88,6 +88,85 @@ impl ComfyUIEngine {
             mangosteen_platform::curl::shell_prefix(&[], 3)
         )
     }
+
+    /// 从 extra_args 取 `--comfyui-bundle <id>`；缺省为 H3 专属 bundle。
+    fn bundle_id(extra_args: &[String]) -> String {
+        extra_args
+            .iter()
+            .position(|a| a == "--comfyui-bundle")
+            .and_then(|i| extra_args.get(i + 1))
+            .cloned()
+            .unwrap_or_else(|| "h3-replica-bundle".to_string())
+    }
+
+    fn is_generic(extra_args: &[String]) -> bool {
+        Self::bundle_id(extra_args) == "sdxl-replica-bundle"
+    }
+
+    /// 模板 `--comfyui-port`，缺省 8189（与 H3 的 8188 完全分离）。
+    fn template_port(extra_args: &[String]) -> u16 {
+        extra_args
+            .iter()
+            .position(|a| a == "--comfyui-port")
+            .and_then(|i| extra_args.get(i + 1))
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(8189)
+    }
+
+    /// 通用 ComfyUI 路径：执行独立 `sdxl-start.d/YYZS_qi_dong.sh`（标准 main.py）。
+    /// 只匹配本 bundle 的 `ComfyUI-sdxl/main.py`，不触碰 H3 的 8188 进程与脚本。
+    fn start_generic(&self, target: &SshTarget, wd: &str, port: u16) -> MnResult<()> {
+        let script = comfyui_bundle::sdxl_qi_dong_script(wd);
+        let guan_bi = comfyui_bundle::sdxl_guan_bi_script(wd);
+        let comfy_dir = comfyui_bundle::sdxl_comfy_dir(wd);
+        let log = format!("{wd}/comfyui-{port}.log");
+        let pid = format!("{wd}/comfyui-{port}.pid");
+        let remote_script = format!(
+            r#"#!/usr/bin/env bash
+set -u
+LOG={log}
+PID={pid}
+SCRIPT={script}
+if {probe} >/dev/null 2>&1 && pgrep -f '{comfy_dir}/main.py.*--port {port}' >/dev/null 2>&1; then
+  echo 'comfyui 已在运行，跳过启动'
+  exit 0
+fi
+if [ -f {guan_bi} ]; then bash {guan_bi} >/dev/null 2>&1 || true; fi
+if [ -f "$PID" ]; then
+  OLDPID=$(cat "$PID" 2>/dev/null || true)
+  if [ -n "$OLDPID" ] && kill -0 "$OLDPID" 2>/dev/null; then kill -9 "$OLDPID" 2>/dev/null || true; fi
+fi
+for p in $(pgrep -f '{comfy_dir}/main.py.*--port {port}' 2>/dev/null); do kill -9 "$p" 2>/dev/null || true; done
+sleep 1
+[ -f "$SCRIPT" ] || {{ echo "启动脚本不存在：$SCRIPT" >&2; exit 1; }}
+setsid nohup bash "$SCRIPT" >> "$LOG" 2>&1 < /dev/null &
+echo $! > "$PID"
+sleep 3
+echo started
+"#,
+            log = shell_quote(&log),
+            pid = shell_quote(&pid),
+            script = shell_quote(&script),
+            guan_bi = shell_quote(&guan_bi),
+            comfy_dir = comfy_dir,
+            probe = Self::probe_health_cmd(port),
+            port = port,
+        );
+        let script_path = format!("{wd}/start-comfyui-{port}.sh");
+        let write_script = format!(
+            "cat > {script_path} << 'COMFYUI_START_EOF'\n{remote_script}\nCOMFYUI_START_EOF\nchmod +x {script_path}"
+        );
+        comfyui_bundle::run_remote_command(target, &write_script, 30)?;
+        let out = comfyui_bundle::run_remote_command(target, &format!("bash {script_path}"), 240)?;
+        eprintln!("[comfyui-start] 远端脚本输出: {}", out.trim());
+        if out.contains("started") || out.contains("已在运行") || out.trim().is_empty() {
+            return Ok(());
+        }
+        Err(MnError::EngineLaunch {
+            binary: "comfyui".into(),
+            reason: format!("远端启动 ComfyUI 失败：{out}"),
+        })
+    }
 }
 
 impl EnginePlugin for ComfyUIEngine {
@@ -95,22 +174,38 @@ impl EnginePlugin for ComfyUIEngine {
         &crate::descriptors::COMFYUI_DESCRIPTOR
     }
 
+    /// 模板可为不同 ComfyUI bundle 声明独立端口（H3 8188 / SDXL 8189）。
+    fn declared_port(&self, extra_args: &[String]) -> Option<u16> {
+        extra_args
+            .iter()
+            .position(|a| a == "--comfyui-port")
+            .and_then(|i| extra_args.get(i + 1))
+            .and_then(|p| p.parse().ok())
+    }
+
     /// 逻辑启动配置：实际进程由 `start` 按 workdir 调用
     /// `{workdir}/start.d/YYZS_qi_dong.sh` 拉起（该脚本 `exec h3_launcher.py`）。
-    fn launch_config(&self, _plan: &LocalPlan, bind_host: &str, port: u16) -> EngineLaunchConfig {
+    fn launch_config(&self, plan: &LocalPlan, bind_host: &str, port: u16) -> EngineLaunchConfig {
         let host = if bind_host.is_empty() {
             "0.0.0.0"
         } else {
             bind_host
         };
+        let mut args = vec![
+            "start.d/YYZS_qi_dong.sh".to_string(),
+            "--listen".to_string(),
+            host.to_string(),
+            "--port".to_string(),
+            port.to_string(),
+        ];
+        // 通用模式把 bundle 分派标记透传给 start（H3 不附加任何新参数）
+        if Self::is_generic(&plan.extra_args) {
+            args.push("--comfyui-bundle".into());
+            args.push(Self::bundle_id(&plan.extra_args));
+            args.push("--comfyui-shared".into());
+        }
         EngineLaunchConfig {
-            args: vec![
-                "start.d/YYZS_qi_dong.sh".to_string(),
-                "--listen".to_string(),
-                host.to_string(),
-                "--port".to_string(),
-                port.to_string(),
-            ],
+            args,
             api_key: None,
         }
     }
@@ -118,7 +213,16 @@ impl EnginePlugin for ComfyUIEngine {
     /// 仅上传解包内嵌 bundle（秒级，SHA256 强校验）；实际引擎安装放在
     /// `download_model` 中，以复用编排层 30s 心跳保护、避免 10 分钟看门狗误杀。
     fn download_engine(&self, p: EngineDownloadParams<'_>) -> MnResult<Option<String>> {
-        let install_sh = comfyui_bundle::ensure_bundle_installed(p.target, p.workdir)?;
+        let extra_args = p.extra_args.unwrap_or(&[]);
+        let install_sh = if Self::is_generic(extra_args) {
+            comfyui_bundle::ensure_named_bundle_installed(
+                &comfyui_bundle::SDXL_BUNDLE,
+                p.target,
+                p.workdir,
+            )?
+        } else {
+            comfyui_bundle::ensure_bundle_installed(p.target, p.workdir)?
+        };
         eprintln!(
             "[comfyui-bundle] 部署包已就绪（{}）：{}",
             redact_node(&p.target.host, p.target.port),
@@ -139,6 +243,20 @@ impl EnginePlugin for ComfyUIEngine {
         workdir: &str,
         plan: &mangosteen_core::plan::CloudPlan,
     ) -> MnResult<Option<String>> {
+        if Self::is_generic(&plan.engine.extra_args) {
+            let port = Self::template_port(&plan.engine.extra_args).to_string();
+            comfyui_bundle::run_named_install(comfyui_bundle::NamedInstallParams {
+                asset: &comfyui_bundle::SDXL_BUNDLE,
+                target,
+                workdir,
+                env: &[("COMFY_PORT", port.as_str())],
+                accept: false,
+            })?;
+            return Ok(Some(format!(
+                "{}/models",
+                comfyui_bundle::sdxl_comfy_dir(workdir)
+            )));
+        }
         let mut opts = comfyui_bundle::parse_h3_options(&plan.engine.extra_args);
         opts.tag = comfyui_bundle::h3_tag(Some(&plan.gpu_model));
         comfyui_bundle::run_install(target, workdir, &opts)?;
@@ -148,12 +266,38 @@ impl EnginePlugin for ComfyUIEngine {
         )))
     }
 
+    /// 命中 `/model` 共享卷后仍执行通用一键 bundle 的 `install.sh`：
+    /// pip-freeze + ComfyUI 内核 pin + 标准节点 + 工作流 + 权重软链（零下载）。
+    /// `download_engine` 只上传解包载荷，故本钩子是共享卷命中路径上唯一的
+    /// 安装入口；H3 走 `engine_managed` 不经过此钩子，行为零变化。
+    fn prepare_shared_model(&self, p: crate::plugin::SharedModelReadyParams<'_>) -> MnResult<()> {
+        if !Self::is_generic(p.extra_args) {
+            return Ok(());
+        }
+        // 04_models.sh 按 SHARED_MODEL_FILE 建主权重软链，并复用
+        // /model/comfyui/models 标准子目录（不写共享卷）。
+        let port = Self::template_port(p.extra_args).to_string();
+        let env: &[(&str, &str)] = &[("SHARED_MODEL_FILE", p.main), ("COMFY_PORT", port.as_str())];
+        comfyui_bundle::run_named_install(comfyui_bundle::NamedInstallParams {
+            asset: &comfyui_bundle::SDXL_BUNDLE,
+            target: p.target,
+            workdir: p.workdir,
+            env,
+            accept: false,
+        })?;
+        Ok(())
+    }
+
     fn model_provisioning(&self, _extra_args: &[String]) -> ModelProvisioning {
         ModelProvisioning::Framework
     }
 
-    fn model_download_dir(&self, workdir: &str, _extra_args: &[String]) -> String {
-        format!("{}/ComfyUI/models", workdir.trim_end_matches('/'))
+    fn model_download_dir(&self, workdir: &str, extra_args: &[String]) -> String {
+        if Self::is_generic(extra_args) {
+            format!("{}/models", comfyui_bundle::sdxl_comfy_dir(workdir))
+        } else {
+            format!("{}/ComfyUI/models", workdir.trim_end_matches('/'))
+        }
     }
 
     /// 远端拉起 ComfyUI：执行 bundle 生成的启停脚本（幂等）。
@@ -171,6 +315,9 @@ impl EnginePlugin for ComfyUIEngine {
         );
         let wd = workdir.trim_end_matches('/');
         let port = Self::port_from_args(&launch.args);
+        if Self::is_generic(&launch.args) {
+            return self.start_generic(target, wd, port);
+        }
         let script = comfyui_bundle::qi_dong_script(wd);
         let guan_bi = comfyui_bundle::guan_bi_script(wd);
         let log = format!("{wd}/comfyui-{port}.log");
@@ -225,14 +372,22 @@ echo started
         })
     }
 
-    /// 停止指定端口的 ComfyUI：优先 bundle `guan_bi.sh`（仅 8188），否则精确兜底。
+    /// 停止指定端口的 ComfyUI：按本 workdir 实际存在的 bundle 标记分派。
+    /// 通用 bundle 命中 `sdxl-guan-bi.sh` 后直接精确清理并退出，绝不触碰 H3。
     fn stop_on_port(&self, target: &SshTarget, workdir: &str, port: u16) -> MnResult<()> {
         let wd = workdir.trim_end_matches('/');
+        let sdxl_guan_bi = comfyui_bundle::sdxl_guan_bi_script(wd);
         let guan_bi = comfyui_bundle::guan_bi_script(wd);
         let pid_file = format!("{wd}/comfyui-{port}.pid");
         let script = format!(
             r#"#!/usr/bin/env bash
 set -u
+if [ -f {sdxl_guan_bi} ]; then
+  bash {sdxl_guan_bi} >/dev/null 2>&1 || true
+  rm -f {pid_file} 2>/dev/null || true
+  echo stopped
+  exit 0
+fi
 if [ -f {guan_bi} ]; then
   bash {guan_bi} >/dev/null 2>&1 || true
 fi
@@ -253,6 +408,7 @@ for P in $PIDS; do if kill -0 "$P" 2>/dev/null; then STILL="$STILL $P"; fi; done
 if [ -n "$STILL" ]; then echo "still-running:$STILL"; exit 1; fi
 rm -f {pid_file} 2>/dev/null || true
 echo stopped"#,
+            sdxl_guan_bi = shell_quote(&sdxl_guan_bi),
             guan_bi = shell_quote(&guan_bi),
             pid_file = shell_quote(&pid_file),
             port = port,
@@ -294,14 +450,25 @@ echo stopped"#,
         let wd = workdir.trim_end_matches('/');
         let pid_file = format!("{wd}/comfyui-{port}.pid");
         let own_launcher = format!("{wd}/ComfyUI/h3_launcher.py");
+        let sdxl_start = comfyui_bundle::sdxl_qi_dong_script(wd);
+        let sdxl_comfy_dir = comfyui_bundle::sdxl_comfy_dir(wd);
         let out = remote::ssh_exec(
             target,
             &format!(
-                "if [ -f {pid_file} ] && kill -0 $(cat {pid_file} 2>/dev/null) 2>/dev/null; then echo yes; exit 0; fi; \
+                "if [ -f {sdxl_start} ]; then \
+                   if [ -f {pid_file} ] && kill -0 $(cat {pid_file} 2>/dev/null) 2>/dev/null; then echo yes; exit 0; fi; \
+                   if pgrep -f '{sdxl_comfy_dir}/main.py.*--port {port}' >/dev/null 2>&1; then echo yes; exit 0; fi; \
+                   if {listen}; then echo yes; else echo no; fi; \
+                 fi; \
+                 if [ -f {pid_file} ] && kill -0 $(cat {pid_file} 2>/dev/null) 2>/dev/null; then echo yes; exit 0; fi; \
                  if pgrep -f '{own_launcher}' >/dev/null 2>&1; then echo yes; exit 0; fi; \
+                 if pgrep -f '[m]ain.py.*--port {port}' >/dev/null 2>&1; then echo yes; exit 0; fi; \
                  if {listen}; then echo yes; else echo no; fi",
+                sdxl_start = shell_quote(&sdxl_start),
+                sdxl_comfy_dir = sdxl_comfy_dir,
                 pid_file = shell_quote(&pid_file),
                 own_launcher = own_launcher,
+                port = port,
                 listen = remote::listening_probe(port),
             ),
             60,
@@ -327,7 +494,7 @@ echo stopped"#,
     }
 
     fn health_poll_hint(&self, _model_size_bytes: u64) -> String {
-        "ComfyUI 加载 FL2VA / Ref2VA / Qwen3-VL / VAE 权重中".to_string()
+        "ComfyUI 加载扩散模型 / VAE 权重中".to_string()
     }
 
     /// 本地隧道探活：ComfyUI 无 API Key、不支持 TLS，探测 `/system_stats`。
@@ -425,6 +592,34 @@ mod tests {
             engine.model_download_dir("/home/deploy/mangosteen", &[]),
             "/home/deploy/mangosteen/ComfyUI/models"
         );
+        assert_eq!(
+            engine.model_download_dir(
+                "/home/deploy/mangosteen",
+                &["--comfyui-bundle".into(), "sdxl-replica-bundle".into()]
+            ),
+            "/home/deploy/mangosteen/ComfyUI-sdxl/models"
+        );
+    }
+
+    #[test]
+    fn sdxl_paths_and_port_are_isolated_from_h3() {
+        let wd = "/home/deploy/mangosteen";
+        assert_ne!(
+            comfyui_bundle::qi_dong_script(wd),
+            comfyui_bundle::sdxl_qi_dong_script(wd)
+        );
+        assert_ne!(
+            comfyui_bundle::guan_bi_script(wd),
+            comfyui_bundle::sdxl_guan_bi_script(wd)
+        );
+        assert_ne!(format!("{wd}/ComfyUI"), comfyui_bundle::sdxl_comfy_dir(wd));
+        let engine = ComfyUIEngine::new();
+        assert_eq!(engine.declared_port(&[]), None);
+        assert_eq!(
+            engine.declared_port(&["--comfyui-port".into(), "8189".into()]),
+            Some(8189)
+        );
+        assert_eq!(ComfyUIEngine::template_port(&[]), 8189);
     }
 
     #[test]
