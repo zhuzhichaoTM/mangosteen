@@ -151,7 +151,7 @@ Apache-2.0
 | `qwen3.6-35b-a3b` | Strata | 65536 → 262144 | RTX 4090-48G（¥3.270–3.610/h） | ✅ chat / tools / anthropic 全 200（1024 token 预算下工具调用正确） |
 | `qwen4-35b-a3b` | Strata | 65536 → 262144 | RTX 3090 24G（¥1.130/h，139G 盘） | ✅ 会话质量评估 200、普通对话、Agent 工具调用、WorkBuddy 接入；aria2c 预取权重跳过重复下载 |
 | `qwen3.8-flash-next-125b` | Strata | 65536 | RTX 3090 24G（¥1.130/h，139G 盘） | ✅ `/v1/models`、普通对话、Agent 工具调用、WorkBuddy 接入 |
-| `qwen4-35b-a3b-fp8` | vLLM | 131072 | —（需 ≥ 48 GiB，如 RTX 4090-48G） | ⏳ 待续验；FP8 KV / indexer、工具调用 |
-| `minimax-h3` | ComfyUI | 4096（占位） | — | ⏸ 豁免 64K 红线；7 条作者工作流、音视频生成 |
+| `qwen4-35b-a3b-fp8` | vLLM | 131072 | RTX 4090-48G（¥3.270–3.610/h） | ✅ 已验证；FP8 KV / indexer、工具调用 |
+| `minimax-h3` | ComfyUI | 4096（占位） | RTX 4090-48G（¥3.270–3.610/h）、RTX 4090 24G（¥2.030–2.250/h）、RTX 3090 24G（¥1.130/h） | ✅ 已验证；7 条作者工作流、音视频生成（豁免 64K 红线） |
 
-> 其他可选规格：RTX 4090 24G（¥2.030–2.250/h，139G 节点已创建待续验）、RTX 5090 32G（¥3.960–4.550/h，未验证）。显存不足 64K 门槛的卡在选卡阶段直接排除（含历史测试卡 RTX 2080 11G）；vLLM 0.31.0 在引擎级排除 V100 / V100S / P40 / P100 / K80（CC ≤ 7.0，无对应内核）。9 个内置模型中 6 个命中只读卷 `/model` 实现零下载。完整规格、模板契约与排障记录见 [`docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md`](docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md)，权重清单见 [`docs/MODEL-FILES-MANIFEST.md`](docs/MODEL-FILES-MANIFEST.md)。
+> 其他可选规格：RTX 5090 32G（¥3.960–4.550/h，未验证）。显存不足 64K 门槛的卡在选卡阶段直接排除（含历史测试卡 RTX 2080 11G）；vLLM 0.31.0 在引擎级排除 V100 / V100S / P40 / P100 / K80（CC ≤ 7.0，无对应内核）。9 个内置模型中 6 个命中只读卷 `/model` 实现零下载。完整规格、模板契约与排障记录见 [`docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md`](docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md)，权重清单见 [`docs/MODEL-FILES-MANIFEST.md`](docs/MODEL-FILES-MANIFEST.md)。
