@@ -8,7 +8,7 @@
 > 架构红线见 [`RULES.md`](RULES.md)，设计基线见 [`DESIGN.md`](DESIGN.md)，日常指令见 [`COMMANDS.md`](COMMANDS.md)。
 >
 > **现状补记（2026-12-28）**：正文保留 2026-12-26 的 9 模型归档快照，便于回溯；
-> 此后第 1/2 批一键复刻已合入 `main`，当前内置模板为 **15 个**、已注册引擎插件 **5 个**
+> 此后第 1/2 批一键复刻已合入 `main`，当前基线为 **v0.2.2（workspace `0.2.2`）**，内置模板 **15 个**、已注册引擎插件 **5 个**
 > （新增 `audio-service`），其中 **12 个**命中 `/model` 或引擎自管 bundle 实现零下载。
 > 新增 6 个媒体模型见 [`README.md`](../README.md)「图像生成/编辑与音频与语音一键复刻」、
 > [`scripts/one-click-media/README.md`](../scripts/one-click-media/README.md) 与

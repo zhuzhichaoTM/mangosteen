@@ -1,4 +1,27 @@
-# Mangosteen 本次变更说明
+# Mangosteen 更新日志
+
+## v0.2.2（2026-12-28）—— 图像与音频一键复刻基线
+
+**基线提交**：以 `main` 上第 1/2 批媒体模型全部合入后的快照重新打标（不再沿用 `v0.2.0` / `v0.2.1` 指向的 `21977c5`）；`Cargo.toml` workspace 版本升至 `0.2.2`，`install.sh` 安装命令与回退标签同步到 `v0.2.2`。
+
+**核心变化**
+
+- 新增 6 个图像/音频一键复刻模型模板，内置模板总数由 9 个扩展至 **15 个**（8 个对话 LLM + 3 个图像 + 3 个音频 + 1 个视频），5 类主引擎插件（llama.cpp、Strata、vLLM、ComfyUI、audio-service），其中 12 个命中只读共享卷 `/model` 实现零下载。
+  - 第 1 批：`sdxl-base`、`whisper-large-v3-turbo`、`kokoro-82m`
+  - 第 2 批：`z-image-turbo`、`qwen-image-edit-2511`、`cosyvoice3-0.5b`
+- 图像与音频、H3 视频三条路径完全独立：各自独立目录、独立 venv、独立远端端口（8189 / 8190 / 8191、8001 / 8002 / 8003、8188），互不影响；`ComfyBundleSpec` / `COMFY_BUNDLES` 按 `--comfyui-bundle` 查表，引擎插件零模型名硬编码。
+- 新增 `audio-service` 引擎插件与 `AUDIO_TASK` / `AUDIO_BACKEND` 后端选择，网关统一收口 `/v1/images/generations`、`GET /v1/images/{id}/content`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations`，支持 `x-model` 与 body `model` 指定模型。
+- 本地隧道端口按活跃 `local_port` 全局唯一分配，检查本机监听，彻底修复 `11435` 在多模型同时激活时重叠的问题。
+- 所有生成与合成响应及内容下载统一附 `X-AIGC-Generated: 1`，符合《人工智能生成合成内容标识办法》。
+- WebUI 部署页模型下拉改由 `/api/model-templates` 的 `supported` 动态驱动，不再硬编码模型列表；`mangosteen models list`、`/api/model-templates`、`/api/settings` 口径统一为 15 模型 / 5 引擎。
+- CosyVoice3 bundle 内置 TorchCodec 兼容补丁，修复 `torchaudio.load` 在 FFmpeg 4 环境下的导入失败；新增 `scripts/one-click-media/test_media_capabilities.py` 统一能力测试（覆盖 6 个模型，仅标准库）。
+- 第 3 批模型落地草案已撤销，本次不包含第 3 批 bundle。
+
+**发布产物**：`.github/workflows/release.yml` 全量构建 5 平台（macOS aarch64/x86_64、Linux x86_64/aarch64、Windows x86_64），每包附 SHA-256 校验和与 `INSTALL.txt`；一键安装脚本见 [`install.sh`](../install.sh)。
+
+---
+
+## 历史变更：a73da47
 
 提交：`a73da47`（`feat: 隧道按节点隔离、端口台账权威、引擎插件多态化与网关主动注册`）
 

@@ -17,7 +17,7 @@
 | `./scripts/build-macos.sh` | macOS 双架构发布构建（macOS 宿主机） |
 | `./scripts/build-all.sh` | macOS + Windows 全平台发布构建（macOS + Docker） |
 
-**版本号**：`Cargo.toml` `[workspace.package] version = "0.2.0"`，需改版本时直接改该行，其余 crate 继承 `version.workspace = true`。
+**版本号**：`Cargo.toml` `[workspace.package] version = "0.2.2"`（对应 tag `v0.2.2`），需改版本时直接改该行，其余 crate 继承 `version.workspace = true`。
 
 **输出路径**：`target/release/mangosteen`（发布件）。
 
@@ -37,11 +37,16 @@
 
 ## 三、更新版本与发布
 
-1. 改 `Cargo.toml` 的 `version = "0.2.0"` 为新版本；
+1. 改 `Cargo.toml` 的 `version = "0.2.2"` 为新版本，同步刷新 `install.sh` 安装链接与 `FALLBACK_TAG`、`README.md`、`docs/CHANGELOG.md`；
 2. `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings`；
-3. `cargo test --workspace` 全绿；
-4. `cargo build --release -p mangosteen-cli` → 产物 `target/release/mangosteen`；
-5. 按 `docs/BUILD.md` / `scripts/build-*.sh` 打包发布到 GitHub Release，附带 `.sha256` 校验和。
+3. `cargo test --workspace` 与 `cargo test -p mangosteen-cli --test layering -- --nocapture` 全绿；
+4. 本地 `./scripts/build-release.sh --all-native` 生成 macOS 双架构包，或用 `cargo build --release -p mangosteen-cli` 产物 `target/release/mangosteen`；
+5. 打 tag 并推送触发 `.github/workflows/release.yml` 全量构建五平台并发布 GitHub Release（每包附 `.sha256`）：
+
+```bash
+git tag -a v0.2.2 -m "Mangosteen v0.2.2"
+git push origin main --follow-tags
+```
 
 ---
 

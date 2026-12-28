@@ -2,12 +2,12 @@
 # Mangosteen 一键安装脚本 —— macOS / Linux / Git Bash / WSL
 #
 # 用法（推荐：实测可直接执行的 CDN 源，@main 有缓存滞后故绑定 tag）：
-#   curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.1/install.sh | bash
+#   curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.2/install.sh | bash
 # 备用（实时跟随 main）：
 #   curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
 #
 # 可选环境变量：
-#   MANGOSTEEN_VERSION=v0.2.0      指定 Release 版本（默认 latest）
+#   MANGOSTEEN_VERSION=v0.2.2      指定 Release 版本（默认 latest）
 #   MANGOSTEEN_INSTALL_DIR=/path   指定安装目录（默认 $HOME/.local/bin）
 #   MANGOSTEEN_NO_INIT=1           跳过 config init
 #   MANGOSTEEN_NO_UI=1             跳过安装后自动重启刷新 UI 网关
@@ -20,7 +20,7 @@ set -euo pipefail
 
 REPO="zhuzhichaoTM/mangosteen"
 API_BASE="${MANGOSTEEN_API_BASE:-https://api.github.com}"
-FALLBACK_TAG="v0.2.0"
+FALLBACK_TAG="v0.2.2"
 VERSION="${MANGOSTEEN_VERSION:-latest}"
 INSTALL_DIR="${MANGOSTEEN_INSTALL_DIR:-$HOME/.local/bin}"
 TMP_DIR=""
