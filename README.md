@@ -31,22 +31,25 @@ $ mangosteen deploy qwen2.5-7b --context 8192
 macOS / Linux / WSL / Git Bash（实测可直接执行的 CDN 链接）：
 
 ```bash
-curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@main/install.sh | bash
+curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.0/install.sh | bash
 ```
 
 Windows PowerShell：
 
 ```powershell
-irm https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@main/install.ps1 | iex
+irm https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.0/install.ps1 | iex
 ```
 
-若网络可直连 GitHub Raw，也可使用官方源（国内部分网络不可达）：
+若需实时跟随 `main` 分支，或网络可直连 GitHub Raw，可使用：
 
 ```bash
+# 实时跟随 main（实测内容与仓库一致）
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
+# 官方源（国内部分网络不可达）
 curl -fsSL https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
 ```
 
-> 注意：`https://github.com/zhuzhichaoTM/mangosteen/blob/main/install.sh` 返回的是 **HTML 网页**（`text/html`），只能用于浏览器查看/手动下载，不能直接 `| bash`；`github.com/.../raw/main/install.sh` 会重定向到 `raw.githubusercontent.com`，同样受上述网络限制。jsDelivr 直接返回仓库原始脚本（`application/x-sh`），内容与仓库文件 SHA-256 完全一致；备用 CDN：`https://gcore.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@main/install.sh`、`https://ghproxy.net/https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh`。
+> 为什么不用 `blob` 链接：`https://github.com/zhuzhichaoTM/mangosteen/blob/main/install.sh` 返回的是 **HTML 网页**（`text/html`，约 290 KB），只能用于浏览器查看/手动下载，直接 `| bash` 会报错；`github.com/.../raw/main/install.sh` 会 302 重定向到 `raw.githubusercontent.com`，同样受网络限制。jsDelivr 直接返回仓库原始脚本（`application/x-sh`），实测 SHA-256 与仓库文件完全一致。注意 jsDelivr 的 `@main` 存在 CDN 缓存滞后，因此主推 `@v0.2.0`（随 tag 更新）；备用：`https://gcore.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.0/install.sh`、`https://ghproxy.net/https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh?t=$(date +%s)`。
 
 默认安装到 `~/.local/bin`（Windows 为 `%LOCALAPPDATA%\Mangosteen\bin`），可用 `MANGOSTEEN_INSTALL_DIR` 指定目录、`MANGOSTEEN_VERSION=v0.2.0` 固定版本、`MANGOSTEEN_RELEASE_BASE` 指定下载镜像。脚本会自动执行 `mangosteen config init`（已有配置时保留不覆盖）、**`mangosteen ui restart`（以新二进制刷新 UI/API 网关并恢复隧道）**与 `mangosteen doctor`。若 `/usr/local/bin` 已在 PATH 且可写，脚本还会建立软链接，使**当前已打开的终端**无需重启即可直接运行 `mangosteen`；否则执行 `source ~/.zshrc`（或重新打开终端）以刷新 PATH。
 

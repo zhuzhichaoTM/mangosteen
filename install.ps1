@@ -1,9 +1,9 @@
 # Mangosteen 一键安装脚本 —— Windows PowerShell
 #
-# 用法（推荐：实测可直接执行的 CDN 源，raw.githubusercontent.com 在部分网络不可达）：
-#   irm https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@main/install.ps1 | iex
-# 备用：
-#   irm https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.ps1 | iex
+# 用法（推荐：实测可直接执行的 CDN 源，@main 有缓存滞后故绑定 tag）：
+#   irm https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.0/install.ps1 | iex
+# 备用（实时跟随 main）：
+#   irm https://gh-proxy.com/https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.ps1 | iex
 #
 # 可选环境变量：
 #   $env:MANGOSTEEN_VERSION      指定 Release 版本（默认 latest）

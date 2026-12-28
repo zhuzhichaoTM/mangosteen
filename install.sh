@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Mangosteen 一键安装脚本 —— macOS / Linux / Git Bash / WSL
 #
-# 用法（推荐：实测可直接执行的 CDN 源，raw.githubusercontent.com 在部分网络不可达）：
-#   curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@main/install.sh | bash
-# 备用：
-#   curl -fsSL https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
+# 用法（推荐：实测可直接执行的 CDN 源，@main 有缓存滞后故绑定 tag）：
+#   curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.0/install.sh | bash
+# 备用（实时跟随 main）：
+#   curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
 #
 # 可选环境变量：
 #   MANGOSTEEN_VERSION=v0.2.0      指定 Release 版本（默认 latest）
