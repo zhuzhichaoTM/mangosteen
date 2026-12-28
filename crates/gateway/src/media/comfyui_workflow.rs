@@ -54,11 +54,32 @@ pub static H3_WORKFLOWS: &[(&str, &[&str], &str)] = &[
 
 const SDXL_T2I: &str = include_str!("assets/workflows/sdxl_t2i.json");
 const SDXL_I2I: &str = include_str!("assets/workflows/sdxl_i2i.json");
+const ZIMAGE_T2I: &str = include_str!("assets/workflows/zimage_t2i.json");
+const QWEN_EDIT: &str = include_str!("assets/workflows/qwen_edit.json");
+const QWEN_INPAINT: &str = include_str!("assets/workflows/qwen_inpaint.json");
 
 /// SDXL Base 文生图 / 图生图工作流（已是 ComfyUI API prompt 格式，零自定义节点）。
 pub static SDXL_WORKFLOWS: &[(&str, &[&str], &str)] = &[
     ("sdxl-t2i", &["sdxl-t2i", "t2i", "文生图"], SDXL_T2I),
     ("sdxl-i2i", &["sdxl-i2i", "i2i", "图生图"], SDXL_I2I),
+];
+
+/// Z-Image-Turbo 中文文生图工作流（Comfy-Org 官方子图，8~9 步）。
+pub static ZIMAGE_WORKFLOWS: &[(&str, &[&str], &str)] =
+    &[("zimage-t2i", &["zimage-t2i", "t2i", "文生图"], ZIMAGE_T2I)];
+
+/// Qwen-Image-Edit-2511 中文指令改图 / 局部重绘工作流。
+pub static QWEN_EDIT_WORKFLOWS: &[(&str, &[&str], &str)] = &[
+    (
+        "qwen-edit",
+        &["qwen-edit", "edit", "t2i", "i2i", "图生图"],
+        QWEN_EDIT,
+    ),
+    (
+        "qwen-inpaint",
+        &["qwen-inpaint", "inpaint", "局部重绘", "mask"],
+        QWEN_INPAINT,
+    ),
 ];
 
 /// 工作流包：按 `model_hint` 子串匹配模型，声明工作流集合与正文格式。
@@ -72,6 +93,16 @@ pub struct WorkflowPack {
 
 /// 全部内置工作流包（单一真相源；新增通用 ComfyUI 模型只加一条）。
 pub static WORKFLOW_PACKS: &[WorkflowPack] = &[
+    WorkflowPack {
+        model_hint: "qwen-image-edit",
+        workflows: QWEN_EDIT_WORKFLOWS,
+        api_format: true,
+    },
+    WorkflowPack {
+        model_hint: "z-image",
+        workflows: ZIMAGE_WORKFLOWS,
+        api_format: true,
+    },
     WorkflowPack {
         model_hint: "sdxl",
         workflows: SDXL_WORKFLOWS,
@@ -90,6 +121,13 @@ fn pack_for_model(model_id: &str) -> &'static WorkflowPack {
         .iter()
         .find(|p| !p.model_hint.is_empty() && lower.contains(p.model_hint))
         .unwrap_or_else(|| WORKFLOW_PACKS.last().expect("至少有一个兜底工作流包"))
+}
+
+fn select_in_pack(pack: &'static WorkflowPack, key: &str) -> Option<&'static str> {
+    pack.workflows
+        .iter()
+        .find(|(id, aliases, _)| *id == key || aliases.contains(&key))
+        .map(|(id, _, _)| *id)
 }
 
 fn find_in_all_packs(
@@ -128,18 +166,22 @@ const LOCALIZED_COMBO_ALIASES: &[(&str, &str)] = &[
 /// 按模型所属包选默认工作流，保证 SDXL 与 MiniMax-H3 零串台。
 pub fn select_workflow(model_id: &str, workflow: Option<&str>) -> &'static str {
     let key = workflow.unwrap_or("").trim().to_ascii_lowercase();
+    let pack = pack_for_model(model_id);
     if !key.is_empty() {
-        if let Some((_, id, _)) = find_in_all_packs(&key) {
+        // 先在所属模型包内匹配（避免短别名 `i2i` 误选其它模型的包）
+        if let Some(id) = select_in_pack(pack, &key) {
             return id;
         }
-        let pack = pack_for_model(model_id);
         let prefixed = format!("{}-{}", pack.model_hint, key);
-        if let Some((_, id, _)) = find_in_all_packs(&prefixed) {
+        if let Some(id) = select_in_pack(pack, &prefixed) {
+            return id;
+        }
+        // 跨包显式完整 ID（兼容 h3-easy / sdxl-t2i）
+        if let Some((_, id, _)) = find_in_all_packs(&key) {
             return id;
         }
     }
     let model = model_id.trim().to_ascii_lowercase();
-    let pack = pack_for_model(model_id);
     if !pack.api_format {
         // MiniMax-H3 7 条作者工作流
         if model.contains("easy") {
@@ -158,12 +200,21 @@ pub fn select_workflow(model_id: &str, workflow: Option<&str>) -> &'static str {
             return "h3-t2v";
         }
     }
-    // 通用 API format 包：按模型名/别名选图生或文生
-    if model.contains("i2i") || model.contains("图生") {
-        "sdxl-i2i"
-    } else {
-        "sdxl-t2i"
+    // 通用 API format 包：按模型名/别名选局部重绘、图生或文生
+    if model.contains("inpaint") || model.contains("重绘") || model.contains("mask") {
+        if let Some(id) = select_in_pack(pack, "inpaint") {
+            return id;
+        }
     }
+    if model.contains("i2i") || model.contains("图生") || model.contains("edit") {
+        if let Some(id) = select_in_pack(pack, "i2i").or_else(|| select_in_pack(pack, "inpaint")) {
+            return id;
+        }
+    }
+    pack.workflows
+        .first()
+        .map(|(id, _, _)| *id)
+        .unwrap_or("sdxl-t2i")
 }
 
 /// 按 workflow_id 取内嵌 JSON 正文（跨全部工作流包）。
@@ -795,7 +846,11 @@ fn inject_api_controls(api: &mut Value, req: &GenerationRequest, first: Option<&
     let (mut w, mut h) = req.image_size();
     w = w.clamp(512, 2048) / 8 * 8;
     h = h.clamp(512, 2048) / 8 * 8;
+    let mask = req.mask.as_deref();
     let mut clip_seen = 0u32;
+    let mut qwen_edit_seen = 0u32;
+    let mut first_done = false;
+    let mut mask_done = false;
     for nid in &sorted {
         let Some(node) = nodes.get_mut(nid) else {
             continue;
@@ -812,7 +867,7 @@ fn inject_api_controls(api: &mut Value, req: &GenerationRequest, first: Option<&
         };
         match class_type.as_str() {
             "CLIPTextEncode" => {
-                // 标准双 CLIPTextEncode：第一条正向、第二条负向
+                // 标准 CLIPTextEncode：SDXL 双节点（正/负），Z-Image 单节点（仅正向）
                 if ins.get("clip").is_some() {
                     clip_seen += 1;
                     let text = if clip_seen == 1 {
@@ -823,7 +878,17 @@ fn inject_api_controls(api: &mut Value, req: &GenerationRequest, first: Option<&
                     ins.insert("text".into(), Value::String(text));
                 }
             }
-            "EmptyLatentImage" => {
+            "TextEncodeQwenImageEditPlus" => {
+                // Qwen-Image-Edit 双节点：第一条正向指令、第二条负向
+                qwen_edit_seen += 1;
+                let text = if qwen_edit_seen == 1 {
+                    req.prompt.clone()
+                } else {
+                    req.negative_prompt.clone().unwrap_or_default()
+                };
+                ins.insert("prompt".into(), Value::String(text));
+            }
+            "EmptyLatentImage" | "EmptySD3LatentImage" => {
                 ins.insert("width".into(), Value::from(w));
                 ins.insert("height".into(), Value::from(h));
             }
@@ -831,13 +896,26 @@ fn inject_api_controls(api: &mut Value, req: &GenerationRequest, first: Option<&
                 if req.seed != 0 {
                     ins.insert("seed".into(), Value::from(req.seed));
                 }
-                if req.steps > 0 {
-                    ins.insert("steps".into(), Value::from(req.steps.clamp(1, 60)));
+                if let Some(steps) = req.steps {
+                    if steps > 0 {
+                        ins.insert("steps".into(), Value::from(steps.clamp(1, 60)));
+                    }
                 }
             }
             "LoadImage" => {
-                if let Some(image) = first {
-                    ins.insert("image".into(), Value::String(image.to_string()));
+                let placeholder = ins.get("image").and_then(Value::as_str).unwrap_or("");
+                if placeholder == "__MASK__" {
+                    if let Some(m) = mask {
+                        if !mask_done {
+                            ins.insert("image".into(), Value::String(m.to_string()));
+                            mask_done = true;
+                        }
+                    }
+                } else if let Some(image) = first {
+                    if !first_done {
+                        ins.insert("image".into(), Value::String(image.to_string()));
+                        first_done = true;
+                    }
                 }
             }
             _ => {}
@@ -926,7 +1004,7 @@ mod tests {
             99,
             28,
         );
-        req.steps = 28;
+        req.steps = Some(28);
         inject_api_controls(&mut api, &req, None);
         assert_eq!(api["2"]["inputs"]["text"], "a red fox");
         assert_eq!(api["3"]["inputs"]["text"], "blurry");
@@ -939,6 +1017,57 @@ mod tests {
         inject_api_controls(&mut i2i, &req, Some("mangosteen_i2v_first.png"));
         assert_eq!(i2i["4"]["inputs"]["image"], "mangosteen_i2v_first.png");
         assert_eq!(i2i["6"]["inputs"]["denoise"], 0.55);
+    }
+
+    #[test]
+    fn batch_two_workflow_packs_are_isolated_and_inject_controls() {
+        assert_eq!(select_workflow("z-image-turbo", None), "zimage-t2i");
+        assert_eq!(select_workflow("qwen-image-edit-2511", None), "qwen-edit");
+        assert_eq!(
+            select_workflow("qwen-image-edit-2511", Some("inpaint")),
+            "qwen-inpaint"
+        );
+        assert_eq!(
+            select_workflow("qwen-image-edit-2511", Some("i2i")),
+            "qwen-edit"
+        );
+        assert_eq!(select_workflow("sdxl-base", Some("i2i")), "sdxl-i2i");
+        assert_eq!(select_workflow("minimax-h3", Some("h3-t2v")), "h3-t2v");
+
+        let mut zreq =
+            GenerationRequest::from_image("一张中文海报".into(), None, "1024x1024".into(), 7, 9);
+        zreq.steps = None; // 保留作者 9 步配方
+        let mut zapi: Value = serde_json::from_str(workflow_json("zimage-t2i").unwrap()).unwrap();
+        inject_api_controls(&mut zapi, &zreq, None);
+        assert_eq!(zapi["4"]["inputs"]["text"], "一张中文海报");
+        assert_eq!(zapi["8"]["inputs"]["seed"], 7);
+        assert_eq!(zapi["8"]["inputs"]["steps"], 9);
+        assert_eq!(zapi["10"]["class_type"], "SaveImage");
+
+        let mut qreq = GenerationRequest::from_image(
+            "把蓝色背景换成海边日落".into(),
+            Some("模糊".into()),
+            "1024x1024".into(),
+            42,
+            20,
+        );
+        qreq.mask = Some("mangosteen_mask.png".into());
+        let mut qapi: Value = serde_json::from_str(workflow_json("qwen-inpaint").unwrap()).unwrap();
+        inject_api_controls(&mut qapi, &qreq, Some("mangosteen_i2v_first.png"));
+        assert_eq!(qapi["7"]["inputs"]["prompt"], "把蓝色背景换成海边日落");
+        assert_eq!(qapi["8"]["inputs"]["prompt"], "模糊");
+        assert_eq!(qapi["4"]["inputs"]["image"], "mangosteen_i2v_first.png");
+        assert_eq!(qapi["15"]["inputs"]["image"], "mangosteen_mask.png");
+        assert_eq!(qapi["17"]["class_type"], "SaveImage");
+        assert_eq!(
+            qapi["9"]["inputs"]["reference_latents_method"],
+            "index_timestep_zero"
+        );
+        assert_eq!(
+            qapi["10"]["inputs"]["reference_latents_method"],
+            "index_timestep_zero"
+        );
+        assert!(qapi["12"]["inputs"].get("enabled").is_none());
     }
 
     #[test]

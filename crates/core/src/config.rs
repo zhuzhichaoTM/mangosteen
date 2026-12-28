@@ -1110,6 +1110,7 @@ impl Default for MediaConfig {
         let mut model_bindings = BTreeMap::new();
         model_bindings.insert("whisper-".to_string(), "audio-service".to_string());
         model_bindings.insert("kokoro-".to_string(), "audio-service".to_string());
+        model_bindings.insert("cosyvoice3-".to_string(), "audio-service".to_string());
         Self {
             provider: default_media_provider(),
             model_bindings,

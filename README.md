@@ -157,3 +157,24 @@ Apache-2.0
 | `minimax-h3` | ComfyUI | 4096（占位） | RTX 4090-48G（¥3.270–3.610/h）、RTX 4090 24G（¥2.030–2.250/h）、RTX 3090 24G（¥1.130/h） | ✅ 已验证；7 条作者工作流、音视频生成（豁免 64K 红线） |
 
 > 其他可选规格：RTX 5090 32G（¥3.960–4.550/h，未验证）。显存不足 64K 门槛的卡在选卡阶段直接排除（含历史测试卡 RTX 2080 11G）；vLLM 0.31.0 在引擎级排除 V100 / V100S / P40 / P100 / K80（CC ≤ 7.0，无对应内核）。9 个内置模型中 6 个命中只读卷 `/model` 实现零下载。完整规格、模板契约与排障记录见 [`docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md`](docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md)，权重清单见 [`docs/MODEL-FILES-MANIFEST.md`](docs/MODEL-FILES-MANIFEST.md)。
+
+## 图像生成/编辑与音频与语音一键复刻
+
+在 `minimax-h3` 视频基线之外，新增 6 个图像/音频模型，全部复用 `/model` 只读共享卷零下载，
+通过内嵌 `deploy-bundle.tar.gz`（SHA256 强校验 + SSH stdin 上传）一键部署，彼此完全独立：
+
+| 模型 ID | 能力 | 引擎 | 远端端口 | 独立目录 / venv |
+|---|---|---|---|---|
+| `sdxl-base` | 文生图 / 图生图 | ComfyUI | 8189 | `ComfyUI-sdxl` / `venv-sdxl` |
+| `z-image-turbo` | 8~9 步高速中文文生图 | ComfyUI | 8190 | `ComfyUI-zimage` / `venv-zimage` |
+| `qwen-image-edit-2511` | 中文指令改图 / 局部重绘 | ComfyUI | 8191 | `ComfyUI-qwen-edit` / `venv-qwen-edit` |
+| `kokoro-82m` | 轻量多语种 TTS | audio-service | 8001 | `audio-runtime` + `audio-models/8001` / `venv-audio-8001` |
+| `whisper-large-v3-turbo` | 多语种 ASR | audio-service | 8002 | `audio-runtime` + `audio-models/8002` / `venv-audio-8002` |
+| `cosyvoice3-0.5b` | 零样本音色克隆 TTS | audio-service | 8003 | `cosyvoice3-runtime` + `cosyvoice3-models/8003` / `venv-audio-8003` |
+
+网关统一收口 OpenAI 风格媒体接口：`/v1/images/generations`、`GET /v1/images/{id}/content`、
+`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations`；
+请求头 `x-model` 或 body `model` 均可指定模型，本地隧道端口按活跃部署全局唯一分配，
+所有语音合成响应附 `X-AIGC-Generated: 1` 显式标识。复刻源脚本与隔离细节见
+[`scripts/one-click-media/README.md`](scripts/one-click-media/README.md)，
+方案与场景分析见 [`docs/IMAGE-AND-AUDIO-EXPANSION-PLAN.md`](docs/IMAGE-AND-AUDIO-EXPANSION-PLAN.md)。

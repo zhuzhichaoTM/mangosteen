@@ -30,22 +30,32 @@ impl MediaProvider for ComfyUiProvider {
         req: &GenerationRequest,
     ) -> MnResult<String> {
         let base = ctx.base_url.trim_end_matches('/');
-        // 图像且带参考图时优先选图生图工作流（SDXL i2i）；H3 视频链路保持原选择。
-        let workflow_hint = if modality == Modality::Image
-            && req.workflow.is_none()
-            && (req.first_frame.is_some() || req.last_frame.is_some())
-        {
-            Some("i2i")
+        // 图像且带掩码 / 编辑模式 / 参考图时，在所属模型包内选择局部重绘或图生图；
+        // H3 视频链路保持原选择。
+        let workflow_hint = if modality == Modality::Image && req.workflow.is_none() {
+            if req.mask.is_some() || req.edit_mode.as_deref() == Some("inpaint") {
+                Some("inpaint")
+            } else if req.first_frame.is_some()
+                || req.last_frame.is_some()
+                || req.edit_mode.as_deref() == Some("edit")
+            {
+                Some("i2i")
+            } else {
+                None
+            }
         } else {
             req.workflow.as_deref()
         };
         let workflow_id = comfyui_workflow::select_workflow(&ctx.model_id, workflow_hint);
         let first = stage_image(base, req.first_frame.as_deref(), "first")?;
         let last = stage_image(base, req.last_frame.as_deref(), "last")?;
+        let mask = stage_image(base, req.mask.as_deref(), "mask")?;
+        let mut effective = req.clone();
+        effective.mask = mask;
         let prompt = comfyui_workflow::build_prompt_for(
             base,
             workflow_id,
-            req,
+            &effective,
             first.as_deref(),
             last.as_deref(),
         )?;

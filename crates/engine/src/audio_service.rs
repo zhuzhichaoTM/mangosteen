@@ -41,6 +41,16 @@ pub const AUDIO_BUNDLE: NamedBundle = NamedBundle {
     sha256: AUDIO_RUNTIME_BUNDLE_SHA256,
 };
 
+/// 第二批一键复刻：CosyVoice3-0.5B 独立运行时载荷（与 bundle 注册表共用唯一 SHA，避免漂移）。
+pub use crate::comfyui_bundle::{COSVOICE3_RUNTIME_BUNDLE, COSVOICE3_RUNTIME_BUNDLE_SHA256};
+
+pub const COSVOICE3_BUNDLE: NamedBundle = NamedBundle {
+    name: "cosyvoice3-runtime",
+    dir: "cosyvoice3-deploy",
+    bytes: COSVOICE3_RUNTIME_BUNDLE,
+    sha256: COSVOICE3_RUNTIME_BUNDLE_SHA256,
+};
+
 /// 音频服务引擎插件（无状态，可反复使用）。
 #[derive(Debug, Default, Clone)]
 pub struct AudioServiceEngine {
@@ -75,6 +85,21 @@ impl AudioServiceEngine {
             .parse::<u16>()
             .unwrap_or(8001)
     }
+
+    /// 按模板 `--audio-runtime-bundle` / `--audio-backend` 选择独立运行时载荷。
+    fn bundle_for(extra_args: &[String]) -> &'static NamedBundle {
+        let bundle = Self::flag_value(extra_args, "--audio-runtime-bundle");
+        let backend = Self::flag_value(extra_args, "--audio-backend");
+        if bundle == "cosyvoice3-runtime" || backend == "cosyvoice3" {
+            &COSVOICE3_BUNDLE
+        } else {
+            &AUDIO_BUNDLE
+        }
+    }
+
+    /// 两类音频运行时的 uvicorn 进程精确匹配模式（端口全局唯一，互不串扰）。
+    const PROCESS_PATTERN: &'static str =
+        "([a]udio_server:app|[c]osyvoice3_server:app).*--port {port}";
 
     fn repo_from_args_or_url(extra_args: &[String], download_url: Option<&str>) -> String {
         let from_flag = Self::flag_value(extra_args, "--audio-repo");
@@ -189,7 +214,7 @@ impl AudioServiceEngine {
             ("AUDIO_PORT", &Self::port_from_args(extra_args).to_string()),
         ];
         run_named_install(NamedInstallParams {
-            asset: &AUDIO_BUNDLE,
+            asset: Self::bundle_for(extra_args),
             target,
             workdir: wd,
             env,
@@ -209,25 +234,38 @@ impl EnginePlugin for AudioServiceEngine {
         Self::flag_value(extra_args, "--audio-port").parse().ok()
     }
 
-    fn launch_config(&self, _plan: &LocalPlan, bind_host: &str, port: u16) -> EngineLaunchConfig {
+    fn launch_config(&self, plan: &LocalPlan, bind_host: &str, port: u16) -> EngineLaunchConfig {
         let host = if bind_host.is_empty() {
             "0.0.0.0"
         } else {
             bind_host
         };
+        let mut args = vec![
+            "--audio-listen".into(),
+            host.into(),
+            "--audio-port".into(),
+            port.to_string(),
+        ];
+        // 透传运行时分派标记，供 start 选择进程精确匹配模式。
+        for key in ["--audio-backend", "--audio-runtime-bundle"] {
+            let v = Self::flag_value(&plan.extra_args, key);
+            if !v.is_empty() {
+                args.push(key.into());
+                args.push(v.to_string());
+            }
+        }
         EngineLaunchConfig {
-            args: vec![
-                "--audio-listen".into(),
-                host.into(),
-                "--audio-port".into(),
-                port.to_string(),
-            ],
+            args,
             api_key: None,
         }
     }
 
     fn download_engine(&self, p: EngineDownloadParams<'_>) -> MnResult<Option<String>> {
-        let install_sh = ensure_named_bundle_installed(&AUDIO_BUNDLE, p.target, p.workdir)?;
+        let install_sh = ensure_named_bundle_installed(
+            Self::bundle_for(p.extra_args.unwrap_or(&[])),
+            p.target,
+            p.workdir,
+        )?;
         eprintln!(
             "[audio-service] 运行时载荷已就绪（{}）：{}",
             redact_node(&p.target.host, p.target.port),
@@ -305,7 +343,7 @@ impl EnginePlugin for AudioServiceEngine {
 set -u
 LOG={log}
 PID={pid}
-if {probe} >/dev/null 2>&1 && pgrep -f '[a]udio_server:app.*--port {port}' >/dev/null 2>&1; then
+if {probe} >/dev/null 2>&1 && pgrep -f '{process_pattern}' >/dev/null 2>&1; then
   echo 'audio-service 已在运行，跳过启动'
   exit 0
 fi
@@ -321,7 +359,7 @@ sleep 3
 echo started
 "#,
             probe = probe,
-            port = port,
+            process_pattern = Self::PROCESS_PATTERN.replace("{port}", &port.to_string()),
             stop = shell_quote(&stop),
             script = shell_quote(&script),
             log = shell_quote(&log),
@@ -356,7 +394,7 @@ if [ -f {pid_file} ]; then
   P=$(cat {pid_file} 2>/dev/null || true)
   if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then PIDS="$PIDS $P"; fi
 fi
-for p in $(pgrep -f '[a]udio_server:app.*--port {port}' 2>/dev/null); do PIDS="$PIDS $p"; done
+for p in $(pgrep -f '{process_pattern}' 2>/dev/null); do PIDS="$PIDS $p"; done
 PIDS=$(printf '%s\n' $PIDS | sort -u)
 if [ -z "$PIDS" ]; then rm -f {pid_file} 2>/dev/null || true; echo stopped; exit 0; fi
 kill -TERM $PIDS 2>/dev/null || true
@@ -366,7 +404,7 @@ rm -f {pid_file} 2>/dev/null || true
 echo stopped"#,
             stop = shell_quote(&stop),
             pid_file = shell_quote(&pid_file),
-            port = port,
+            process_pattern = Self::PROCESS_PATTERN.replace("{port}", &port.to_string()),
         );
         comfyui_bundle::run_remote_command(target, &script, 90)?;
         Ok(())
@@ -381,12 +419,14 @@ echo stopped"#,
         let cmd = format!(
             "echo '--- audio-{port}.log ---'; tail -30 {log} 2>/dev/null || true; \
              echo '--- audio-install.log ---'; tail -20 {install_log} 2>/dev/null || true; \
+             echo '--- cosyvoice3-deploy-install.log ---'; tail -20 {cosy_log} 2>/dev/null || true; \
              echo '--- nvidia-smi ---'; nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv 2>/dev/null || true",
             port = port,
             log = shell_quote(&format!("{wd}/audio-{port}.log")),
             install_log = shell_quote(&format!(
                 "{wd}/audio-install-logs-{port}/install.log"
             )),
+            cosy_log = shell_quote(&format!("{wd}/cosyvoice3-deploy-install.log")),
         );
         let tail =
             remote::ssh_exec(target, &cmd, 30).unwrap_or_else(|_| "(远端诊断失败)".to_string());
@@ -400,10 +440,10 @@ echo stopped"#,
             target,
             &format!(
                 "if [ -f {pid_file} ] && kill -0 $(cat {pid_file} 2>/dev/null) 2>/dev/null; then echo yes; exit 0; fi; \
-                 if pgrep -f '[a]udio_server:app.*--port {port}' >/dev/null 2>&1; then echo yes; exit 0; fi; \
+                 if pgrep -f '{process_pattern}' >/dev/null 2>&1; then echo yes; exit 0; fi; \
                  if {listen}; then echo yes; else echo no; fi",
                 pid_file = shell_quote(&pid_file),
-                port = port,
+                process_pattern = Self::PROCESS_PATTERN.replace("{port}", &port.to_string()),
                 listen = remote::listening_probe(port),
             ),
             60,
@@ -508,5 +548,26 @@ mod tests {
         assert_eq!(e.declared_port(&[]), None);
         assert_eq!(e.engine(), EngineId::new("audio-service"));
         assert_eq!(e.capabilities().health_path, "/health");
+    }
+
+    #[test]
+    fn cosyvoice3_selects_independent_runtime_bundle() {
+        let args = vec![
+            "--audio-backend".into(),
+            "cosyvoice3".into(),
+            "--audio-port".into(),
+            "8003".into(),
+            "--audio-runtime-bundle".into(),
+            "cosyvoice3-runtime".into(),
+        ];
+        assert_eq!(
+            AudioServiceEngine::bundle_for(&args).name,
+            "cosyvoice3-runtime"
+        );
+        assert_eq!(AudioServiceEngine::bundle_for(&args).sha256.len(), 64);
+        assert_eq!(AudioServiceEngine::port_from_args(&args), 8003);
+        assert_eq!(AudioServiceEngine::bundle_for(&[]).name, "audio-runtime");
+        assert!(AudioServiceEngine::PROCESS_PATTERN.contains("[c]osyvoice3_server:app"));
+        assert!(AudioServiceEngine::PROCESS_PATTERN.contains("[a]udio_server:app"));
     }
 }
