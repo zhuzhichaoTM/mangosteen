@@ -37,7 +37,7 @@ Windows 用户请先安装 [Git Bash](https://git-scm.com/downloads) 或 [WSL](h
 
 ```bash
 mangosteen doctor
-mangosteen deploy qwen2.5-0.5b --context 8192
+mangosteen deploy qwen2.5-0.5b
 ```
 
 **3. 调用模型**（与 OpenAI API 兼容）
