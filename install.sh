@@ -13,13 +13,13 @@
 #   MANGOSTEEN_NO_UI=1             跳过安装后自动重启刷新 UI 网关
 #   MANGOSTEEN_NO_DOCTOR=1         跳过 doctor 自检
 #   MANGOSTEEN_API_BASE=...        自定义 GitHub API 地址（用于镜像/代理）
+#   MANGOSTEEN_RELEASE_BASE=...    指定 Release 下载镜像（默认自动探测官方源与 gh-proxy 回退）
 #   MANGOSTEEN_NO_LINK=1           跳过向已在 PATH 中的系统目录创建软链接
 
 set -euo pipefail
 
 REPO="zhuzhichaoTM/mangosteen"
 API_BASE="${MANGOSTEEN_API_BASE:-https://api.github.com}"
-RELEASE_BASE="${MANGOSTEEN_RELEASE_BASE:-https://github.com/${REPO}/releases/download}"
 FALLBACK_TAG="v0.2.0"
 VERSION="${MANGOSTEEN_VERSION:-latest}"
 INSTALL_DIR="${MANGOSTEEN_INSTALL_DIR:-$HOME/.local/bin}"
@@ -86,6 +86,18 @@ resolve_tag() {
 }
 
 # ---------- 3. 下载并校验 ----------
+# GitHub Release 资产会 302 到 release-assets.githubusercontent.com，
+# 部分网络只能访问 github.com 而无法访问该资产域名。内置多源探测 + 自动回退。
+release_bases() {
+  if [ -n "${MANGOSTEEN_RELEASE_BASE:-}" ]; then
+    printf '%s\n' "$MANGOSTEEN_RELEASE_BASE"
+    return 0
+  fi
+  printf '%s\n' \
+    "https://github.com/${REPO}/releases/download" \
+    "https://gh-proxy.com/https://github.com/${REPO}/releases/download"
+}
+
 verify_sha256() {
   local file="$1" expected="$2" actual=""
   if command -v shasum >/dev/null 2>&1; then
@@ -96,28 +108,47 @@ verify_sha256() {
     warn "未找到 shasum / sha256sum，跳过 SHA-256 校验"
     return 0
   fi
-  [ "$actual" = "$expected" ] || fail "SHA-256 校验失败：期望 ${expected}，实际 ${actual}"
+  if [ "$actual" != "$expected" ]; then
+    warn "SHA-256 校验失败：期望 ${expected}，实际 ${actual}"
+    return 1
+  fi
+  return 0
 }
 
 download_and_extract() {
-  local url="${RELEASE_BASE}/${TAG}/${ASSET}"
-  local sum_url="${url}.sha256"
-  local tmp="$1"
-
+  local tmp="$1" base url sum_url expected="" ok_base=""
   info "下载 ${TAG} / ${ASSET} ..."
-  curl -fL --http1.1 --connect-timeout 20 --retry 3 --retry-delay 2 -o "${tmp}/${ASSET}" "$url" \
-    || fail "下载失败：${url}"
-
-  if curl -fsSL --http1.1 --connect-timeout 15 --retry 2 -o "${tmp}/${ASSET}.sha256" "$sum_url" 2>/dev/null; then
-    local expected
-    expected=$(awk '{print $1}' "${tmp}/${ASSET}.sha256" | head -1 | tr '[:upper:]' '[:lower:]')
-    if [ -n "$expected" ]; then
-      verify_sha256 "${tmp}/${ASSET}" "$expected"
-      ok "SHA-256 校验通过"
+  while IFS= read -r base; do
+    [ -n "$base" ] || continue
+    url="${base}/${TAG}/${ASSET}"
+    sum_url="${url}.sha256"
+    local code
+    code=$(curl -sSLI -o /dev/null -w '%{http_code}' --connect-timeout 6 --max-time 12 "$url" 2>/dev/null || true)
+    case "$code" in
+      200|405) ;;
+      *) warn "下载源不可达（HTTP ${code:-000}），尝试下一个：${base}"; continue ;;
+    esac
+    if curl -fL --http1.1 --connect-timeout 15 --retry 1 --retry-delay 1 -o "${tmp}/${ASSET}" "$url" 2>/dev/null; then
+      expected=""
+      if curl -fsSL --http1.1 --connect-timeout 15 --retry 1 -o "${tmp}/${ASSET}.sha256" "$sum_url" 2>/dev/null; then
+        expected=$(awk '{print $1}' "${tmp}/${ASSET}.sha256" | head -1 | tr '[:upper:]' '[:lower:]')
+      fi
+      if printf '%s' "$expected" | grep -Eq '^[0-9a-f]{64}$'; then
+        if verify_sha256 "${tmp}/${ASSET}" "$expected"; then
+          ok_base="$base"
+          ok "SHA-256 校验通过（${base}）"
+          break
+        fi
+        warn "资产校验未通过，尝试下一个下载源"
+        continue
+      fi
+      ok_base="$base"
+      warn "未获取到有效 .sha256（${sum_url}），跳过完整性校验"
+      break
     fi
-  else
-    warn "未获取到 .sha256（${sum_url}），跳过完整性校验"
-  fi
+    warn "下载失败，尝试下一个源：${base}"
+  done < <(release_bases)
+  [ -n "$ok_base" ] || fail "所有 Release 下载源均失败，可设置 MANGOSTEEN_RELEASE_BASE 指定镜像"
 
   mkdir -p "${tmp}/extract"
   if [ "$ARCHIVE_EXT" = "zip" ]; then

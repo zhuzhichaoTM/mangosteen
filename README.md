@@ -51,7 +51,7 @@ curl -fsSL https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/instal
 
 > 为什么不用 `blob` 链接：`https://github.com/zhuzhichaoTM/mangosteen/blob/main/install.sh` 返回的是 **HTML 网页**（`text/html`，约 290 KB），只能用于浏览器查看/手动下载，直接 `| bash` 会报错；`github.com/.../raw/main/install.sh` 会 302 重定向到 `raw.githubusercontent.com`，同样受网络限制。jsDelivr 直接返回仓库原始脚本（`application/x-sh`），实测 SHA-256 与仓库文件完全一致。注意 jsDelivr 的 `@main` 存在 CDN 缓存滞后，因此主推 `@v0.2.0`（随 tag 更新）；备用：`https://gcore.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.0/install.sh`、`https://ghproxy.net/https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh?t=$(date +%s)`。
 
-默认安装到 `~/.local/bin`（Windows 为 `%LOCALAPPDATA%\Mangosteen\bin`），可用 `MANGOSTEEN_INSTALL_DIR` 指定目录、`MANGOSTEEN_VERSION=v0.2.0` 固定版本、`MANGOSTEEN_RELEASE_BASE` 指定下载镜像。脚本会自动执行 `mangosteen config init`（已有配置时保留不覆盖）、**`mangosteen ui restart`（以新二进制刷新 UI/API 网关并恢复隧道）**与 `mangosteen doctor`。若 `/usr/local/bin` 已在 PATH 且可写，脚本还会建立软链接，使**当前已打开的终端**无需重启即可直接运行 `mangosteen`；否则执行 `source ~/.zshrc`（或重新打开终端）以刷新 PATH。
+默认安装到 `~/.local/bin`（Windows 为 `%LOCALAPPDATA%\Mangosteen\bin`），可用 `MANGOSTEEN_INSTALL_DIR` 指定目录、`MANGOSTEEN_VERSION=v0.2.0` 固定版本、`MANGOSTEEN_RELEASE_BASE` 指定下载镜像。脚本会自动探测 Release 下载源：优先官方 `github.com/.../releases/download`，不可达时自动回退到 `gh-proxy.com` 镜像，并对每个源执行 SHA-256 校验（GitHub Release 资产会 302 到 `release-assets.githubusercontent.com`，部分网络可访问脚本 CDN 但无法连接该资产域名）。脚本会自动执行 `mangosteen config init`（已有配置时保留不覆盖）、**`mangosteen ui restart`（以新二进制刷新 UI/API 网关并恢复隧道）**与 `mangosteen doctor`。若 `/usr/local/bin` 已在 PATH 且可写，脚本还会建立软链接，使**当前已打开的终端**无需重启即可直接运行 `mangosteen`；否则执行 `source ~/.zshrc`（或重新打开终端）以刷新 PATH。
 
 也可以手动从 Release 下载对应平台压缩包解压，把 `mangosteen` 放到 `PATH`：
 

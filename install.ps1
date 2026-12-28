@@ -11,10 +11,15 @@
 #   $env:MANGOSTEEN_NO_INIT      设为 1 跳过 config init
 #   $env:MANGOSTEEN_NO_UI        设为 1 跳过安装后自动重启刷新 UI 网关
 #   $env:MANGOSTEEN_NO_DOCTOR    设为 1 跳过 doctor 自检
+#   $env:MANGOSTEEN_RELEASE_BASE 指定 Release 下载镜像（默认自动探测官方源与 gh-proxy 回退）
 
 $ErrorActionPreference = 'Stop'
 $Repo = 'zhuzhichaoTM/mangosteen'
-$ReleaseBase = if ($env:MANGOSTEEN_RELEASE_BASE) { $env:MANGOSTEEN_RELEASE_BASE } else { "https://github.com/$Repo/releases/download" }
+$ReleaseBases = if ($env:MANGOSTEEN_RELEASE_BASE) {
+  @($env:MANGOSTEEN_RELEASE_BASE)
+} else {
+  @("https://github.com/$Repo/releases/download", "https://gh-proxy.com/https://github.com/$Repo/releases/download")
+}
 $FallbackTag = 'v0.2.0'
 
 function Info($msg)  { Write-Host "-> $msg" -ForegroundColor Cyan }
@@ -56,25 +61,40 @@ $InstallDir = if ($env:MANGOSTEEN_INSTALL_DIR) { $env:MANGOSTEEN_INSTALL_DIR } e
 $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("mangosteen-install-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $Tmp | Out-Null
 $Archive = Join-Path $Tmp $Asset
-$Url = "$ReleaseBase/$Tag/$Asset"
+$SumFile = Join-Path $Tmp "$Asset.sha256"
+$Downloaded = $false
 
 try {
   Info "下载 $Tag / $Asset ..."
-  Invoke-WebRequest -Uri $Url -OutFile $Archive -UseBasicParsing -TimeoutSec 300
-
-  try {
-    $SumFile = Join-Path $Tmp "$Asset.sha256"
-    Invoke-WebRequest -Uri "$Url.sha256" -OutFile $SumFile -UseBasicParsing -TimeoutSec 30
-    $Expected = ((Get-Content $SumFile -Raw) -split '\s+')[0].Trim().ToLower()
-    $Actual = (Get-FileHash -Path $Archive -Algorithm SHA256).Hash.ToLower()
-    if ($Expected -and $Expected -ne $Actual) {
-      Fail "SHA-256 校验失败：期望 $Expected，实际 $Actual"
+  foreach ($Base in $ReleaseBases) {
+    $Url = "$Base/$Tag/$Asset"
+    try {
+      $Head = Invoke-WebRequest -Uri $Url -Method Head -UseBasicParsing -TimeoutSec 20
+      if ([int]$Head.StatusCode -ne 200) { continue }
+    } catch {
+      Warn "下载源不可达，尝试下一个：$Base"
+      continue
     }
-    Ok 'SHA-256 校验通过'
-  } catch {
-    Warn '未获取到 .sha256 或校验失败异常，请检查网络后重试'
-    throw
+    try {
+      Invoke-WebRequest -Uri $Url -OutFile $Archive -UseBasicParsing -TimeoutSec 300
+      try {
+        Invoke-WebRequest -Uri "$Url.sha256" -OutFile $SumFile -UseBasicParsing -TimeoutSec 30
+        $Expected = ((Get-Content $SumFile -Raw) -split '\s+')[0].Trim().ToLower()
+        $Actual = (Get-FileHash -Path $Archive -Algorithm SHA256).Hash.ToLower()
+        if ($Expected -notmatch '^[0-9a-f]{64}$') { throw '无效的 .sha256 内容' }
+        if ($Expected -ne $Actual) { throw "SHA-256 校验失败：期望 $Expected，实际 $Actual" }
+        Ok "SHA-256 校验通过（$Base）"
+      } catch {
+        Warn "校验未通过，尝试下一个下载源：$($_.Exception.Message)"
+        continue
+      }
+      $Downloaded = $true
+      break
+    } catch {
+      Warn "下载失败，尝试下一个源：$Base"
+    }
   }
+  if (-not $Downloaded) { Fail '所有 Release 下载源均失败，可设置 MANGOSTEEN_RELEASE_BASE 指定镜像' }
 
   $Extract = Join-Path $Tmp 'extract'
   Expand-Archive -LiteralPath $Archive -DestinationPath $Extract -Force
