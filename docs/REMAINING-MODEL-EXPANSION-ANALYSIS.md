@@ -1,4 +1,4 @@
-# 剩余模型扩展分析：还有哪些可做、怎么分级、下一步做什么
+# 剩余模型扩展分析：还有哪些可做、怎么分级
 
 > 数据口径：`docs/COMPSHARE-MODEL-LIBRARY.md`（2026-12-27 全量归档，`DescribeModelRepositoryModels`，732 仓库 / 708 Active / 24 Offline / 31.85 TiB）与代码内 15 个内置模板（`crates/models/src/*.rs`）逐项比对。
 > 本轮聚焦媒体能力（图像生成与编辑、音频与语音、视频与动态生成）及配套辅助权重；大语言模型仅给出边界说明。
@@ -77,52 +77,29 @@
 
 沿用 H3 黄金范式（`include_bytes!` + SHA256 固化、SSH stdin 上传、幂等 `install.sh` + `lib/01..06` + `acceptance/`、只读 `/model` 软链、零下载复用、独立目录/端口/venv/启停脚本、网关唯一收口）。
 
-| 级别 | 判定标准 | 推荐模型 | 引擎/协议影响 |
+| 级别 | 判定标准 | 代表模型 | 引擎/协议影响 |
 |---|---|---|---|
-| **A 级（第 3 批，低风险）** | Active、共享卷零下载、复用现有引擎插件与 OpenAI 协议，仅增 bundle + 模板 + 工作流包 | `flux2-klein-4b-fp8`、`qwen-image-2512-fp8`、`qwen3-asr-0.6b` | 图像侧零新增引擎；音频侧 `audio-service` 增一个 ASR 后端分支 |
-| **B 级（第 4 批，中风险）** | 需新工作流节点/引擎后端分支或扩充媒体协议，但已有成熟开源服务范式 | `IndexTTS-2.5`、`Qwen3-TTS-12Hz-1.7B-CustomVoice`、`ACE-Step/Ace-Step1.5`（音乐）、`Comfy-Org/SeedVR2`（超分）、`TurboWan2.1-T2V-1.3B-480P`（视频第二路径）、`Qwen-Image-Layered_ComfyUI`（图层编辑） | 可能新增 `music-service` 引擎与 `/v1/audio/generations`；视频侧增独立 ComfyUI bundle |
-| **C 级（第 5 批，高价值高成本）** | 大权重、多卡或复杂定制流水线，单卡 24G 难以覆盖 | `Ideogram-4.6-dev-Comfy`、`FireRed-Image-Edit-1.1-ComfyUI`、`HunyuanImage-3.0`、`LTX-2.3-nvfp4`、`LongCat-Video-Avatar-1.6`、`Wan2.2-S2V-14B`、`MiniMax-Music3` | 需显存分级调度与专项工作流校准 |
-| **D 级（暂缓/排除）** | Offline（24 条）、Sinapisai `root:root 700` 私有卷需提权拷贝、>100 GiB 同质化量化变体、社区 NSFW/魔改、无 OpenAI 兼容参考实现 | Old Whisper、各 H3 社区魔改、离线 Qwen-Image-Edit 原仓库等 | 不作为独立模型落地 |
+| **低风险** | Active、共享卷零下载、复用现有引擎插件与 OpenAI 协议，仅增 bundle + 模板 + 工作流包 | `flux2-klein-4b-fp8`、`qwen-image-2512-fp8`、`qwen3-asr-0.6b` | 图像侧零新增引擎；音频侧 `audio-service` 增一个 ASR 后端分支 |
+| **中风险** | 需新工作流节点/引擎后端分支或扩充媒体协议，但已有成熟开源服务范式 | `IndexTTS-2.5`、`Qwen3-TTS-12Hz-1.7B-CustomVoice`、`ACE-Step/Ace-Step1.5`（音乐）、`Comfy-Org/SeedVR2`（超分）、`TurboWan2.1-T2V-1.3B-480P`（视频第二路径）、`Qwen-Image-Layered_ComfyUI`（图层编辑） | 可能新增 `music-service` 引擎与 `/v1/audio/generations`；视频侧增独立 ComfyUI bundle |
+| **高价值高成本** | 大权重、多卡或复杂定制流水线，单卡 24G 难以覆盖 | `Ideogram-4.6-dev-Comfy`、`FireRed-Image-Edit-1.1-ComfyUI`、`HunyuanImage-3.0`、`LTX-2.3-nvfp4`、`LongCat-Video-Avatar-1.6`、`Wan2.2-S2V-14B`、`MiniMax-Music3` | 需显存分级调度与专项工作流校准 |
+| **暂缓/排除** | Offline（24 条）、Sinapisai `root:root 700` 私有卷需提权拷贝、>100 GiB 同质化量化变体、社区 NSFW/魔改、无 OpenAI 兼容参考实现 | Old Whisper、各 H3 社区魔改、离线 Qwen-Image-Edit 原仓库等 | 不作为独立模型落地 |
 
-## 四、第 3 批落地方案草案（推荐）
+## 四、架构影响与军规边界
 
-三条**完全独立**的新增路径，延续 7 路径隔离纪律，不触碰 H3 / SDXL / Z-Image / Qwen-Edit / Kokoro / Whisper / CosyVoice3：
-
-| 模型 ID（建议） | 仓库与大小 | `/model` 路径 | 远端端口 | 独立目录 / venv / 启停脚本 | 引擎与新增点 |
-|---|---|---|---:|---|---|
-| `flux2-klein-4b-fp8` | `black-forest-labs/FLUX.2-klein-4b-fp8` (3.80 GiB) + `Comfy-Org/vae-text-encorder-for-flux-klein-4b` (25.83 GiB) | `/model/ModelScope/...` | **8192** | `ComfyUI-flux2` / `venv-flux2` / `flux2-start.d/YYZS_qi_dong.sh` + `flux2-guan-bi.sh` | `comfyui` + `COMFY_BUNDLES` 新增一项 + 网关 `flux2` 工作流包 |
-| `qwen-image-2512-fp8` | `unsloth/Qwen-Image-2512-FP8` (19.07 GiB) + 复用 `Comfy-Org/Qwen-Image_ComfyUI` 的 VAE/VL 编码器 | `/model/ModelScope/...` | **8193** | `ComfyUI-qwen2512` / `venv-qwen2512` / `qwen2512-start.d/...` | `comfyui` + `COMFY_BUNDLES` 新增一项 + 网关 `qwen-image-2512` 工作流包 |
-| `qwen3-asr-0.6b` | `Qwen/Qwen3-ASR-0.6B` (1.75 GiB) | `/model/ModelScope/Qwen/Qwen3-ASR-0.6B` | **8004** | `audio-runtime` 独立实例 + `audio-models/8004` / `venv-audio-8004` / `audio_qi_dong_8004.sh` | `audio-service` 新增 `asr_backend=qwen3_asr`，复用 `/v1/audio/transcriptions` |
-
-**推荐理由**：
-1. `flux2-klein-4b-fp8` 用 3.8 GiB 主权重补齐 FLUX 家族，单卡 24G 下时延与成本最优，商业上适合高并发低价出图；
-2. `qwen-image-2512-fp8` 补齐新一代中文文字渲染，与前两批的 Z-Image（快）、Qwen-Edit（改图）形成「快 / 准 / 改」三角；
-3. `qwen3-asr-0.6b` 直接接入已有 `/v1/audio/transcriptions`，补齐中文会议转写精度，不引入新 API 协议。
-
-**落地前必须真机核验**（延续第 1/2 批做法）：核对共享卷实际文件名与依赖清单、ComfyUI commit 是否支持对应节点、从真机拉取官方工作流模板校准节点契约、确认 Qwen3-ASR 所需 Python 包与基础镜像 torch/transformers 兼容。
-
-## 五、架构影响与军规边界
-
-- 图像侧 A 级两项**零新增引擎**：仅扩 `COMFY_BUNDLES` 规格表、新增 bundle 源目录与 `WORKFLOW_PACKS`；引擎插件按 `--comfyui-bundle` 查表，不出现模型家族名硬编码。
-- 音频侧 A 级一项**不新增引擎**：`audio-service` 增一个后端分支，媒体 handler / router 仍零后端字面量，`/v1/audio/transcriptions` 协议不变。
-- 新增一个引擎（B 级音乐生成 `music-service`）时才按军规标准动作执行：`crates/engine/src/<engine>.rs` + `descriptors.rs` 一条 + `lib.rs` 三处一行；`core`/`orchestration`/`cli` 不得出现引擎名或模型家族名。
+- 图像侧低风险扩展**零新增引擎**：仅扩 `COMFY_BUNDLES` 规格表、新增 bundle 源目录与 `WORKFLOW_PACKS`；引擎插件按 `--comfyui-bundle` 查表，不出现模型家族名硬编码。
+- 音频侧低风险扩展**不新增引擎**：`audio-service` 增一个后端分支，媒体 handler / router 仍零后端字面量，`/v1/audio/transcriptions` 协议不变。
+- 新增一个引擎（如音乐生成 `music-service`）时才按军规标准动作执行：`crates/engine/src/<engine>.rs` + `descriptors.rs` 一条 + `lib.rs` 三处一行；`core`/`orchestration`/`cli` 不得出现引擎名或模型家族名。
 - 每个 bundle 独立 SHA256 固化并同步 `bundles.sha256` 与 `.gitignore` 白名单；合成/生成响应统一附 `X-AIGC-Generated: 1`。
 - 本地隧道端口仍按活跃 `local_port` 全局唯一分配，不承担固定端口映射。
 
-## 六、风险清单与排除标准
+## 五、风险清单与排除标准
 
-1. **`/model/Sinapisai` 为 `root:root 700`**：`deploy` 不可读。涉及该前缀（如 `baidu/unlimited-ocr`、`qwen/qwen3-tts-12hz-1.7b-base`）必须走提权本地拷贝到 `{workdir}` 且按端口隔离，成本高，A 级已全部避开。
+1. **`/model/Sinapisai` 为 `root:root 700`**：`deploy` 不可读。涉及该前缀（如 `baidu/unlimited-ocr`、`qwen/qwen3-tts-12hz-1.7b-base`）必须走提权本地拷贝到 `{workdir}` 且按端口隔离，成本高，低风险档已全部避开。
 2. **依赖漂移**：venv 传递依赖可能覆盖基础镜像 torch/torchaudio（CosyVoice3 曾踩坑）；新 bundle 一律继承 `--system-site-packages` 并卸载 venv 内重复 torch 栈。
 3. **共享卷只读**：不得写入 `/model`，不得把只读目录整目录软链后再在其中创建主权重软链（SDXL 曾踩坑）。
 4. **Offline 仓库不可盲目承诺一键**：24 条 Offline 需平台先导入，否则会回落公网下载，违背"零下载复用"口径。
 5. **同质化变体不重复造轮子**：同一底座的 GGUF / INT4 / NVFP4 / 社区魔改优先作为现有 bundle 的可选加速权重，而非独立模型。
 
-## 七、下一步决策
+## 六、当前决策
 
-建议按 **第 3 批 A 级三模型** 继续落地，流程与前两批一致：真机核验 → bundle 源与打包 → Rust 引擎/模板/工作流包接入 → 单测与门禁 → 真机端到端验收 → 回合主干。
-
-若希望调整范围，可从以下方向选择：
-- 只做图像两项（纯 ComfyUI 增量，零新协议，最快）；
-- 把 ASR 换成中文 TTS（`IndexTTS-2.5` 或 `Qwen3-TTS-12Hz-1.7B-CustomVoice`，B 级）；
-- 直接跳到新能力带（音乐生成 `ACE-Step/Ace-Step1.5` 或视频第二路径 `TurboWan2.1-T2V-1.3B-480P`）；
-- 先做辅助权重插件（Real-ESRGAN / SeedVR2 / ControlNet-Union）嵌入现有 3 个图像 bundle，提升出图质量而不新增部署路径。
+新增批次扩展暂不启动；当前优先完善第 1、2 批已落地的 6 个媒体模型（SDXL / Z-Image / Qwen-Edit、Whisper / Kokoro / CosyVoice3）及其文档、测试与协议收口。
