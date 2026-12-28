@@ -1106,11 +1106,14 @@ impl Orchestrator {
             .as_ref()
             .map(|c| c.engine_port)
             .unwrap_or(cloud_plan.engine_port);
-        // 复用历史台账端口对时，引擎自述固定端口的（如 ComfyUI 8188）必须
-        // 回到该端口，否则健康探测与隧道会指向旧通用端口（8080+N）而永远 not_ready。
-        if let Some(fixed) =
-            mangosteen_engine::engine_capabilities(cloud_plan.engine.engine).fixed_port
-        {
+        // 复用历史台账端口对时，模板声明的独占端口（或引擎能力表固定端口）必须
+        // 生效，否则健康探测与隧道会指向旧通用端口（8080+N）而永远 not_ready。
+        let fixed = mangosteen_engine::plugin_for(cloud_plan.engine.engine)
+            .and_then(|p| p.declared_port(&cloud_plan.engine.extra_args))
+            .or_else(|| {
+                mangosteen_engine::engine_capabilities(cloud_plan.engine.engine).fixed_port
+            });
+        if let Some(fixed) = fixed {
             cloud_plan.engine_port = fixed;
         }
         cloud_plan.engine.port = cloud_plan.engine_port;

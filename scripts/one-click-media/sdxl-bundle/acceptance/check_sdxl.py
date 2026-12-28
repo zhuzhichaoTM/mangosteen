@@ -17,7 +17,7 @@ def http_json(url, payload=None):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base", default="http://127.0.0.1:8188")
+    ap.add_argument("--base", default="http://127.0.0.1:8189")
     ap.add_argument("--workflow", required=True)
     ap.add_argument("--timeout", type=int, default=180)
     args = ap.parse_args()

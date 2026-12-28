@@ -37,7 +37,7 @@ pub const SDXL_REPLICA_BUNDLE: &[u8] =
 
 /// SDXL 载荷 SHA256（`bash scripts/one-click-media/build-bundles.sh` 固化）。
 pub const SDXL_REPLICA_BUNDLE_SHA256: &str =
-    "b9e0209241e6afdcebc70821e456cd47fa20e48f431503cd8d0a9f0229e183af";
+    "7dcd9aeab8b4ac0496545eacd335fadac5f2788ae660d274677a48a7d63c7043";
 
 /// 通用内嵌部署载荷描述（编译期字节 + SHA256 + 远端解包目录）。
 #[derive(Debug, Clone, Copy)]
@@ -152,6 +152,24 @@ pub(crate) fn install_platform_autostart_command(wd: &str) -> String {
 /// bundle 生成的关闭清理脚本（严格按 8188 LISTEN inode 与进程名清理）。
 pub fn guan_bi_script(workdir: &str) -> String {
     format!("{}/guan_bi.sh", workdir.trim_end_matches('/'))
+}
+
+/// SDXL 独立 bundle 的启动脚本（不复用 H3 的 `start.d/YYZS_qi_dong.sh`）。
+pub fn sdxl_qi_dong_script(workdir: &str) -> String {
+    let wd = workdir.trim_end_matches('/');
+    format!("{wd}/sdxl-start.d/YYZS_qi_dong.sh")
+}
+
+/// SDXL 独立 bundle 的关闭脚本（不复用 H3 的 `guan_bi.sh`）。
+pub fn sdxl_guan_bi_script(workdir: &str) -> String {
+    let wd = workdir.trim_end_matches('/');
+    format!("{wd}/sdxl-guan-bi.sh")
+}
+
+/// SDXL 独立 bundle 的 ComfyUI 内核目录（不复用 H3 的 `ComfyUI`）。
+pub fn sdxl_comfy_dir(workdir: &str) -> String {
+    let wd = workdir.trim_end_matches('/');
+    format!("{wd}/ComfyUI-sdxl")
 }
 
 /// 生成 bundle 所需的全部环境变量导出语句（参数化到 workdir，零系统污染）。

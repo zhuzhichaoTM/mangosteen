@@ -150,6 +150,15 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
         self.descriptor().capabilities
     }
 
+    /// 模板为当前部署声明的独占监听端口（同引擎多 bundle 隔离用）。
+    ///
+    /// 编排层只调用本方法，不解释模板 flags；`None` 时回退
+    /// `capabilities().fixed_port`。这样图像 / 视频 / 音频 bundle 可在
+    /// 同一节点使用互不冲突的端口，且 core / orchestration 零引擎字面量。
+    fn declared_port(&self, _extra_args: &[String]) -> Option<u16> {
+        None
+    }
+
     /// 为目标节点生成标准化进程启动配置。
     ///
     /// 实现负责引擎专属 flags；调用方只指定绑定地址/端口，不解释配置内容。

@@ -107,6 +107,9 @@ pub static VLLM_DESCRIPTOR: EngineDescriptor = EngineDescriptor {
 /// provider；换用其它视频后端时只需改这里与 provider 注册表，网关框架不动。
 /// `node_dependencies = ["git"]`：ComfyUI 自定义节点安装需要 git，platform
 /// 通用 API 负责在远端安装，platform 不认识 ComfyUI。
+/// `fixed_port = Some(8188)` 是 H3 复刻包/平台自启基线并阻止对话上下文扩展；
+/// 其它 ComfyUI bundle 由模板 `--comfyui-port` 声明独立端口（如 sdxl-base 8189），
+/// 经 `EnginePlugin::declared_port` 优先生效，三者互不干扰。
 pub static COMFYUI_DESCRIPTOR: EngineDescriptor = EngineDescriptor {
     id: EngineId::ComfyUI,
     display_name: "ComfyUI",

@@ -20,13 +20,16 @@ SKIP_MODEL_DOWNLOAD="${SKIP_MODEL_DOWNLOAD:-0}"
 INSTALL_SYSTEM_PACKAGES="${INSTALL_SYSTEM_PACKAGES:-0}"
 PIP_EXTRA_INDEX="${PIP_EXTRA_INDEX:-https://pypi.org/simple}"
 
-PYTHON_BIN="${PYTHON_BIN:-}"
-if [ -z "$PYTHON_BIN" ]; then
+# 与 H3 / SDXL 完全独立：独立目录、端口、venv、启停脚本
+VENV_DIR="${VENV_DIR:-$WORKSPACE_DIR/venv-audio}"
+BASE_PYTHON="${BASE_PYTHON:-}"
+if [ -z "$BASE_PYTHON" ]; then
     if [ -x /usr/local/miniconda3/envs/py312/bin/python ]; then
-        PYTHON_BIN=/usr/local/miniconda3/envs/py312/bin/python
+        BASE_PYTHON=/usr/local/miniconda3/envs/py312/bin/python
     elif command -v python3.12 >/dev/null 2>&1; then
-        PYTHON_BIN="$(command -v python3.12)"
+        BASE_PYTHON="$(command -v python3.12)"
     else
-        PYTHON_BIN="$(command -v python3 || echo /usr/bin/python3)"
+        BASE_PYTHON="$(command -v python3 || echo /usr/bin/python3)"
     fi
 fi
+PYTHON_BIN="${PYTHON_BIN:-$VENV_DIR/bin/python}"

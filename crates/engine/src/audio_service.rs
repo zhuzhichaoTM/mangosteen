@@ -31,7 +31,7 @@ pub const AUDIO_RUNTIME_BUNDLE: &[u8] =
 
 /// 载荷 SHA256（`bash scripts/one-click-media/build-bundles.sh` 固化）。
 pub const AUDIO_RUNTIME_BUNDLE_SHA256: &str =
-    "fecbf05451d21eb0f3948714e24ad3b068eac93c9bd2ae8bfb3661079c7c658b";
+    "96a6bf75c935194f0331b48a7b60017a2475882cf5748a4c081d99bf7c60942d";
 
 pub const AUDIO_BUNDLE: NamedBundle = NamedBundle {
     name: "audio-runtime",
@@ -125,6 +125,11 @@ impl AudioServiceEngine {
 impl EnginePlugin for AudioServiceEngine {
     fn descriptor(&self) -> &'static EngineDescriptor {
         &crate::descriptors::AUDIO_SERVICE_DESCRIPTOR
+    }
+
+    /// 模板可为音频部署声明独占监听端口（缺省回退 8001）。
+    fn declared_port(&self, extra_args: &[String]) -> Option<u16> {
+        Self::flag_value(extra_args, "--audio-port").parse().ok()
     }
 
     fn launch_config(&self, _plan: &LocalPlan, bind_host: &str, port: u16) -> EngineLaunchConfig {
@@ -426,6 +431,8 @@ mod tests {
         assert_eq!(AudioServiceEngine::flag_value(&args, "--audio-task"), "asr");
         assert_eq!(AudioServiceEngine::port_from_args(&args), 8001);
         let e = AudioServiceEngine::new();
+        assert_eq!(e.declared_port(&args), Some(8001));
+        assert_eq!(e.declared_port(&[]), None);
         assert_eq!(e.engine(), EngineId::new("audio-service"));
         assert_eq!(e.capabilities().health_path, "/health");
     }
