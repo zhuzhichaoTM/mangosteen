@@ -44,6 +44,7 @@
 pub mod capabilities;
 pub mod descriptors;
 pub use node::EngineInstallParams;
+pub mod audio_service;
 pub mod comfyui;
 pub mod comfyui_bundle;
 pub mod llama_cpp;
@@ -54,6 +55,7 @@ pub mod shared_model;
 pub mod strata;
 pub mod vllm;
 
+pub use audio_service::AudioServiceEngine;
 pub use capabilities::{
     binary_name, engine_capabilities, recommended_format, unsupported_gpu_models,
     unsupported_gpu_models_by_name, ApiKeyMode, EngineCapabilities,

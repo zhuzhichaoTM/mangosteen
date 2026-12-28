@@ -30,12 +30,19 @@ impl MediaProvider for ComfyUiProvider {
         req: &GenerationRequest,
     ) -> MnResult<String> {
         let base = ctx.base_url.trim_end_matches('/');
-        let workflow_id = comfyui_workflow::select_workflow(&ctx.model_id, req.workflow.as_deref());
-        // 图像请求复用文生工作流（MiniMax-H3 复刻为音视频生成链路）
-        let _ = modality;
+        // 图像且带参考图时优先选图生图工作流（SDXL i2i）；H3 视频链路保持原选择。
+        let workflow_hint = if modality == Modality::Image
+            && req.workflow.is_none()
+            && (req.first_frame.is_some() || req.last_frame.is_some())
+        {
+            Some("i2i")
+        } else {
+            req.workflow.as_deref()
+        };
+        let workflow_id = comfyui_workflow::select_workflow(&ctx.model_id, workflow_hint);
         let first = stage_image(base, req.first_frame.as_deref(), "first")?;
         let last = stage_image(base, req.last_frame.as_deref(), "last")?;
-        let prompt = comfyui_workflow::build_prompt(
+        let prompt = comfyui_workflow::build_prompt_for(
             base,
             workflow_id,
             req,

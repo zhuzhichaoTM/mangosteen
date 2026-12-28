@@ -523,6 +523,7 @@ impl Orchestrator {
                 sha256: Some(&cfg.cloud.llama_server_sha256),
                 gpu_model: gpu_model.as_deref(),
                 venv_snapshot_url: cfg.cloud.vllm_venv_snapshot_base_url.as_deref(),
+                extra_args: Some(&cloud_plan.engine.extra_args),
             })
         {
             return Err(stage_fail(sink, DeployStage::Configuring, e.to_string()));
@@ -827,6 +828,7 @@ impl Orchestrator {
                 sha256: Some(&cfg.cloud.llama_server_sha256),
                 gpu_model: gpu_model.as_deref(),
                 venv_snapshot_url: cfg.cloud.vllm_venv_snapshot_base_url.as_deref(),
+                extra_args: Some(&cloud_plan.engine.extra_args),
             })
         {
             return Err(stage_fail(sink, DeployStage::Configuring, e.to_string()));

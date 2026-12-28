@@ -1,0 +1,4 @@
+# 由 scripts/one-click-media/build-bundles.sh 生成，与 crates/engine/src/comfyui_bundle.rs / audio_service.rs 中的 SHA256 保持一致
+31286d1031e2739f04beae925b8d8c5fb1fb2e96b64a88960a305cb31d0ef843  /Users/zhuzhichao/Documents/mango-safety/mangosteen/crates/engine/assets/h3-replica/deploy-bundle.tar.gz
+b9e0209241e6afdcebc70821e456cd47fa20e48f431503cd8d0a9f0229e183af  /Users/zhuzhichao/Documents/mango-safety/mangosteen/crates/engine/assets/sdxl-replica/deploy-bundle.tar.gz
+fecbf05451d21eb0f3948714e24ad3b068eac93c9bd2ae8bfb3661079c7c658b  /Users/zhuzhichao/Documents/mango-safety/mangosteen/crates/engine/assets/audio-runtime/deploy-bundle.tar.gz

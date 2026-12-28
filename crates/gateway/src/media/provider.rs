@@ -22,6 +22,25 @@ impl ProviderContext {
     }
 }
 
+/// OpenAI 风格音频端点（协议层标识，不绑定具体后端）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioEndpoint {
+    Transcriptions,
+    Translations,
+    Speech,
+}
+
+impl AudioEndpoint {
+    /// 上游协议路径。
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Transcriptions => "/v1/audio/transcriptions",
+            Self::Translations => "/v1/audio/translations",
+            Self::Speech => "/v1/audio/speech",
+        }
+    }
+}
+
 /// 媒体生成后端统一接口。
 ///
 /// 每个 provider 实现一种后端的 API 形态（节点图 / 云 API / 其它）。
@@ -57,6 +76,25 @@ pub trait MediaProvider: Send + Sync + std::fmt::Debug {
         let _ = (job, asset);
         Err(mangosteen_core::MnError::bad_request(format!(
             "provider `{}` 不支持内容下载",
+            self.id()
+        )))
+    }
+
+    /// OpenAI 风格音频端点透传：返回 `(状态码, 响应体, Content-Type)`。
+    ///
+    /// 音频转写/合成为请求-响应形态（multipart / JSON 进，JSON / 音频二进制出），
+    /// 故不经过 `submit`/`status`/`fetch` 异步任务路径；各音频 provider 覆写本方法，
+    /// 网关 handler 只按协议端点分派，不认识任何具体后端。
+    fn audio_forward(
+        &self,
+        ctx: &ProviderContext,
+        endpoint: AudioEndpoint,
+        content_type: &str,
+        body: &[u8],
+    ) -> MnResult<(u16, Vec<u8>, String)> {
+        let _ = (ctx, endpoint, content_type, body);
+        Err(mangosteen_core::MnError::bad_request(format!(
+            "provider `{}` 不支持音频端点",
             self.id()
         )))
     }

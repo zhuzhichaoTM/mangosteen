@@ -31,6 +31,37 @@ pub const H3_REPLICA_BUNDLE: &[u8] = include_bytes!("../assets/h3-replica/deploy
 pub const H3_REPLICA_BUNDLE_SHA256: &str =
     "31286d1031e2739f04beae925b8d8c5fb1fb2e96b64a88960a305cb31d0ef843";
 
+/// 第一批一键复刻：SDXL Base ComfyUI 通用载荷（由 `scripts/one-click-media` 生成）。
+pub const SDXL_REPLICA_BUNDLE: &[u8] =
+    include_bytes!("../assets/sdxl-replica/deploy-bundle.tar.gz");
+
+/// SDXL 载荷 SHA256（`bash scripts/one-click-media/build-bundles.sh` 固化）。
+pub const SDXL_REPLICA_BUNDLE_SHA256: &str =
+    "b9e0209241e6afdcebc70821e456cd47fa20e48f431503cd8d0a9f0229e183af";
+
+/// 通用内嵌部署载荷描述（编译期字节 + SHA256 + 远端解包目录）。
+#[derive(Debug, Clone, Copy)]
+pub struct NamedBundle {
+    pub name: &'static str,
+    pub dir: &'static str,
+    pub bytes: &'static [u8],
+    pub sha256: &'static str,
+}
+
+pub const H3_BUNDLE: NamedBundle = NamedBundle {
+    name: "h3-replica",
+    dir: "h3-deploy",
+    bytes: H3_REPLICA_BUNDLE,
+    sha256: H3_REPLICA_BUNDLE_SHA256,
+};
+
+pub const SDXL_BUNDLE: NamedBundle = NamedBundle {
+    name: "sdxl-replica",
+    dir: "sdxl-deploy",
+    bytes: SDXL_REPLICA_BUNDLE,
+    sha256: SDXL_REPLICA_BUNDLE_SHA256,
+};
+
 /// 安装与验收选项（由模板 `extra_args` / `gpu_model` 解析）。
 #[derive(Debug, Clone, Default)]
 pub struct H3InstallOptions {
@@ -358,6 +389,193 @@ pub fn run_install(target: &SshTarget, workdir: &str, opts: &H3InstallOptions) -
     Err(MnError::Network {
         stage: "MiniMax-H3 安装与验收".to_string(),
         reason: "等待远端安装超过 7200s 未完成".to_string(),
+    })
+}
+
+/// 通用一键载荷：幂等确保已上传解包且 SHA256 一致，返回 `install.sh` 路径。
+pub fn ensure_named_bundle_installed(
+    asset: &NamedBundle,
+    target: &SshTarget,
+    workdir: &str,
+) -> MnResult<String> {
+    let wd = workdir.trim_end_matches('/');
+    let install_sh = format!("{wd}/{}/install.sh", asset.dir);
+    let marker = format!("{wd}/{}/.bundle-sha256", asset.dir);
+    let check = format!(
+        "test -x {install_sh} && test -f {marker} && grep -q {sha} {marker} && echo yes || echo no",
+        install_sh = shell_quote(&install_sh),
+        marker = shell_quote(&marker),
+        sha = shell_quote(asset.sha256),
+    );
+    if remote::ssh_exec(target, &check, 30)
+        .map(|o| o.trim() == "yes")
+        .unwrap_or(false)
+    {
+        return Ok(install_sh);
+    }
+    let b64 = base64_encode(asset.bytes);
+    let b64_path = format!("{wd}/{}.b64", asset.dir);
+    remote::ssh_exec_with_stdin(
+        target,
+        &format!("cat > {}", shell_quote(&b64_path)),
+        b64.into_bytes(),
+        600,
+    )?;
+    let unpack = unpack_command_for(wd, asset);
+    let out = remote::ssh_exec(target, &unpack, 600)?;
+    if !out.contains("bundle_ready") {
+        return Err(MnError::Network {
+            stage: format!("解包 {} 部署包", asset.name),
+            reason: format!("远端解包未返回 bundle_ready：{}", out.trim()),
+        });
+    }
+    Ok(install_sh)
+}
+
+/// 通用载荷远端解包与 SHA256 强校验命令（校验 tar.gz 实体，而非 base64 文本）。
+pub fn unpack_command_for(wd: &str, asset: &NamedBundle) -> String {
+    let wd = wd.trim_end_matches('/');
+    let b64 = format!("{wd}/{}.b64", asset.dir);
+    let archive = format!("{wd}/{}.tar.gz", asset.dir);
+    let deploy = format!("{wd}/{}", asset.dir);
+    let marker = format!("{deploy}/.bundle-sha256");
+    let install_sh = format!("{deploy}/install.sh");
+    format!(
+        "set -e\n\
+         cd {wd}\n\
+         base64 -d {b64} > {archive}\n\
+         printf '%s  %s\\n' '{sha}' {archive} | sha256sum -c -\n\
+         rm -rf {deploy}\n\
+         mkdir -p {deploy}\n\
+         tar -xzf {archive} -C {deploy}\n\
+         printf '%s\\n' '{sha}' > {marker}\n\
+         chmod +x {install_sh}\n\
+         rm -f {b64} {archive}\n\
+         echo bundle_ready",
+        wd = shell_quote(wd),
+        sha = asset.sha256,
+        b64 = shell_quote(&b64),
+        archive = shell_quote(&archive),
+        deploy = shell_quote(&deploy),
+        marker = shell_quote(&marker),
+        install_sh = shell_quote(&install_sh),
+    )
+}
+
+/// 通用载荷安装参数（军规十一：入参 ≤5）。
+#[derive(Debug, Clone, Copy)]
+pub struct NamedInstallParams<'a> {
+    pub asset: &'a NamedBundle,
+    pub target: &'a SshTarget,
+    pub workdir: &'a str,
+    /// 注入 install.sh 的环境变量（如 `AUDIO_TASK=asr`），不含密钥。
+    pub env: &'a [(&'a str, &'a str)],
+    /// 是否执行 `--accept` 端到端验收。
+    pub accept: bool,
+}
+
+/// 执行通用一键载荷安装（短 SSH 会话轮询，复用编排层 30s 心跳保护）。
+pub fn run_named_install(p: NamedInstallParams<'_>) -> MnResult<String> {
+    let NamedInstallParams {
+        asset,
+        target,
+        workdir,
+        env,
+        accept,
+    } = p;
+    let wd = workdir.trim_end_matches('/');
+    let install_sh = ensure_named_bundle_installed(asset, target, wd)?;
+    let deploy = format!("{wd}/{}", asset.dir);
+    let script_path = format!("{deploy}/.run-install.sh");
+    let status_path = format!("{deploy}/.run-install.status");
+    let pid_path = format!("{deploy}/.run-install.pid");
+    let log_path = format!("{wd}/{}-install.log", asset.dir);
+
+    let mut script = String::from("set -e\n");
+    script.push_str(&format!(
+        "trap 'echo \"FAIL:$?\" > {}' ERR\n",
+        shell_quote(&status_path)
+    ));
+    script.push_str(&format!("export WORKSPACE_DIR={}\n", shell_quote(wd)));
+    script.push_str("export PRESERVE_PLATFORM_SERVICES=1\n");
+    script.push_str("export AUTO_START=0\n");
+    for (k, v) in env {
+        script.push_str(&format!("export {}={}\n", k, shell_quote(v)));
+    }
+    script.push_str(&format!(
+        "bash {} --no-auto-start{}\n",
+        shell_quote(&install_sh),
+        if accept { " --accept" } else { "" }
+    ));
+    script.push_str(&format!(
+        "chown -R {u}:{u} {wd} 2>/dev/null || true\n",
+        u = shell_quote(&target.user),
+        wd = shell_quote(wd)
+    ));
+    script.push_str(&format!("echo OK > {}\n", shell_quote(&status_path)));
+
+    let launch = format!(
+        "mkdir -p {deploy}\n\
+         rm -f {status} {pid}\n\
+         cat > {script} << 'BUNDLE_INSTALL_EOF'\n{body}\nBUNDLE_INSTALL_EOF\n\
+         chmod +x {script}\n\
+         setsid nohup bash {script} > {log} 2>&1 < /dev/null &\n\
+         echo $! > {pid}\n\
+         echo launched",
+        deploy = shell_quote(&deploy),
+        status = shell_quote(&status_path),
+        pid = shell_quote(&pid_path),
+        script = shell_quote(&script_path),
+        log = shell_quote(&log_path),
+        body = script,
+    );
+    let out = run_remote_command(target, &launch, 120)?;
+    if !out.contains("launched") {
+        return Err(MnError::Network {
+            stage: format!("启动 {} 后台安装", asset.name),
+            reason: format!("未返回 launched：{}", out.trim()),
+        });
+    }
+    let probe = format!(
+        "if [ -f {status} ]; then cat {status}; \
+         elif [ -f {pid} ] && kill -0 $(cat {pid} 2>/dev/null) 2>/dev/null; then echo RUNNING; \
+         else echo 'FAIL:process_exited'; fi",
+        status = shell_quote(&status_path),
+        pid = shell_quote(&pid_path),
+    );
+    let tail_cmd = format!("tail -30 {} 2>/dev/null || true", shell_quote(&log_path));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+    let mut consecutive_errors: u32 = 0;
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        match run_remote_command(target, &probe, 60) {
+            Ok(state) => {
+                consecutive_errors = 0;
+                match state.trim() {
+                    "OK" => {
+                        return Ok(run_remote_command(target, &tail_cmd, 60).unwrap_or_default())
+                    }
+                    "RUNNING" => continue,
+                    other => {
+                        let tail = run_remote_command(target, &tail_cmd, 60).unwrap_or_default();
+                        return Err(MnError::Network {
+                            stage: format!("{} 安装与验收", asset.name),
+                            reason: format!("远端安装失败（{other}），日志尾部：{tail}"),
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                consecutive_errors += 1;
+                if consecutive_errors >= 10 {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Err(MnError::Network {
+        stage: format!("{} 安装与验收", asset.name),
+        reason: "等待远端安装超过 3600s 未完成".to_string(),
     })
 }
 

@@ -132,12 +132,42 @@ pub static COMFYUI_DESCRIPTOR: EngineDescriptor = EngineDescriptor {
     install_source: InstallSource::None,
 };
 
+/// audio-service 引擎自述（OpenAI 兼容 ASR / TTS · 常驻音频服务）。
+///
+/// `media_provider = "audio-service"` 让网关把 `/v1/audio/*` 路由到对应
+/// 媒体 provider；与 ComfyUI 一样，网关框架不认识具体音频后端。
+pub static AUDIO_SERVICE_DESCRIPTOR: EngineDescriptor = EngineDescriptor {
+    id: EngineId::from_static("audio-service"),
+    display_name: "audio-service",
+    aliases: &["audio_service"],
+    supported: true,
+    registered: true,
+    reuses_external_service: false,
+    model_format: "onnx",
+    binary_name: "python",
+    capabilities: EngineCapabilities {
+        health_path: "/health",
+        default_port: 8001,
+        fixed_port: Some(8001),
+        default_image_id: None,
+        supports_tls: false,
+        api_key_mode: ApiKeyMode::None,
+        model_path_flags: &[],
+        pid_name: "python",
+        supports_model_path: false,
+    },
+    media_provider: Some("audio-service"),
+    node_dependencies: &[],
+    install_source: InstallSource::None,
+};
+
 /// 全部内置引擎自述（清单唯一来源）。
 pub static BUILTIN_DESCRIPTORS: &[&EngineDescriptor] = &[
     &LLAMA_CPP_DESCRIPTOR,
     &STRATA_DESCRIPTOR,
     &VLLM_DESCRIPTOR,
     &COMFYUI_DESCRIPTOR,
+    &AUDIO_SERVICE_DESCRIPTOR,
 ];
 
 /// 把引擎自述安装进 core catalog。进程级幂等，可在任意入口重复调用。
@@ -163,5 +193,10 @@ mod tests {
         assert_eq!(STRATA_DESCRIPTOR.capabilities.api_key_mode, ApiKeyMode::Env);
         assert_eq!(COMFYUI_DESCRIPTOR.media_provider, Some("comfyui"));
         assert!(COMFYUI_DESCRIPTOR.node_dependencies.contains(&"git"));
+        assert_eq!(
+            AUDIO_SERVICE_DESCRIPTOR.media_provider,
+            Some("audio-service")
+        );
+        assert_eq!(AUDIO_SERVICE_DESCRIPTOR.capabilities.default_port, 8001);
     }
 }
