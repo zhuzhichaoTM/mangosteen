@@ -9,16 +9,16 @@
 //!
 //! | 项 | 说明 |
 //! |----|------|
-//! | 硬件 | CPU / 内存 / 加速卡采集结果 |
-//! | 推理引擎 | llama-server 是否就位、版本 |
-//! | 配置 | 能否加载、是否合法、密钥是否齐全 |
+//! | 硬件采集 | CPU / 内存 / 加速卡采集结果 |
+//! | 配置合法性 | 能否加载、是否合法 |
+//! | 网关端口 | 网关端口是否可绑定或已由本程序占用 |
 //! | 云服务商 | 驱动加载情况 |
-//! | 目录权限 | 配置/模型/日志目录可写 |
-//! | 端口 | 网关端口是否可绑定 |
-//! | 磁盘 | 模型库所在分区剩余空间 |
+//! | 网关密钥 | gateway.key 是否存在且长度足够 |
 //!
-//! 注：「加速卡」独立检查项已移除——纯云端部署场景本地无 GPU 属正常，
-//! 单独告警只制造噪音；硬件采集行已含加速卡信息。
+//! 注：以下检查项已移除，避免制造噪音或给出无实际作用的结论：
+//! - 「加速卡」：纯云端部署场景本地无 GPU 属正常，硬件采集行已含加速卡信息；
+//! - 「推理引擎」：云端部署时由引擎自动安装，本地 PATH 是否有 llama-server 无意义；
+//! - 「密钥备份」「SSH 钉扎」：不阻断也不影响部署，无需在自检中展示。
 
 use mangosteen_core::MnResult;
 
@@ -169,7 +169,7 @@ pub fn run_checks(args: &Args) -> Vec<Check> {
     // 加速卡检查已移除：纯云端部署场景本地无 GPU 属正常，
     // 告警只制造噪音；硬件采集行已含加速卡信息。
 
-    // ---- 2. 推理引擎 ----
+    // ---- 2. 配置与网关 ----
     let (cfg, config_source, from_disk) = match load_config_ex(args) {
         Ok(v) => (Some(v.0), v.1, v.2),
         Err(e) => {
@@ -245,55 +245,6 @@ pub fn run_checks(args: &Args) -> Vec<Check> {
             });
         }
 
-        // 推理引擎二进制（本地探测，云端节点由 ensure_engine 在部署时安装）
-        let engine = cfg.local.engine;
-        let binary = engine.binary_name();
-        let found = std::env::var("PATH")
-            .unwrap_or_default()
-            .split(':')
-            .any(|dir| std::path::Path::new(dir).join(binary).exists());
-        // 显式路径配置优先
-        let explicit = cfg
-            .local
-            .engine_path
-            .as_ref()
-            .map(|p| p.exists())
-            .unwrap_or(false);
-        if explicit || found {
-            out.push(Check {
-                name: "推理引擎".into(),
-                status: Status::Ok,
-                detail: format!(
-                    "{}（{}）{}",
-                    engine.display_name(),
-                    binary,
-                    if explicit {
-                        format!(
-                            "，路径 {}",
-                            cfg.local
-                                .engine_path
-                                .as_ref()
-                                .expect("checked explicit")
-                                .display()
-                        )
-                    } else {
-                        "（PATH 中）".to_string()
-                    }
-                ),
-                hint: None,
-            });
-        } else {
-            out.push(Check {
-                name: "推理引擎".into(),
-                status: Status::Warn,
-                detail: format!("{} 未在本地 PATH 中找到（{}）", engine.display_name(), binary),
-                hint: Some(format!(
-                    "云端部署时由 mangosteen 自动安装；本地推理请先安装 {} 或在配置 local.engine_path 指定路径",
-                    engine.display_name()
-                )),
-            });
-        }
-
         // 云服务商
         let (registered, skipped) = mangosteen_gateway::probe_providers(cfg);
         if registered.is_empty() && cfg.providers.is_empty() {
@@ -334,16 +285,11 @@ pub fn run_checks(args: &Args) -> Vec<Check> {
         }
     }
 
-    // ---- P0 密钥文件自检（2026-11-19）----
-    // gateway.key（鉴权）与 ssh_known_hosts（host key 钉扎）是本地
-    // 单点——损坏/误删会导致鉴权失效或 SSH 全拒连。自检给出可操作
-    // 结论（备份/轮换/重置），早发现早恢复。
+    // ---- 3. 网关密钥自检 ----
+    // gateway.key 是本地鉴权凭据；损坏/误删会导致鉴权失效，自检给出可操作结论。
     {
         let dir = mangosteen_platform::paths::config_dir(&mangosteen_platform::paths::real_env);
         let key = dir.join("gateway.key");
-        let kh = dir.join("ssh_known_hosts");
-        let bak = dir.join("backups");
-        // gateway.key
         match std::fs::read_to_string(&key) {
             Ok(v) if v.trim().len() >= 32 => out.push(Check {
                 name: "网关密钥".into(),
@@ -363,43 +309,6 @@ pub fn run_checks(args: &Args) -> Vec<Check> {
                 detail: "gateway.key 不存在（鉴权可能未启用或使用旧 Inline）".into(),
                 hint: Some("执行 `mangosteen config rotate-gateway-key` 生成".into()),
             }),
-        }
-        // 备份新鲜度
-        let key_bak = bak.join("gateway.key.bak");
-        if key_bak.is_file() {
-            out.push(Check {
-                name: "密钥备份".into(),
-                status: Status::Ok,
-                detail: key_bak.display().to_string(),
-                hint: None,
-            });
-        } else if key.is_file() {
-            out.push(Check {
-                name: "密钥备份".into(),
-                status: Status::Warn,
-                detail: "gateway.key 存在但无备份（单点）".into(),
-                hint: Some("执行 `mangosteen config backup-keys` 备份".into()),
-            });
-        }
-        // ssh_known_hosts
-        if kh.is_file() {
-            out.push(Check {
-                name: "SSH 钉扎".into(),
-                status: Status::Ok,
-                detail: format!(
-                    "{}（{} 字节）",
-                    kh.display(),
-                    std::fs::metadata(&kh).map(|m| m.len()).unwrap_or(0)
-                ),
-                hint: None,
-            });
-        } else {
-            out.push(Check {
-                name: "SSH 钉扎".into(),
-                status: Status::Ok,
-                detail: "ssh_known_hosts 不存在（未钉扎，首次连接 accept-new）".into(),
-                hint: None,
-            });
         }
     }
 
@@ -462,17 +371,18 @@ mod tests {
             !checks.iter().any(|c| c.name.contains("模型库")),
             "模型库相关检查应已移除"
         );
-        // 任务 9：推理引擎二进制检查必须存在
-        assert!(
-            checks.iter().any(|c| c.name == "推理引擎"),
-            "doctor 必须包含推理引擎二进制检查项：{:?}",
-            checks.iter().map(|c| &c.name).collect::<Vec<_>>()
-        );
+        for removed in ["推理引擎", "密钥备份", "SSH 钉扎"] {
+            assert!(
+                !checks.iter().any(|c| c.name == removed),
+                "doctor 不应再包含「{removed}」检查项：{:?}",
+                checks.iter().map(|c| &c.name).collect::<Vec<_>>()
+            );
+        }
     }
 
-    /// 任务 9：doctor 的推理引擎检查项在配置加载失败时不应 panic。
+    /// 配置加载失败时 doctor 不应 panic。
     #[test]
-    fn doctor_engine_check_does_not_panic_on_missing_config() {
+    fn doctor_does_not_panic_on_missing_config() {
         // 用不存在的配置路径触发加载失败，doctor 应优雅处理
         let a = crate::cli::parse_args(&[
             "doctor".to_string(),
@@ -481,8 +391,6 @@ mod tests {
         ])
         .unwrap();
         let checks = run_checks(&a);
-        // 配置加载失败时，推理引擎检查可能缺失（因为 cfg 为 None），
-        // 但 doctor 不应 panic
         let _ = checks;
     }
 
