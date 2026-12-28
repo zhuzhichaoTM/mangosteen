@@ -26,38 +26,12 @@ Windows 用户请先安装 [Git Bash](https://git-scm.com/downloads) 或 [WSL](h
 
 **1. 注册云厂商并配置密钥**
 
-当前内置云厂商为[优云智算（compshare）](https://passport.compshare.cn/register?referral_code=D7ulbLWjdVHCJ0gNwdFxoa)（注册送试用额度，首次充值 5~10 元即可创建 GPU 实例）：
-
-1. 注册并登录[优云智算控制台](https://console.compshare.cn/)，在「访问管理 / API 密钥」创建 **AccessKey ID（公钥）** 与 **AccessKey Secret（私钥，仅显示一次）**。
-2. 生成配置模板（已内置 `compshare` 段与默认镜像，如需更换镜像可在 `[providers.compshare.options]` 中填 `image_id`，从控制台「云服务器 → 创建实例 → 镜像」复制）：
-
-   ```bash
-   mangosteen config init     # 生成配置模板
-   mangosteen config path     # 查看配置文件位置
-   ```
-
-3. 用 CLI 写入密钥（私钥加密落盘，公钥写入配置并自动启用该厂商）：
+1. 注册并登录[优云智算（compshare）控制台](https://passport.compshare.cn/register?referral_code=D7ulbLWjdVHCJ0gNwdFxoa)，在「访问管理 / API 密钥」创建 **AccessKey ID（公钥）** 与 **AccessKey Secret（私钥，仅显示一次）**。
+2. 用 CLI 写入密钥（私钥加密落盘，公钥写入配置并自动启用厂商）：
 
    ```bash
    mangosteen cloud key compshare --secret <AccessKey Secret> --public-key <AccessKey ID>
    ```
-
-4. 自检，确认 5 项全部 `OK` 即可开始部署：
-
-   ```bash
-   mangosteen doctor
-   ```
-
-   ```
-   [OK  ] 硬件采集
-   [OK  ] 配置合法性
-   [OK  ] 网关端口
-   [OK  ] 云服务商      compshare 已配置成功
-   [OK  ] 网关密钥
-   ✓ 全部检查通过，可以开始部署
-   ```
-
-> 也可直接在配置文件中写 `secret = { env = "COMPSHARE_PRIVATE_KEY" }`（另支持 `{ file = "..." }`、`{ inline = "..." }`），均不会在 `config show` 中明文回显。完整步骤见 [`docs/FIRST-USE.md`](docs/FIRST-USE.md)。
 
 **2. 自检并部署**
 
@@ -79,7 +53,18 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
-**4. 用完及时停止云端实例**，避免持续计费：
+**4. 对接 WorkBuddy / Claude Code**
+
+部署成功后，把已就绪的模型一键接入外部 AI 客户端（仅连接 Ready + Active 的模型）：
+
+```bash
+mangosteen connect agent workbuddy   # 写入 WorkBuddy 自定义模型配置
+mangosteen connect agent claude      # 写入 Claude Code 的 ~/.claude/settings.json
+```
+
+重启 WorkBuddy / Claude Code 即可选用 Mangosteen 部署的模型；加 `--print` 可预览将写入的配置。
+
+**5. 用完及时停止云端实例**，避免持续计费：
 
 ```bash
 mangosteen stop <部署ID>       # 或 mangosteen stop --all --yes
@@ -97,6 +82,7 @@ mangosteen stop <部署ID>       # 或 mangosteen stop --all --yes
 | `cloud pick --explain` | 查看选点打分明细（不创建实例） |
 | `cloud cheapest --min-vram 24` | 查询满足显存要求的最低价规格 |
 | `models search/pull/add` | 搜索、下载、登记本地模型文件 |
+| `connect agent workbuddy\|claude` | 把已就绪模型接入 WorkBuddy / Claude Code |
 | `doctor` / `config` | 环境自检 / 配置管理 |
 
 完整命令见 [`docs/COMMANDS.md`](docs/COMMANDS.md)，上手流程见 [`docs/FIRST-USE.md`](docs/FIRST-USE.md)。
