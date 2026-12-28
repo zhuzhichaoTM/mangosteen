@@ -127,6 +127,11 @@ Write-Host '       或编辑配置文件：mangosteen config path'
 Write-Host '    2. 环境自检：mangosteen doctor'
 Write-Host '    3. 一键部署模型：mangosteen deploy <模型名> --context 8192'
 Write-Host '  可选：本地推理引擎见 https://github.com/ggml-org/llama.cpp/releases'
-Write-Host '  提示：如命令行找不到 mangosteen，请重新打开终端'
+$Existing = Get-Command mangosteen -ErrorAction SilentlyContinue
+if ($Existing -and $Existing.Source -ne $Dest) {
+  Warn "当前 PATH 中仍优先命中旧版：$($Existing.Source)，请重新打开终端或移除旧版"
+} else {
+  Write-Host '  提示：当前 PowerShell 会话已刷新 PATH；新开终端自动生效'
+}
 Write-Host "  文档：https://github.com/$Repo#readme"
 Write-Host ''

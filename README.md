@@ -40,7 +40,7 @@ Windows PowerShell：
 irm https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.ps1 | iex
 ```
 
-默认安装到 `~/.local/bin`（Windows 为 `%LOCALAPPDATA%\Mangosteen\bin`），可用 `MANGOSTEEN_INSTALL_DIR` 指定目录、`MANGOSTEEN_VERSION=v0.2.0` 固定版本。脚本会自动执行 `mangosteen config init`（已有配置时保留不覆盖）与 `mangosteen doctor`。
+默认安装到 `~/.local/bin`（Windows 为 `%LOCALAPPDATA%\Mangosteen\bin`），可用 `MANGOSTEEN_INSTALL_DIR` 指定目录、`MANGOSTEEN_VERSION=v0.2.0` 固定版本。脚本会自动执行 `mangosteen config init`（已有配置时保留不覆盖）与 `mangosteen doctor`。若 `/usr/local/bin` 已在 PATH 且可写，脚本还会建立软链接，使**当前已打开的终端**无需重启即可直接运行 `mangosteen`；否则执行 `source ~/.zshrc`（或重新打开终端）以刷新 PATH。
 
 也可以手动从 Release 下载对应平台压缩包解压，把 `mangosteen` 放到 `PATH`：
 

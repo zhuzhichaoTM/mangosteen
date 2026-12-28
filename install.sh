@@ -10,6 +10,7 @@
 #   MANGOSTEEN_NO_INIT=1           跳过 config init
 #   MANGOSTEEN_NO_DOCTOR=1         跳过 doctor 自检
 #   MANGOSTEEN_API_BASE=...        自定义 GitHub API 地址（用于镜像/代理）
+#   MANGOSTEEN_NO_LINK=1           跳过向已在 PATH 中的系统目录创建软链接
 
 set -euo pipefail
 
@@ -20,6 +21,8 @@ FALLBACK_TAG="v0.2.0"
 VERSION="${MANGOSTEEN_VERSION:-latest}"
 INSTALL_DIR="${MANGOSTEEN_INSTALL_DIR:-$HOME/.local/bin}"
 TMP_DIR=""
+LINK_CREATED=""
+WRITTEN_PROFILE=""
 
 info()  { printf '\033[36m→\033[0m %s\n' "$*"; }
 ok()    { printf '\033[32m✓\033[0m %s\n' "$*"; }
@@ -178,6 +181,7 @@ ensure_path() {
       fi
       printf '\n# Added by Mangosteen installer\n%s\n' "$line" >> "$profile"
       written=1
+      WRITTEN_PROFILE="$profile"
       ok "已写入 PATH 配置：${profile}"
     fi
   done
@@ -185,8 +189,44 @@ ensure_path() {
   if [ "$written" -eq 0 ] && [ ! -f "$preferred" ]; then
     mkdir -p "$(dirname "$preferred")"
     printf '\n# Added by Mangosteen installer\n%s\n' "$line" >> "$preferred"
+    WRITTEN_PROFILE="$preferred"
     ok "已写入 PATH 配置：${preferred}"
   fi
+}
+
+# ---------- 4b. 向已在 PATH 中的系统目录建立软链接 ----------
+# zsh/bash 仅在启动时读取 rc 文件，单独写 ~/.zshrc 无法让「已打开的终端」立即生效。
+# 若 /usr/local/bin 等目录本就在 PATH 中且可写，建立软链接即可零刷新生效，且无需 sudo。
+link_to_system_path() {
+  LINK_CREATED=""
+  [ -z "${MANGOSTEEN_NO_LINK:-}" ] || return 0
+  [ "$INSTALL_DIR" != "/usr/local/bin" ] || return 0
+  [ "$OS" != "windows" ] || return 0
+
+  local sys_dir target
+  for sys_dir in /usr/local/bin /usr/bin "$HOME/bin"; do
+    case ":${PATH}:" in
+      *":${sys_dir}:"*) ;;
+      *) continue ;;
+    esac
+    [ -d "$sys_dir" ] && [ -w "$sys_dir" ] || continue
+    target="${sys_dir}/${BIN_NAME}"
+    if [ -L "$target" ]; then
+      if [ "$(readlink "$target")" = "${INSTALL_DIR}/${BIN_NAME}" ]; then
+        LINK_CREATED="$target"
+        return 0
+      fi
+      rm -f "$target" || continue
+    elif [ -e "$target" ]; then
+      # 已存在旧版二进制：备份后替换，避免旧终端继续命中旧版本
+      mv "$target" "${target}.bak-mangosteen-installer-$(date +%s)" || continue
+    fi
+    if ln -s "${INSTALL_DIR}/${BIN_NAME}" "$target" 2>/dev/null; then
+      LINK_CREATED="$target"
+      ok "已链接到已在 PATH 中的 ${target}（当前已打开的终端立即可用）"
+      return 0
+    fi
+  done
 }
 
 # ---------- 5. 初始化 ----------
@@ -227,8 +267,11 @@ print_next_steps() {
     linux)  echo "  可选：本地推理引擎见 https://github.com/ggml-org/llama.cpp" ;;
     windows) echo "  可选：本地推理引擎见 https://github.com/ggml-org/llama.cpp/releases" ;;
   esac
-  if [ ":${PATH}:" != *":${INSTALL_DIR}:"* ]; then
-    echo "  提示：当前终端请执行  export PATH=\"${INSTALL_DIR}:\$PATH\"  或重新打开终端"
+  if [ -n "$LINK_CREATED" ]; then
+    echo "  提示：已创建软链接 ${LINK_CREATED}，当前已打开的终端可直接运行 mangosteen"
+  elif [ ":${PATH}:" != *":${INSTALL_DIR}:"* ]; then
+    echo "  提示：当前已打开的终端请执行  source ${WRITTEN_PROFILE:-$HOME/.zshrc}  或重新打开终端"
+    echo "        （临时生效：export PATH=\"${INSTALL_DIR}:\$PATH\"）"
   fi
   echo "  文档：https://github.com/${REPO}#readme"
   echo
@@ -245,6 +288,7 @@ main() {
   trap 'if [ -n "${TMP_DIR:-}" ]; then rm -rf "$TMP_DIR"; fi' EXIT
   download_and_extract "$TMP_DIR"
   ensure_path
+  link_to_system_path
   initialize
   print_next_steps
 }
