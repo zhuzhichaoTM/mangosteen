@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Mangosteen 一键安装脚本 —— macOS / Linux / Git Bash / WSL
 #
-# 用法：
+# 用法（推荐：实测可直接执行的 CDN 源，raw.githubusercontent.com 在部分网络不可达）：
+#   curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@main/install.sh | bash
+# 备用：
 #   curl -fsSL https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
 #
 # 可选环境变量：
 #   MANGOSTEEN_VERSION=v0.2.0      指定 Release 版本（默认 latest）
 #   MANGOSTEEN_INSTALL_DIR=/path   指定安装目录（默认 $HOME/.local/bin）
 #   MANGOSTEEN_NO_INIT=1           跳过 config init
+#   MANGOSTEEN_NO_UI=1             跳过安装后自动重启刷新 UI 网关
 #   MANGOSTEEN_NO_DOCTOR=1         跳过 doctor 自检
 #   MANGOSTEEN_API_BASE=...        自定义 GitHub API 地址（用于镜像/代理）
 #   MANGOSTEEN_NO_LINK=1           跳过向已在 PATH 中的系统目录创建软链接
@@ -243,6 +246,17 @@ initialize() {
       ok "检测到已有配置，保留不覆盖"
     else
       warn "config init 未成功：$out"
+    fi
+  fi
+  # 安装/升级后自动重启刷新 UI 网关：以新二进制接管 11516，
+  # 写入正确的 gateway.pid 并恢复已就绪部署的隧道，避免 doctor 误判端口冲突
+  # 以及新部署模型无法立即通过网关访问。
+  if [ -z "${MANGOSTEEN_NO_UI:-}" ]; then
+    info "重启刷新 UI 网关："
+    if "$bin" ui restart >/dev/null 2>&1; then
+      ok "UI 网关已刷新"
+    else
+      warn "UI 网关重启未成功，可手动执行 \`$bin ui restart\`"
     fi
   fi
   if [ -z "${MANGOSTEEN_NO_DOCTOR:-}" ]; then

@@ -628,9 +628,12 @@ fn notify_gateway_restore_tunnel(port: u16, deploy_id: &str) -> MnResult<()> {
             reason: "网关连接失败，可执行 `mangosteen ui restart` 恢复隧道".to_string(),
         });
     };
-    // 网关恢复隧道是本地回环调用，正常响应 <1s；此前 60s→8s 仍会在旧网关
-    // 卡住时白等 8s，收紧到 3s（qwen2.5-0.5b 冷部署 5min 目标）。
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    // 网关恢复隧道是本地回环调用，但服务端要完成 SSH 隧道建立 + 主动探活
+    // + 重建路由快照，实测 qwen2.5-0.5b 复用部署时耗时约 4s（审计日志
+    // 1798427659 主流程返回 → 1798427663 restore-tunnel 200）。此前 3s
+    // 读超时会让 CLI 先超时读到空响应，误报「网关隧道保持失败」并诱导用户
+    // 手动 ui restart，而网关实际已成功。放宽到 30s 覆盖建隧道+探活。
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let body = format!("{{\"deployment_id\":\"{deploy_id}\"}}");
@@ -667,7 +670,20 @@ fn notify_gateway_restore_tunnel(port: u16, deploy_id: &str) -> MnResult<()> {
             reason: format!("{e}；可执行 `mangosteen ui restart` 恢复隧道"),
         })?;
     let mut resp = String::new();
-    let _ = stream.read_to_string(&mut resp);
+    if let Err(e) = stream.read_to_string(&mut resp) {
+        let reason = if matches!(
+            e.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) {
+            "等待网关响应超时（30s），隧道建立或探活耗时过长".to_string()
+        } else {
+            format!("读取网关响应失败：{e}")
+        };
+        return Err(MnError::Network {
+            stage: "网关恢复本地端口映射失败".to_string(),
+            reason: format!("{reason}；可执行 `mangosteen ui restart` 恢复隧道"),
+        });
+    }
     match parse_http_status_line(&resp) {
         Some(code) if (200..300).contains(&code) => {
             output::print_success("隧道已交由网关进程持有（CLI 退出后依然有效）");

@@ -214,16 +214,16 @@ jobs:
             macOS / Linux / WSL / Git Bash：
 
             ```bash
-            curl -fsSL https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
+            curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@main/install.sh | bash
             ```
 
             Windows PowerShell：
 
             ```powershell
-            irm https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.ps1 | iex
+            irm https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@main/install.ps1 | iex
             ```
 
-            脚本自动识别系统架构、下载并校验 SHA-256、安装到 PATH、执行 `config init` 与 `doctor`。
+            脚本自动识别系统架构、下载并校验 SHA-256、安装到 PATH、执行 `config init`、自动刷新 UI 网关与 `doctor`。
 
             ### 手动安装
 

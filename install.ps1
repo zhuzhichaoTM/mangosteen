@@ -1,12 +1,15 @@
 # Mangosteen 一键安装脚本 —— Windows PowerShell
 #
-# 用法：
+# 用法（推荐：实测可直接执行的 CDN 源，raw.githubusercontent.com 在部分网络不可达）：
+#   irm https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@main/install.ps1 | iex
+# 备用：
 #   irm https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.ps1 | iex
 #
 # 可选环境变量：
 #   $env:MANGOSTEEN_VERSION      指定 Release 版本（默认 latest）
 #   $env:MANGOSTEEN_INSTALL_DIR  指定安装目录（默认 $env:LOCALAPPDATA\Mangosteen\bin）
 #   $env:MANGOSTEEN_NO_INIT      设为 1 跳过 config init
+#   $env:MANGOSTEEN_NO_UI        设为 1 跳过安装后自动重启刷新 UI 网关
 #   $env:MANGOSTEEN_NO_DOCTOR    设为 1 跳过 doctor 自检
 
 $ErrorActionPreference = 'Stop'
@@ -111,6 +114,15 @@ if (-not $env:MANGOSTEEN_NO_INIT) {
     Ok '检测到已有配置，保留不覆盖'
   } else {
     Warn "config init 未成功：$($InitOut.Trim())"
+  }
+}
+if (-not $env:MANGOSTEEN_NO_UI) {
+  Info '重启刷新 UI 网关：'
+  try {
+    & $Dest ui restart 2>&1 | Out-Null
+    Ok 'UI 网关已刷新'
+  } catch {
+    Warn "UI 网关重启未成功，可手动执行：mangosteen ui restart（$($_.Exception.Message)）"
   }
 }
 if (-not $env:MANGOSTEEN_NO_DOCTOR) {

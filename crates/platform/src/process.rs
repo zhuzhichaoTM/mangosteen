@@ -649,15 +649,46 @@ pub fn process_alive(pid: u32) -> bool {
     }
 }
 
+/// 探测 Mangosteen 网关免鉴权 `/health` 端点的特征响应。
+///
+/// 响应形如 `{"status":"ok","version":"0.2.0","backend_ready":false}`：
+/// 不依赖 API Key，也不依赖 `gateway.pid` 或 `ps` 能否看到监听进程，
+/// 因此适合在沙箱/精简系统/鉴权开启等场景下识别「端口由本程序网关持有」。
+fn probe_mangosteen_health(port: u16) -> bool {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let Ok(addr) = format!("127.0.0.1:{port}").parse() else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    if stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = [0u8; 1024];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&buf[..n]);
+    text.contains(" 200 ") && text.contains("\"backend_ready\"") && text.contains("\"version\"")
+}
+
 /// 判断指定端口上的监听进程是否为 Mangosteen 的 UI/API 网关。
 ///
 /// ## 判定口径（逐级兜底，任一命中即认定）
 ///
 /// 1. **pidfile**：`gateway.pid` 存在、进程存活且确实在监听该端口；
 /// 2. **可执行文件名**：端口监听进程的可执行文件名为 `mangosteen`；
-/// 3. **HTTP 端点**：`/v1/models` 返回 200（mangosteen 网关的
-///    OpenAI 兼容端点，不依赖外部命令，沙箱/精简系统亦可用；
-///    网关开鉴权时该端点返回 401，由口径 1/2 兜底）。
+/// 3. **健康端点特征**：免鉴权 `/health` 返回 200 且含 `version` /
+///    `backend_ready` 字段（pidfile 丢失、`ps` 不可见、鉴权开启时兜底）；
+/// 4. **HTTP 端点**：`/v1/models` 返回 200。
 ///
 /// doctor 据此区分「网关在跑（正常，不告警）」与「被其他程序占用
 /// （真正的端口冲突，需要处理）」。
@@ -681,7 +712,11 @@ pub fn is_gateway_running(port: u16) -> bool {
             }
         }
     }
-    // 口径 3：HTTP 探测 mangosteen 网关特征端点
+    // 口径 3：免鉴权 /health 特征（安装后首次 doctor 的关键兜底）
+    if probe_mangosteen_health(port) {
+        return true;
+    }
+    // 口径 4：HTTP 探测 mangosteen 网关 OpenAI 兼容端点
     probe_http_ok("127.0.0.1", port, "/v1/models", Duration::from_millis(500))
 }
 
