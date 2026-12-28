@@ -100,7 +100,14 @@ impl ComfyUIEngine {
     }
 
     fn is_generic(extra_args: &[String]) -> bool {
-        Self::bundle_id(extra_args) == "sdxl-replica-bundle"
+        comfyui_bundle::comfy_bundle_spec(&Self::bundle_id(extra_args)).is_some()
+    }
+
+    /// 按模板独占端口匹配通用 bundle 规格（纯函数，零远端假设）。
+    fn spec_for_port(port: u16) -> Option<&'static comfyui_bundle::ComfyBundleSpec> {
+        comfyui_bundle::COMFY_BUNDLES
+            .iter()
+            .find(|s| s.port == port)
     }
 
     /// 模板 `--comfyui-port`，缺省 8189（与 H3 的 8188 完全分离）。
@@ -113,12 +120,18 @@ impl ComfyUIEngine {
             .unwrap_or(8189)
     }
 
-    /// 通用 ComfyUI 路径：执行独立 `sdxl-start.d/YYZS_qi_dong.sh`（标准 main.py）。
-    /// 只匹配本 bundle 的 `ComfyUI-sdxl/main.py`，不触碰 H3 的 8188 进程与脚本。
-    fn start_generic(&self, target: &SshTarget, wd: &str, port: u16) -> MnResult<()> {
-        let script = comfyui_bundle::sdxl_qi_dong_script(wd);
-        let guan_bi = comfyui_bundle::sdxl_guan_bi_script(wd);
-        let comfy_dir = comfyui_bundle::sdxl_comfy_dir(wd);
+    /// 通用 ComfyUI 路径：执行该 bundle 独立 `<start-d>/YYZS_qi_dong.sh`（标准 main.py）。
+    /// 进程匹配精确到本 bundle 的 `<comfy-dir>/main.py --port <port>`，不触碰其它 bundle。
+    fn start_generic(
+        &self,
+        target: &SshTarget,
+        wd: &str,
+        port: u16,
+        spec: &comfyui_bundle::ComfyBundleSpec,
+    ) -> MnResult<()> {
+        let script = spec.qi_dong_script(wd);
+        let guan_bi = spec.guan_bi_script(wd);
+        let comfy_dir = spec.comfy_dir(wd);
         let log = format!("{wd}/comfyui-{port}.log");
         let pid = format!("{wd}/comfyui-{port}.pid");
         let remote_script = format!(
@@ -214,14 +227,11 @@ impl EnginePlugin for ComfyUIEngine {
     /// `download_model` 中，以复用编排层 30s 心跳保护、避免 10 分钟看门狗误杀。
     fn download_engine(&self, p: EngineDownloadParams<'_>) -> MnResult<Option<String>> {
         let extra_args = p.extra_args.unwrap_or(&[]);
-        let install_sh = if Self::is_generic(extra_args) {
-            comfyui_bundle::ensure_named_bundle_installed(
-                &comfyui_bundle::SDXL_BUNDLE,
-                p.target,
-                p.workdir,
-            )?
-        } else {
-            comfyui_bundle::ensure_bundle_installed(p.target, p.workdir)?
+        let install_sh = match comfyui_bundle::comfy_bundle_spec(&Self::bundle_id(extra_args)) {
+            Some(spec) => {
+                comfyui_bundle::ensure_named_bundle_installed(spec.bundle, p.target, p.workdir)?
+            }
+            None => comfyui_bundle::ensure_bundle_installed(p.target, p.workdir)?,
         };
         eprintln!(
             "[comfyui-bundle] 部署包已就绪（{}）：{}",
@@ -243,19 +253,18 @@ impl EnginePlugin for ComfyUIEngine {
         workdir: &str,
         plan: &mangosteen_core::plan::CloudPlan,
     ) -> MnResult<Option<String>> {
-        if Self::is_generic(&plan.engine.extra_args) {
+        if let Some(spec) =
+            comfyui_bundle::comfy_bundle_spec(&Self::bundle_id(&plan.engine.extra_args))
+        {
             let port = Self::template_port(&plan.engine.extra_args).to_string();
             comfyui_bundle::run_named_install(comfyui_bundle::NamedInstallParams {
-                asset: &comfyui_bundle::SDXL_BUNDLE,
+                asset: spec.bundle,
                 target,
                 workdir,
                 env: &[("COMFY_PORT", port.as_str())],
                 accept: false,
             })?;
-            return Ok(Some(format!(
-                "{}/models",
-                comfyui_bundle::sdxl_comfy_dir(workdir)
-            )));
+            return Ok(Some(format!("{}/models", spec.comfy_dir(workdir))));
         }
         let mut opts = comfyui_bundle::parse_h3_options(&plan.engine.extra_args);
         opts.tag = comfyui_bundle::h3_tag(Some(&plan.gpu_model));
@@ -271,15 +280,14 @@ impl EnginePlugin for ComfyUIEngine {
     /// `download_engine` 只上传解包载荷，故本钩子是共享卷命中路径上唯一的
     /// 安装入口；H3 走 `engine_managed` 不经过此钩子，行为零变化。
     fn prepare_shared_model(&self, p: crate::plugin::SharedModelReadyParams<'_>) -> MnResult<()> {
-        if !Self::is_generic(p.extra_args) {
+        let Some(spec) = comfyui_bundle::comfy_bundle_spec(&Self::bundle_id(p.extra_args)) else {
             return Ok(());
-        }
-        // 04_models.sh 按 SHARED_MODEL_FILE 建主权重软链，并复用
-        // /model/comfyui/models 标准子目录（不写共享卷）。
+        };
+        // 04_models.sh 按共享卷官方拆包路径建逐文件只读软链（不写只读共享卷）。
         let port = Self::template_port(p.extra_args).to_string();
         let env: &[(&str, &str)] = &[("SHARED_MODEL_FILE", p.main), ("COMFY_PORT", port.as_str())];
         comfyui_bundle::run_named_install(comfyui_bundle::NamedInstallParams {
-            asset: &comfyui_bundle::SDXL_BUNDLE,
+            asset: spec.bundle,
             target: p.target,
             workdir: p.workdir,
             env,
@@ -293,10 +301,9 @@ impl EnginePlugin for ComfyUIEngine {
     }
 
     fn model_download_dir(&self, workdir: &str, extra_args: &[String]) -> String {
-        if Self::is_generic(extra_args) {
-            format!("{}/models", comfyui_bundle::sdxl_comfy_dir(workdir))
-        } else {
-            format!("{}/ComfyUI/models", workdir.trim_end_matches('/'))
+        match comfyui_bundle::comfy_bundle_spec(&Self::bundle_id(extra_args)) {
+            Some(spec) => format!("{}/models", spec.comfy_dir(workdir)),
+            None => format!("{}/ComfyUI/models", workdir.trim_end_matches('/')),
         }
     }
 
@@ -315,8 +322,8 @@ impl EnginePlugin for ComfyUIEngine {
         );
         let wd = workdir.trim_end_matches('/');
         let port = Self::port_from_args(&launch.args);
-        if Self::is_generic(&launch.args) {
-            return self.start_generic(target, wd, port);
+        if let Some(spec) = comfyui_bundle::comfy_bundle_spec(&Self::bundle_id(&launch.args)) {
+            return self.start_generic(target, wd, port, spec);
         }
         let script = comfyui_bundle::qi_dong_script(wd);
         let guan_bi = comfyui_bundle::guan_bi_script(wd);
@@ -372,23 +379,27 @@ echo started
         })
     }
 
-    /// 停止指定端口的 ComfyUI：按本 workdir 实际存在的 bundle 标记分派。
-    /// 通用 bundle 命中 `sdxl-guan-bi.sh` 后直接精确清理并退出，绝不触碰 H3。
+    /// 停止指定端口的 ComfyUI：按模板独占端口精确匹配本 bundle 的关闭脚本。
+    /// 各 bundle 的端口与关闭脚本一一对应，绝不跨 bundle 或跨 H3 误杀。
     fn stop_on_port(&self, target: &SshTarget, workdir: &str, port: u16) -> MnResult<()> {
         let wd = workdir.trim_end_matches('/');
-        let sdxl_guan_bi = comfyui_bundle::sdxl_guan_bi_script(wd);
         let guan_bi = comfyui_bundle::guan_bi_script(wd);
         let pid_file = format!("{wd}/comfyui-{port}.pid");
+        let mut generic_stops = String::new();
+        for spec in comfyui_bundle::COMFY_BUNDLES {
+            if spec.port != port {
+                continue;
+            }
+            generic_stops.push_str(&format!(
+                "if [ -f {stop} ]; then\n  bash {stop} >/dev/null 2>&1 || true\n  rm -f {pid_file} 2>/dev/null || true\n  echo stopped\n  exit 0\nfi\n",
+                stop = shell_quote(&spec.guan_bi_script(wd)),
+                pid_file = shell_quote(&pid_file),
+            ));
+        }
         let script = format!(
             r#"#!/usr/bin/env bash
 set -u
-if [ -f {sdxl_guan_bi} ]; then
-  bash {sdxl_guan_bi} >/dev/null 2>&1 || true
-  rm -f {pid_file} 2>/dev/null || true
-  echo stopped
-  exit 0
-fi
-if [ -f {guan_bi} ]; then
+{generic_stops}if [ -f {guan_bi} ]; then
   bash {guan_bi} >/dev/null 2>&1 || true
 fi
 PIDS=''
@@ -408,7 +419,7 @@ for P in $PIDS; do if kill -0 "$P" 2>/dev/null; then STILL="$STILL $P"; fi; done
 if [ -n "$STILL" ]; then echo "still-running:$STILL"; exit 1; fi
 rm -f {pid_file} 2>/dev/null || true
 echo stopped"#,
-            sdxl_guan_bi = shell_quote(&sdxl_guan_bi),
+            generic_stops = generic_stops,
             guan_bi = shell_quote(&guan_bi),
             pid_file = shell_quote(&pid_file),
             port = port,
@@ -445,34 +456,40 @@ echo stopped"#,
         Ok(format!("ComfyUI 未就绪（端口 {port}）：\n{tail}"))
     }
 
-    /// 三路并集判活：pid 文件 → `h3_launcher.py`/`main.py` 进程 → 端口监听。
+    /// 三路并集判活：pid 文件 → 本 bundle 的 `main.py`（或 H3 `h3_launcher.py`）→ 端口监听。
     fn is_running(&self, target: &SshTarget, workdir: &str, port: u16) -> MnResult<bool> {
         let wd = workdir.trim_end_matches('/');
         let pid_file = format!("{wd}/comfyui-{port}.pid");
         let own_launcher = format!("{wd}/ComfyUI/h3_launcher.py");
-        let sdxl_start = comfyui_bundle::sdxl_qi_dong_script(wd);
-        let sdxl_comfy_dir = comfyui_bundle::sdxl_comfy_dir(wd);
-        let out = remote::ssh_exec(
-            target,
-            &format!(
-                "if [ -f {sdxl_start} ]; then \
+        let listen = remote::listening_probe(port);
+        let cmd = if let Some(spec) = Self::spec_for_port(port) {
+            let start_script = spec.qi_dong_script(wd);
+            let comfy_dir = spec.comfy_dir(wd);
+            format!(
+                "if [ -f {start_script} ]; then \
                    if [ -f {pid_file} ] && kill -0 $(cat {pid_file} 2>/dev/null) 2>/dev/null; then echo yes; exit 0; fi; \
-                   if pgrep -f '{sdxl_comfy_dir}/main.py.*--port {port}' >/dev/null 2>&1; then echo yes; exit 0; fi; \
+                   if pgrep -f '{comfy_dir}/main.py.*--port {port}' >/dev/null 2>&1; then echo yes; exit 0; fi; \
                    if {listen}; then echo yes; else echo no; fi; \
-                 fi; \
-                 if [ -f {pid_file} ] && kill -0 $(cat {pid_file} 2>/dev/null) 2>/dev/null; then echo yes; exit 0; fi; \
+                 fi; echo no",
+                start_script = shell_quote(&start_script),
+                comfy_dir = comfy_dir,
+                pid_file = shell_quote(&pid_file),
+                port = port,
+                listen = listen,
+            )
+        } else {
+            format!(
+                "if [ -f {pid_file} ] && kill -0 $(cat {pid_file} 2>/dev/null) 2>/dev/null; then echo yes; exit 0; fi; \
                  if pgrep -f '{own_launcher}' >/dev/null 2>&1; then echo yes; exit 0; fi; \
                  if pgrep -f '[m]ain.py.*--port {port}' >/dev/null 2>&1; then echo yes; exit 0; fi; \
                  if {listen}; then echo yes; else echo no; fi",
-                sdxl_start = shell_quote(&sdxl_start),
-                sdxl_comfy_dir = sdxl_comfy_dir,
                 pid_file = shell_quote(&pid_file),
                 own_launcher = own_launcher,
                 port = port,
-                listen = remote::listening_probe(port),
-            ),
-            60,
-        )?;
+                listen = listen,
+            )
+        };
+        let out = remote::ssh_exec(target, &cmd, 60)?;
         Ok(out.trim() == "yes")
     }
 
@@ -620,6 +637,44 @@ mod tests {
             Some(8189)
         );
         assert_eq!(ComfyUIEngine::template_port(&[]), 8189);
+    }
+
+    #[test]
+    fn batch_two_bundles_are_isolated_from_h3_and_each_other() {
+        let wd = "/home/deploy/mangosteen";
+        let bundle_ids = [
+            "sdxl-replica-bundle",
+            "zimage-replica-bundle",
+            "qwen-edit-replica-bundle",
+        ];
+        let mut dirs = std::collections::HashSet::new();
+        let mut ports = std::collections::HashSet::new();
+        let mut starts = std::collections::HashSet::new();
+        let mut stops = std::collections::HashSet::new();
+        let engine = ComfyUIEngine::new();
+        for id in bundle_ids {
+            let args = vec!["--comfyui-bundle".into(), id.into()];
+            assert!(ComfyUIEngine::is_generic(&args), "{id} 应走通用 bundle");
+            let spec = comfyui_bundle::comfy_bundle_spec(id).expect("规格存在");
+            assert!(dirs.insert(spec.comfy_dir(wd)), "ComfyUI 目录冲突：{id}");
+            assert!(ports.insert(spec.port), "端口冲突：{id}");
+            assert_eq!(
+                engine.declared_port(&["--comfyui-port".into(), spec.port.to_string()]),
+                Some(spec.port)
+            );
+            assert!(starts.insert(spec.qi_dong_script(wd)), "启动脚本冲突：{id}");
+            assert!(stops.insert(spec.guan_bi_script(wd)), "关闭脚本冲突：{id}");
+            assert_eq!(
+                engine.model_download_dir(wd, &args),
+                format!("{}/models", spec.comfy_dir(wd))
+            );
+            assert_eq!(
+                ComfyUIEngine::spec_for_port(spec.port).map(|s| s.bundle_id),
+                Some(id)
+            );
+        }
+        assert_eq!(dirs.len(), 3);
+        assert!(!dirs.contains(&format!("{wd}/ComfyUI")), "不得触碰 H3 目录");
     }
 
     #[test]

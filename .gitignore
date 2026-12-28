@@ -16,8 +16,13 @@ Cargo.lock.orig
 /out/
 *.tar
 *.tar.gz
-# ComfyUI 引擎内嵌的一键复刻载荷（include_bytes! 编译期依赖，必须入库）
+# 引擎内嵌的一键复刻载荷（include_bytes! 编译期依赖，必须入库）
 !crates/engine/assets/h3-replica/deploy-bundle.tar.gz
+!crates/engine/assets/sdxl-replica/deploy-bundle.tar.gz
+!crates/engine/assets/audio-runtime/deploy-bundle.tar.gz
+!crates/engine/assets/zimage-replica/deploy-bundle.tar.gz
+!crates/engine/assets/qwen-edit-replica/deploy-bundle.tar.gz
+!crates/engine/assets/cosyvoice3-runtime/deploy-bundle.tar.gz
 *.tgz
 *.zip
 *.7z
@@ -62,3 +67,5 @@ config/config.toml
 *.log
 *.tmp
 *.temp
+# 官方工作流模板的本地校准副本（非运行时依赖）
+/scripts/one-click-media/.refs/

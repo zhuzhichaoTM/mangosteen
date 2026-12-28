@@ -39,6 +39,30 @@ pub const SDXL_REPLICA_BUNDLE: &[u8] =
 pub const SDXL_REPLICA_BUNDLE_SHA256: &str =
     "97e2287fdefd36b859bdb26886c37d0859bf67bc4cd65fd1cce5d3d48054d56a";
 
+/// 第二批一键复刻：Z-Image-Turbo ComfyUI 通用载荷。
+pub const ZIMAGE_REPLICA_BUNDLE: &[u8] =
+    include_bytes!("../assets/zimage-replica/deploy-bundle.tar.gz");
+
+/// Z-Image-Turbo 载荷 SHA256。
+pub const ZIMAGE_REPLICA_BUNDLE_SHA256: &str =
+    "95b4584baadc21a1c8b64b42c1eb27b79bdf0dcf47cba27abc7e2b03fcab7354";
+
+/// 第二批一键复刻：Qwen-Image-Edit-2511 ComfyUI 通用载荷。
+pub const QWEN_EDIT_REPLICA_BUNDLE: &[u8] =
+    include_bytes!("../assets/qwen-edit-replica/deploy-bundle.tar.gz");
+
+/// Qwen-Image-Edit-2511 载荷 SHA256。
+pub const QWEN_EDIT_REPLICA_BUNDLE_SHA256: &str =
+    "ef842da66b2800e7a1bb975116e6cc6505f850b83d78e7bec7f32f4df0bf77bf";
+
+/// 第二批一键复刻：CosyVoice3-0.5B 独立音频运行时载荷。
+pub const COSVOICE3_RUNTIME_BUNDLE: &[u8] =
+    include_bytes!("../assets/cosyvoice3-runtime/deploy-bundle.tar.gz");
+
+/// CosyVoice3 运行时载荷 SHA256。
+pub const COSVOICE3_RUNTIME_BUNDLE_SHA256: &str =
+    "bd63e34cc5610d96136708c71b5837e7ad247eb490a4fc5a92e5c70831f87d32";
+
 /// 通用内嵌部署载荷描述（编译期字节 + SHA256 + 远端解包目录）。
 #[derive(Debug, Clone, Copy)]
 pub struct NamedBundle {
@@ -61,6 +85,93 @@ pub const SDXL_BUNDLE: NamedBundle = NamedBundle {
     bytes: SDXL_REPLICA_BUNDLE,
     sha256: SDXL_REPLICA_BUNDLE_SHA256,
 };
+
+pub const ZIMAGE_BUNDLE: NamedBundle = NamedBundle {
+    name: "zimage-replica",
+    dir: "zimage-deploy",
+    bytes: ZIMAGE_REPLICA_BUNDLE,
+    sha256: ZIMAGE_REPLICA_BUNDLE_SHA256,
+};
+
+pub const QWEN_EDIT_BUNDLE: NamedBundle = NamedBundle {
+    name: "qwen-edit-replica",
+    dir: "qwen-edit-deploy",
+    bytes: QWEN_EDIT_REPLICA_BUNDLE,
+    sha256: QWEN_EDIT_REPLICA_BUNDLE_SHA256,
+};
+
+pub const COSVOICE3_BUNDLE: NamedBundle = NamedBundle {
+    name: "cosyvoice3-runtime",
+    dir: "cosyvoice3-deploy",
+    bytes: COSVOICE3_RUNTIME_BUNDLE,
+    sha256: COSVOICE3_RUNTIME_BUNDLE_SHA256,
+};
+
+/// 通用 ComfyUI 一键载荷的目录/端口/启停脚本规格（每条路径完全独立）。
+///
+/// 引擎插件只按 `--comfyui-bundle` 查表，不出现任何模型家族名硬编码。
+#[derive(Debug, Clone, Copy)]
+pub struct ComfyBundleSpec {
+    pub bundle: &'static NamedBundle,
+    pub bundle_id: &'static str,
+    pub comfy_dir_name: &'static str,
+    pub start_d_name: &'static str,
+    pub guan_bi_name: &'static str,
+    pub port: u16,
+}
+
+impl ComfyBundleSpec {
+    pub fn comfy_dir(&self, workdir: &str) -> String {
+        format!("{}/{}", workdir.trim_end_matches('/'), self.comfy_dir_name)
+    }
+
+    pub fn qi_dong_script(&self, workdir: &str) -> String {
+        format!(
+            "{}/{}/YYZS_qi_dong.sh",
+            workdir.trim_end_matches('/'),
+            self.start_d_name
+        )
+    }
+
+    pub fn guan_bi_script(&self, workdir: &str) -> String {
+        format!("{}/{}", workdir.trim_end_matches('/'), self.guan_bi_name)
+    }
+}
+
+/// 全部通用 ComfyUI bundle 规格（H3 走保留的专属路径，不在此表内）。
+pub static COMFY_BUNDLES: &[ComfyBundleSpec] = &[
+    ComfyBundleSpec {
+        bundle: &SDXL_BUNDLE,
+        bundle_id: "sdxl-replica-bundle",
+        comfy_dir_name: "ComfyUI-sdxl",
+        start_d_name: "sdxl-start.d",
+        guan_bi_name: "sdxl-guan-bi.sh",
+        port: 8189,
+    },
+    ComfyBundleSpec {
+        bundle: &ZIMAGE_BUNDLE,
+        bundle_id: "zimage-replica-bundle",
+        comfy_dir_name: "ComfyUI-zimage",
+        start_d_name: "zimage-start.d",
+        guan_bi_name: "zimage-guan-bi.sh",
+        port: 8190,
+    },
+    ComfyBundleSpec {
+        bundle: &QWEN_EDIT_BUNDLE,
+        bundle_id: "qwen-edit-replica-bundle",
+        comfy_dir_name: "ComfyUI-qwen-edit",
+        start_d_name: "qwen-edit-start.d",
+        guan_bi_name: "qwen-edit-guan-bi.sh",
+        port: 8191,
+    },
+];
+
+/// 按 `--comfyui-bundle` 查找通用载荷规格。
+pub fn comfy_bundle_spec(bundle_id: &str) -> Option<&'static ComfyBundleSpec> {
+    COMFY_BUNDLES
+        .iter()
+        .find(|s| s.bundle_id == bundle_id.trim())
+}
 
 /// 安装与验收选项（由模板 `extra_args` / `gpu_model` 解析）。
 #[derive(Debug, Clone, Default)]
@@ -719,6 +830,26 @@ mod tests {
         assert!(cmd.contains("/home/deploy/mangosteen/start.d/YYZS_qi_dong.sh"));
         assert!(cmd.contains("COMFY_DIR=\"/home/deploy/mangosteen/ComfyUI\""));
         assert!(cmd.contains("platform_autostart_ready"));
+    }
+
+    #[test]
+    fn comfy_bundle_specs_have_distinct_paths_and_ports() {
+        let mut dirs = std::collections::HashSet::new();
+        let mut ports = std::collections::HashSet::new();
+        let mut scripts = std::collections::HashSet::new();
+        for spec in COMFY_BUNDLES {
+            assert!(dirs.insert(spec.comfy_dir_name), "目录冲突");
+            assert!(ports.insert(spec.port), "端口冲突");
+            assert!(scripts.insert(spec.guan_bi_name), "关闭脚本冲突");
+            assert_eq!(
+                comfy_bundle_spec(spec.bundle_id).map(|s| s.port),
+                Some(spec.port)
+            );
+            assert_eq!(spec.bundle.sha256.len(), 64);
+            assert!(!spec.bundle.bytes.is_empty());
+        }
+        assert_eq!(COMFY_BUNDLES.len(), 3);
+        assert!(comfy_bundle_spec("h3-replica-bundle").is_none());
     }
 
     #[test]

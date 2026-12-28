@@ -825,7 +825,12 @@ pub struct ComfyUISchema;
 
 impl ModelTemplateSchema for ComfyUISchema {
     fn model_names(&self) -> &'static [&'static str] {
-        &["minimax-h3", "sdxl-base"]
+        &[
+            "minimax-h3",
+            "sdxl-base",
+            "z-image-turbo",
+            "qwen-image-edit-2511",
+        ]
     }
 
     fn parse(&self, raw: &RawTemplate) -> MnResult<ModelDeploySpec> {
@@ -934,7 +939,7 @@ pub struct AudioServiceSchema;
 
 impl ModelTemplateSchema for AudioServiceSchema {
     fn model_names(&self) -> &'static [&'static str] {
-        &["whisper-large-v3-turbo", "kokoro-82m"]
+        &["whisper-large-v3-turbo", "kokoro-82m", "cosyvoice3-0.5b"]
     }
 
     fn parse(&self, raw: &RawTemplate) -> MnResult<ModelDeploySpec> {

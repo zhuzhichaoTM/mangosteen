@@ -36,6 +36,12 @@ pub struct GenerationRequest {
     /// 尾帧（FL2VA）。
     #[serde(default)]
     pub last_frame: Option<String>,
+    /// 局部重绘掩码（data URL / URL / 后端已上传的文件名）。
+    #[serde(default)]
+    pub mask: Option<String>,
+    /// 编辑模式（`inpaint` / `edit`），供 provider 选择工作流。
+    #[serde(default)]
+    pub edit_mode: Option<String>,
     #[serde(default = "default_width")]
     pub width: u32,
     #[serde(default = "default_height")]
@@ -45,8 +51,9 @@ pub struct GenerationRequest {
     pub duration_seconds: f32,
     #[serde(default)]
     pub seed: u64,
-    #[serde(default = "default_steps")]
-    pub steps: u32,
+    /// 显式采样步数；缺省时保留工作流作者配方（如 Z-Image-Turbo 的 9 步）。
+    #[serde(default)]
+    pub steps: Option<u32>,
     /// 是否为 1080P 两阶段生成（后端不支持则忽略）。
     #[serde(default)]
     pub upscale_to_1080p: bool,
@@ -67,9 +74,6 @@ fn default_height() -> u32 {
 fn default_duration() -> f32 {
     5.0
 }
-fn default_steps() -> u32 {
-    30
-}
 fn default_size() -> String {
     "1024x1024".to_string()
 }
@@ -88,11 +92,13 @@ impl GenerationRequest {
             negative_prompt: negative,
             first_frame: None,
             last_frame: None,
+            mask: None,
+            edit_mode: None,
             width: 0,
             height: 0,
             duration_seconds: 0.0,
             seed,
-            steps,
+            steps: Some(steps),
             upscale_to_1080p: false,
             size,
             workflow: None,
