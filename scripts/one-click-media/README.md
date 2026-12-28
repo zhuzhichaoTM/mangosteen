@@ -1,8 +1,9 @@
 # 一键复刻脚本（图像生成/编辑 + 音频与语音，共两批 6 个模型）
 
-> 分支：`img_auto`。本目录保存「一键复刻包」的可读源脚本；构建产物经 `build-bundles.sh`
-> 生成到 `crates/engine/assets/`，由 `mangosteen-engine` 编译期 `include_bytes!` 内嵌并固化 SHA256。
-> 第 1 批：`sdxl-base` / `whisper-large-v3-turbo` / `kokoro-82m`（已合干 `main`）；
+> 分支：`main`（第 1、2 批均已合干）。本目录保存「一键复刻包」的可读源脚本；构建产物经
+> `build-bundles.sh` 生成到 `crates/engine/assets/`，由 `mangosteen-engine` 编译期
+> `include_bytes!` 内嵌并固化 SHA256。
+> 第 1 批：`sdxl-base` / `whisper-large-v3-turbo` / `kokoro-82m`；
 > 第 2 批：`z-image-turbo` / `qwen-image-edit-2511` / `cosyvoice3-0.5b`。
 
 ## 目录结构
@@ -52,7 +53,7 @@ bash scripts/one-click-media/build-bundles.sh
 - 权重探测 `/model` 共享卷：公开卷建逐文件只读软链（不软链只读目录本身）；root-only 私有卷（如 `/model/Sinapisai` 700）经平台提权通道本地拷贝到 `{workdir}/audio-models/{port}/active`，不写 `/model`、不联网下载；`.done` 标记写 `{workdir}`；
 - 本地隧道端口由编排层按**活跃部署 `local_port` 全局唯一**分配（11435+N，并避开本机已监听端口），历史端口对仅在未被其它活跃部署占用时才复用；
 - 启停脚本只按本 bundle 的目录、端口与 pid 精确清理，保留 H3 与平台 8888/8889；
-- 所有合成响应附 `X-AIGC-Generated: 1`（《人工智能生成合成内容标识办法》显式标识）；
+- 所有生成与合成响应附 `X-AIGC-Generated: 1`（《人工智能生成合成内容标识办法》显式标识）；
 - 验收：`--accept` 走真实出 PNG / 转写 / 合成，校验文件格式与 AI 生成标识头。
 
 ## 部署命令（一键）
@@ -72,6 +73,23 @@ mangosteen deploy cosyvoice3-0.5b --gpu-model RTX4090 --watch
   `libtorchcodec_core*.so`，与镜像自带 FFmpeg 4 的符号不兼容。`cosyvoice3_server.py` 在导入
   `AutoModel` 前仅替换 CosyVoice 的 `load_wav` 为 `soundfile.read` + `torchaudio.transforms.Resample`，
   并在依赖阶段卸载 `torchcodec`，不改动共享卷或基础镜像。
+
+## 六模型统一能力测试
+
+`test_media_capabilities.py`（仅标准库）一次覆盖两批全部 6 个媒体模型的网关协议：
+
+```bash
+python3 scripts/one-click-media/test_media_capabilities.py \
+  --base http://127.0.0.1:11516/v1 \
+  --api-key-file "$HOME/Library/Application Support/mangosteen/gateway.key" \
+  --save-dir /tmp/mangosteen-media-samples
+```
+
+- 图像三模型：提交 `/v1/images/generations`、轮询 `/v1/images/{id}/content`，校验 PNG 签名、IHDR 尺寸与 `X-AIGC-Generated: 1`；
+- `qwen-image-edit-2511` 传 `--image-file <png>` 时自动启用中文指令改图（`first_frame` + `edit_mode=edit`）；
+- `kokoro-82m` / `cosyvoice3-0.5b`：校验 `/v1/audio/speech` 的 WAV 头、时长、非静音 RMS 与 AIGC 标识；
+- `whisper-large-v3-turbo`：上传 `--audio-file` 或自动生成的 1s 静音 WAV 到 `/v1/audio/transcriptions`，校验 JSON `text` 字段；
+- `--model <id>` 可重复指定，只测关注的模型；`--timeout` 控制单任务超时。
 
 ## CosyVoice3-0.5B 能力测试
 

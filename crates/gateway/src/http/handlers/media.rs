@@ -81,7 +81,7 @@ impl GatewayServer {
         let mut headers = Vec::new();
         // 《人工智能生成合成内容标识办法》：合成音频强制附加显式标识头。
         if endpoint == AudioEndpoint::Speech {
-            headers.push(("X-AIGC-Generated".to_string(), "1".to_string()));
+            headers.extend(Self::aigc_headers());
         }
         Response {
             status,
@@ -89,6 +89,11 @@ impl GatewayServer {
             body,
             headers,
         }
+    }
+
+    /// 生成合成内容的显式标识头（图像/视频/音频统一收口，不绑定任何后端）。
+    fn aigc_headers() -> Vec<(String, String)> {
+        vec![("X-AIGC-Generated".to_string(), "1".to_string())]
     }
 
     /// 通用提交路径：解析请求 → 选 provider → 解析后端 → 提交 → 登记 job。
@@ -167,6 +172,7 @@ impl GatewayServer {
                 "model": target.model_id,
             }),
         )
+        .with_headers(Self::aigc_headers())
     }
 
     /// `GET /v1/videos/{id}`：查询任务状态（按 job_id 精确还原 provider / 后端）。
@@ -266,7 +272,8 @@ impl GatewayServer {
                 content_type: asset.content_type,
                 body: bytes,
                 headers: Vec::new(),
-            },
+            }
+            .with_headers(Self::aigc_headers()),
             Ok((status, _)) => Response::json(
                 502,
                 &json!({"error": format!("provider `{}` 下载返回 {status}", job.provider_id)}),

@@ -30,6 +30,12 @@ impl Response {
         }
     }
 
+    /// 附加额外响应头（如生成合成内容显式标识）。
+    pub fn with_headers(mut self, extra: Vec<(String, String)>) -> Self {
+        self.headers.extend(extra);
+        self
+    }
+
     /// 纯文本。
     pub fn text(status: u16, body: impl Into<String>) -> Self {
         Self {

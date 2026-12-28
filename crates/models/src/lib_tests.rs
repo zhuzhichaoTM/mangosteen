@@ -1143,3 +1143,51 @@ fn qwen3_0_6b_smoke_enforce_eager_skips_cuda_graph_capture() {
         spec.extra_args
     );
 }
+
+/// 第 1、2 批 6 个媒体模型注册门禁：模型清单、schema 分派、
+/// 独占端口与共享卷镜像声明必须全部齐备且互不冲突。
+#[test]
+fn batch_one_and_two_media_templates_are_registered_and_isolated() {
+    let cases: &[(&str, &str, &str, &str)] = &[
+        ("sdxl-base", "comfyui", "--comfyui-port", "8189"),
+        ("z-image-turbo", "comfyui", "--comfyui-port", "8190"),
+        ("qwen-image-edit-2511", "comfyui", "--comfyui-port", "8191"),
+        ("kokoro-82m", "audio-service", "--audio-port", "8001"),
+        (
+            "whisper-large-v3-turbo",
+            "audio-service",
+            "--audio-port",
+            "8002",
+        ),
+        ("cosyvoice3-0.5b", "audio-service", "--audio-port", "8003"),
+    ];
+    let names = supported_models();
+    let mut ports = std::collections::HashSet::new();
+    for (model, engine, port_flag, port) in cases {
+        assert!(names.contains(model), "{model} 未出现在内置模型清单");
+        if *engine == "comfyui" {
+            assert!(ComfyUISchema.model_names().contains(model));
+        } else {
+            assert!(AudioServiceSchema.model_names().contains(model));
+        }
+        let text = builtin_default_template(model).expect("内置默认模板存在");
+        let spec = resolve(model, text).unwrap_or_else(|e| panic!("{model} 解析失败：{e}"));
+        assert_eq!(
+            spec.engine.as_deref(),
+            Some(*engine),
+            "{model} 引擎分派错误"
+        );
+        assert!(
+            spec.extra_args
+                .windows(2)
+                .any(|w| w[0] == *port_flag && w[1] == *port),
+            "{model} 未透传独占端口 {port}：{:?}",
+            spec.extra_args
+        );
+        assert!(ports.insert(*port), "媒体模型远端端口冲突：{port}");
+        assert!(
+            text.contains("image_id: compshareImage-1t1vuerl80np"),
+            "{model} 未绑定共享卷零下载镜像"
+        );
+    }
+}

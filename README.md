@@ -156,7 +156,7 @@ Apache-2.0
 | `qwen4-35b-a3b-fp8` | vLLM | 131072 | RTX 4090-48G（¥3.270–3.610/h） | ✅ 已验证；FP8 KV / indexer、工具调用 |
 | `minimax-h3` | ComfyUI | 4096（占位） | RTX 4090-48G（¥3.270–3.610/h）、RTX 4090 24G（¥2.030–2.250/h）、RTX 3090 24G（¥1.130/h） | ✅ 已验证；7 条作者工作流、音视频生成（豁免 64K 红线） |
 
-> 其他可选规格：RTX 5090 32G（¥3.960–4.550/h，未验证）。显存不足 64K 门槛的卡在选卡阶段直接排除（含历史测试卡 RTX 2080 11G）；vLLM 0.31.0 在引擎级排除 V100 / V100S / P40 / P100 / K80（CC ≤ 7.0，无对应内核）。9 个内置模型中 6 个命中只读卷 `/model` 实现零下载。完整规格、模板契约与排障记录见 [`docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md`](docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md)，权重清单见 [`docs/MODEL-FILES-MANIFEST.md`](docs/MODEL-FILES-MANIFEST.md)。
+> 其他可选规格：RTX 5090 32G（¥3.960–4.550/h，未验证）。显存不足 64K 门槛的卡在选卡阶段直接排除（含历史测试卡 RTX 2080 11G）；vLLM 0.31.0 在引擎级排除 V100 / V100S / P40 / P100 / K80（CC ≤ 7.0，无对应内核）。15 个内置模型（8 个对话 LLM + 6 个图像/音频模型 + 1 个视频模型）中 12 个命中只读卷 `/model` 实现零下载。完整规格、模板契约与排障记录见 [`docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md`](docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md)，权重清单见 [`docs/MODEL-FILES-MANIFEST.md`](docs/MODEL-FILES-MANIFEST.md)。
 
 ## 图像生成/编辑与音频与语音一键复刻
 
@@ -175,6 +175,15 @@ Apache-2.0
 网关统一收口 OpenAI 风格媒体接口：`/v1/images/generations`、`GET /v1/images/{id}/content`、
 `/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations`；
 请求头 `x-model` 或 body `model` 均可指定模型，本地隧道端口按活跃部署全局唯一分配，
-所有语音合成响应附 `X-AIGC-Generated: 1` 显式标识。复刻源脚本与隔离细节见
-[`scripts/one-click-media/README.md`](scripts/one-click-media/README.md)，
+所有生成与合成响应统一附 `X-AIGC-Generated: 1` 显式标识（《人工智能生成合成内容标识办法》）。
+统一能力测试（覆盖 6 个模型，仅标准库）：
+
+```bash
+python3 scripts/one-click-media/test_media_capabilities.py \
+  --base http://127.0.0.1:11516/v1 \
+  --api-key-file "$HOME/Library/Application Support/mangosteen/gateway.key" \
+  --save-dir /tmp/mangosteen-media-samples
+```
+
+复刻源脚本与隔离细节见 [`scripts/one-click-media/README.md`](scripts/one-click-media/README.md)，
 方案与场景分析见 [`docs/IMAGE-AND-AUDIO-EXPANSION-PLAN.md`](docs/IMAGE-AND-AUDIO-EXPANSION-PLAN.md)。
