@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# Mangosteen 一键安装脚本 —— macOS / Linux / Git Bash / WSL
+#
+# 用法：
+#   curl -fsSL https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
+#
+# 可选环境变量：
+#   MANGOSTEEN_VERSION=v0.2.0      指定 Release 版本（默认 latest）
+#   MANGOSTEEN_INSTALL_DIR=/path   指定安装目录（默认 $HOME/.local/bin）
+#   MANGOSTEEN_NO_INIT=1           跳过 config init
+#   MANGOSTEEN_NO_DOCTOR=1         跳过 doctor 自检
+#   MANGOSTEEN_API_BASE=...        自定义 GitHub API 地址（用于镜像/代理）
+
+set -euo pipefail
+
+REPO="zhuzhichaoTM/mangosteen"
+API_BASE="${MANGOSTEEN_API_BASE:-https://api.github.com}"
+RELEASE_BASE="${MANGOSTEEN_RELEASE_BASE:-https://github.com/${REPO}/releases/download}"
+FALLBACK_TAG="v0.2.0"
+VERSION="${MANGOSTEEN_VERSION:-latest}"
+INSTALL_DIR="${MANGOSTEEN_INSTALL_DIR:-$HOME/.local/bin}"
+TMP_DIR=""
+
+info()  { printf '\033[36m→\033[0m %s\n' "$*"; }
+ok()    { printf '\033[32m✓\033[0m %s\n' "$*"; }
+warn()  { printf '\033[33m⚠\033[0m %s\n' "$*"; }
+fail()  { printf '\033[31m✗\033[0m %s\n' "$*" >&2; exit 1; }
+
+for tool in curl tar; do
+  command -v "$tool" >/dev/null 2>&1 || fail "缺少必需命令：${tool}"
+done
+
+# ---------- 1. 探测操作系统与架构 ----------
+detect_platform() {
+  local sys arch
+  sys=$(uname -s)
+  arch=$(uname -m)
+  case "$sys" in
+    Darwin*)               OS="macos" ;;
+    Linux*)                OS="linux" ;;
+    MINGW*|MSYS*|CYGWIN*)  OS="windows" ;;
+    *)                     fail "不支持的操作系统：${sys}（支持 macOS / Linux / Windows）" ;;
+  esac
+  case "$arch" in
+    x86_64|amd64)  ARCH="x86_64" ;;
+    arm64|aarch64) ARCH="aarch64" ;;
+    *)             fail "不支持的 CPU 架构：${arch}" ;;
+  esac
+  if [ "$OS" = "windows" ] && [ "$ARCH" != "x86_64" ]; then
+    fail "Windows 目前仅提供 x86_64 版本，当前架构：${ARCH}"
+  fi
+  if [ "$OS" = "windows" ]; then
+    BIN_NAME="mangosteen.exe"
+    ARCHIVE_EXT="zip"
+    if ! command -v unzip >/dev/null 2>&1 && ! command -v powershell.exe >/dev/null 2>&1; then
+      fail "解压 Windows 包需要 unzip 或 powershell.exe"
+    fi
+  else
+    BIN_NAME="mangosteen"
+    ARCHIVE_EXT="tar.gz"
+  fi
+  ASSET="mangosteen-${OS}-${ARCH}.${ARCHIVE_EXT}"
+}
+
+# ---------- 2. 解析 Release 版本 ----------
+resolve_tag() {
+  if [ "$VERSION" != "latest" ]; then
+    TAG="$VERSION"
+    case "$TAG" in v*) ;; *) TAG="v${TAG}" ;; esac
+    return 0
+  fi
+  local api_json
+  api_json=$(curl -fsSL --connect-timeout 15 --retry 2 \
+    "${API_BASE}/repos/${REPO}/releases/latest" 2>/dev/null || true)
+  TAG=$(printf '%s' "$api_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1 || true)
+  if [ -z "$TAG" ]; then
+    warn "无法从 GitHub API 获取最新版本（可能限流或网络受限），使用内置版本 ${FALLBACK_TAG}"
+    TAG="$FALLBACK_TAG"
+  fi
+}
+
+# ---------- 3. 下载并校验 ----------
+verify_sha256() {
+  local file="$1" expected="$2" actual=""
+  if command -v shasum >/dev/null 2>&1; then
+    actual=$(shasum -a 256 "$file" | awk '{print $1}')
+  elif command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$file" | awk '{print $1}')
+  else
+    warn "未找到 shasum / sha256sum，跳过 SHA-256 校验"
+    return 0
+  fi
+  [ "$actual" = "$expected" ] || fail "SHA-256 校验失败：期望 ${expected}，实际 ${actual}"
+}
+
+download_and_extract() {
+  local url="${RELEASE_BASE}/${TAG}/${ASSET}"
+  local sum_url="${url}.sha256"
+  local tmp="$1"
+
+  info "下载 ${TAG} / ${ASSET} ..."
+  curl -fL --http1.1 --connect-timeout 20 --retry 3 --retry-delay 2 -o "${tmp}/${ASSET}" "$url" \
+    || fail "下载失败：${url}"
+
+  if curl -fsSL --http1.1 --connect-timeout 15 --retry 2 -o "${tmp}/${ASSET}.sha256" "$sum_url" 2>/dev/null; then
+    local expected
+    expected=$(awk '{print $1}' "${tmp}/${ASSET}.sha256" | head -1 | tr '[:upper:]' '[:lower:]')
+    if [ -n "$expected" ]; then
+      verify_sha256 "${tmp}/${ASSET}" "$expected"
+      ok "SHA-256 校验通过"
+    fi
+  else
+    warn "未获取到 .sha256（${sum_url}），跳过完整性校验"
+  fi
+
+  mkdir -p "${tmp}/extract"
+  if [ "$ARCHIVE_EXT" = "zip" ]; then
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -qo "${tmp}/${ASSET}" -d "${tmp}/extract"
+    else
+      powershell.exe -NoProfile -Command \
+        "Expand-Archive -Force -LiteralPath '${tmp}/${ASSET}' -DestinationPath '${tmp}/extract'"
+    fi
+  else
+    tar -xzf "${tmp}/${ASSET}" -C "${tmp}/extract"
+  fi
+
+  local extracted="${tmp}/extract/mangosteen-${OS}-${ARCH}/${BIN_NAME}"
+  [ -f "$extracted" ] || fail "归档中找不到 ${BIN_NAME}"
+  mkdir -p "$INSTALL_DIR"
+  cp "$extracted" "${INSTALL_DIR}/${BIN_NAME}"
+  chmod 755 "${INSTALL_DIR}/${BIN_NAME}"
+  ok "已安装到 ${INSTALL_DIR}/${BIN_NAME}"
+}
+
+# ---------- 4. PATH 持久化 ----------
+path_line_for() {
+  local dir="$1" shell_base="${2:-}"
+  case "$shell_base" in
+    *fish*) printf 'fish_add_path "%s"' "$dir" ;;
+    *)      printf 'export PATH="%s:$PATH"' "$dir" ;;
+  esac
+}
+
+ensure_path() {
+  case ":${PATH}:" in
+    *":${INSTALL_DIR}:"*) ok "PATH 已包含 ${INSTALL_DIR}" ;;
+    *) export PATH="${INSTALL_DIR}:${PATH}" ;;
+  esac
+
+  local shell_base profile candidates=()
+  shell_base=$(basename "${SHELL:-/bin/sh}")
+  case "$shell_base" in
+    zsh)
+      candidates=("$HOME/.zshrc" "$HOME/.profile")
+      ;;
+    bash)
+      candidates=("$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile")
+      ;;
+    fish)
+      candidates=("$HOME/.config/fish/config.fish")
+      ;;
+    *)
+      candidates=("$HOME/.profile")
+      ;;
+  esac
+
+  local line written=0
+  line=$(path_line_for "$INSTALL_DIR" "$shell_base")
+  for profile in "${candidates[@]}"; do
+    if [ -f "$profile" ]; then
+      if grep -Fq "$INSTALL_DIR" "$profile" 2>/dev/null; then
+        continue
+      fi
+      printf '\n# Added by Mangosteen installer\n%s\n' "$line" >> "$profile"
+      written=1
+      ok "已写入 PATH 配置：${profile}"
+    fi
+  done
+  if [ "$written" -eq 0 ] && [ ! -f "$HOME/.profile" ] && [ "$shell_base" != "fish" ]; then
+    printf '\n# Added by Mangosteen installer\n%s\n' "$line" >> "$HOME/.profile"
+    ok "已写入 PATH 配置：${HOME}/.profile"
+  fi
+  if [ "$written" -eq 0 ] && [ "$shell_base" = "fish" ] && [ ! -f "$HOME/.config/fish/config.fish" ]; then
+    mkdir -p "$HOME/.config/fish"
+    printf '\n# Added by Mangosteen installer\n%s\n' "$line" >> "$HOME/.config/fish/config.fish"
+    ok "已写入 PATH 配置：${HOME}/.config/fish/config.fish"
+  fi
+}
+
+# ---------- 5. 初始化 ----------
+initialize() {
+  local bin="${INSTALL_DIR}/${BIN_NAME}"
+  info "验证安装：$("$bin" --version)"
+  if [ -z "${MANGOSTEEN_NO_INIT:-}" ]; then
+    local out rc=0
+    out=$("$bin" config init 2>&1) || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      printf '%s\n' "$out"
+      ok "配置模板已生成"
+    elif printf '%s' "$out" | grep -q '配置文件已存在'; then
+      ok "检测到已有配置，保留不覆盖"
+    else
+      warn "config init 未成功：$out"
+    fi
+  fi
+  if [ -z "${MANGOSTEEN_NO_DOCTOR:-}" ]; then
+    info "环境自检（mangosteen doctor）："
+    "$bin" doctor || true
+  fi
+}
+
+print_next_steps() {
+  echo
+  ok "Mangosteen 安装完成！"
+  echo
+  echo "  接下来："
+  echo "    1. 配置云服务商凭证："
+  echo "       mangosteen cloud key <厂商> --secret <密钥> --public-key <公钥>"
+  echo "       或编辑配置文件：mangosteen config path"
+  echo "    2. 环境自检：mangosteen doctor"
+  echo "    3. 一键部署模型：mangosteen deploy <模型名> --context 8192"
+  echo
+  case "$OS" in
+    macos)  echo "  可选：本地推理引擎 brew install llama.cpp" ;;
+    linux)  echo "  可选：本地推理引擎见 https://github.com/ggml-org/llama.cpp" ;;
+    windows) echo "  可选：本地推理引擎见 https://github.com/ggml-org/llama.cpp/releases" ;;
+  esac
+  if [ ":${PATH}:" != *":${INSTALL_DIR}:"* ]; then
+    echo "  提示：当前终端请执行  export PATH=\"${INSTALL_DIR}:\$PATH\"  或重新打开终端"
+  fi
+  echo "  文档：https://github.com/${REPO}#readme"
+  echo
+}
+
+main() {
+  echo "=========================================="
+  echo "  Mangosteen 一键安装"
+  echo "=========================================="
+  detect_platform
+  resolve_tag
+  info "目标平台：${OS} / ${ARCH} · 版本：${TAG}"
+  TMP_DIR=$(mktemp -d)
+  trap 'if [ -n "${TMP_DIR:-}" ]; then rm -rf "$TMP_DIR"; fi' EXIT
+  download_and_extract "$TMP_DIR"
+  ensure_path
+  initialize
+  print_next_steps
+}
+
+main "$@"

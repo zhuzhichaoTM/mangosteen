@@ -26,7 +26,23 @@ $ mangosteen deploy qwen2.5-7b --context 8192
 
 ### 1. 安装
 
-从 Release 下载对应平台压缩包解压，把 `mangosteen` 放到 `PATH` 即可。三个平台都支持：
+**一键安装（自动识别操作系统与 CPU 架构，下载、校验 SHA-256、配置 PATH 并初始化）**：
+
+macOS / Linux / WSL / Git Bash：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
+```
+
+Windows PowerShell：
+
+```powershell
+irm https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.ps1 | iex
+```
+
+默认安装到 `~/.local/bin`（Windows 为 `%LOCALAPPDATA%\Mangosteen\bin`），可用 `MANGOSTEEN_INSTALL_DIR` 指定目录、`MANGOSTEEN_VERSION=v0.2.0` 固定版本。脚本会自动执行 `mangosteen config init`（已有配置时保留不覆盖）与 `mangosteen doctor`。
+
+也可以手动从 Release 下载对应平台压缩包解压，把 `mangosteen` 放到 `PATH`：
 
 | 平台 | 归档名 |
 |------|--------|
