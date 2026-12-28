@@ -7,7 +7,7 @@
 ## 特性
 
 - **自动选点**：按价格 / 延迟 / 可用性 / 硬件四维打分挑选 GPU 规格，支持 `--explain` 查看打分明细；当前内置优云智算（compshare），其它厂商可通过配置 profile 接入
-- **多引擎多模型**：内置 llama.cpp、Strata、vLLM、ComfyUI 四类引擎插件与 9 个模型模板；对话模型默认 ≥ 64K 上下文，支持 Agent 工具调用与 WorkBuddy / Claude Code 接入
+- **多引擎多模型**：内置 llama.cpp、Strata、vLLM、ComfyUI、audio-service 五类引擎插件与 15 个模型模板（8 个对话 LLM + 3 个图像 + 3 个音频 + 1 个视频）；对话模型默认 ≥ 64K 上下文，支持 Agent 工具调用与 WorkBuddy / Claude Code 接入
 - **零下载复用**：自动探测云主机只读共享卷 `/model`，命中权重即直接加载，无需重复下载
 - **本地优先 + 云端补位**：本地跑得动就用本地，跑不动再按需租卡，按量计费、关机不收费
 - **开箱即用**：内置单文件 Web 控制台（`mangosteen ui`）与 CLI / TUI；前端内嵌于二进制，离线可用
@@ -142,7 +142,7 @@ Apache-2.0
 
 ## 附录：已支持模型验证列表
 
-内置 9 个模型模板（编译期自动发现），除 `minimax-h3` 豁免外对话模型均满足 ≥ 64K 上下文。显卡报价为优云智算（compshare）参考时价，实时价格以 `mangosteen cloud cheapest` 为准。
+内置 15 个模型模板（编译期自动发现），除 `minimax-h3` 与 6 个图像/音频媒体模型豁免外，8 个对话模型均满足 ≥ 64K 上下文。显卡报价为优云智算（compshare）参考时价，实时价格以 `mangosteen cloud cheapest` 为准。
 
 | 模型 ID | 引擎 | 上下文 | 已验证显卡（参考时价） | 验证状态与真机测试记录 |
 |---|---|---|---|---|

@@ -11,11 +11,13 @@
 //!   钩子（Strata qwen4 建只读软链与完成标记），随后短路下载阶段；
 //! * 未命中则原样回落框架下载链路，零行为变化。
 //!
-//! 按 2026-12-27 模型库归档（732 仓库 / 31.85 TiB），9 个内置模型中
-//! 6 个精确命中 `/model`：`qwen3-0.6b-vllm-smoke`、`qwen3.8-27b`、
-//! `qwen3.8-27b-uncensored`、`qwen4-35b-a3b`、`qwen4-35b-a3b-fp8`、
-//! `minimax-h3`（引擎自管 bundle 已零下载）；其余 3 个 GGUF 仓库未入库，
-//! 自动回落下载。
+//! 按 2026-12-27 模型库归档（732 仓库 / 31.85 TiB）与第 1/2 批一键复刻，
+//! 15 个内置模型中 12 个精确命中 `/model` 或引擎自管 bundle 实现零下载：
+//! `qwen3-0.6b-vllm-smoke`、`qwen3.8-27b`、`qwen3.8-27b-uncensored`、
+//! `qwen4-35b-a3b`、`qwen4-35b-a3b-fp8`、`minimax-h3`，以及
+//! `sdxl-base`、`z-image-turbo`、`qwen-image-edit-2511`、
+//! `kokoro-82m`、`whisper-large-v3-turbo`、`cosyvoice3-0.5b`；
+//! 其余 3 个 GGUF 仓库未入库，自动回落下载。
 
 use super::*;
 use crate::progress::{stage_done, stage_enter, DeployStage};
@@ -157,8 +159,8 @@ pub(crate) fn try_reuse_shared_model_volume(
 mod tests {
     use super::*;
 
-    /// 候选推导覆盖 9 个内置模板中的 6 个可获取模型；未入库 3 个仍产生候选但
-    /// 探测会因目录不存在而回落下载（此测试验证 URL → 仓库路径无偏差）。
+    /// 候选推导覆盖对话模板中的 `/model` 可获取模型；未入库 3 个 GGUF 仓库
+    /// 仍产生候选但探测会因目录不存在而回落下载（此测试验证 URL → 仓库路径无偏差）。
     #[test]
     fn builtin_templates_candidate_repositories() {
         let cases = [
