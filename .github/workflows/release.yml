@@ -211,19 +211,13 @@ jobs:
 
             ### 一键安装（推荐）
 
-            macOS / Linux / WSL / Git Bash：
+            macOS / Linux / Windows（Git Bash 或 WSL）：
 
             ```bash
             curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@${{ github.ref_name }}/install.sh | bash
             ```
 
-            Windows PowerShell：
-
-            ```powershell
-            irm https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@${{ github.ref_name }}/install.ps1 | iex
-            ```
-
-            脚本自动识别系统架构、自动探测并回退 Release 下载源、下载并校验 SHA-256、安装到 PATH、执行 `config init`、自动刷新 UI 网关与 `doctor`。
+            Windows 请先安装 Git Bash 或 WSL，再在其中执行上面的命令。脚本自动识别系统架构、自动探测并回退 Release 下载源、下载并校验 SHA-256、安装到 PATH、执行 `config init`、自动刷新 UI 网关与 `doctor`。
 
             ### 手动安装
 
