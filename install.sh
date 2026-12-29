@@ -304,11 +304,14 @@ print_next_steps() {
   ok "Mangosteen 安装完成！"
   echo
   echo "  接下来："
-  echo "    1. 配置云服务商凭证："
-  echo "       mangosteen cloud key <厂商> --secret <密钥> --public-key <公钥>"
+  echo "    1. 注册并登录优云智算（compshare）："
+  echo "       https://passport.compshare.cn/register?referral_code=D7ulbLWjdVHCJ0gNwdFxoa"
+  echo "       在「访问管理 / API 密钥」创建 AccessKey ID（公钥）与 AccessKey Secret（私钥）"
+  echo "    2. 配置云服务商凭证："
+  echo "       mangosteen cloud key compshare --secret <密钥> --public-key <公钥>"
   echo "       或编辑配置文件：mangosteen config path"
-  echo "    2. 环境自检：mangosteen doctor"
-  echo "    3. 一键部署模型：mangosteen deploy <模型名> --context 8192"
+  echo "    3. 环境自检：mangosteen doctor"
+  echo "    4. 一键部署模型：mangosteen deploy <模型名> --context 8192"
   echo
   case "$OS" in
     macos)  echo "  可选：本地推理引擎 brew install llama.cpp" ;;
