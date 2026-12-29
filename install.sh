@@ -15,6 +15,7 @@
 #   MANGOSTEEN_API_BASE=...        自定义 GitHub API 地址（用于镜像/代理）
 #   MANGOSTEEN_RELEASE_BASE=...    指定 Release 下载镜像（默认自动探测官方源与 gh-proxy 回退）
 #   MANGOSTEEN_NO_LINK=1           跳过向已在 PATH 中的系统目录创建软链接
+#   MANGOSTEEN_NO_PROGRESS=1       关闭下载进度条（非 TTY 环境自动静默）
 
 set -euo pipefail
 
@@ -116,30 +117,60 @@ verify_sha256() {
   return 0
 }
 
+format_size() {
+  awk -v b="${1:-0}" 'BEGIN {
+    if (b + 0 >= 1048576)      printf "%.1f MB", b / 1048576
+    else if (b + 0 >= 1024)    printf "%.1f KB", b / 1024
+    else                       printf "%d B", b
+  }'
+}
+
+# 进度条走 stderr，统计走 stdout；非 TTY / 显式关闭时静默，避免日志刷屏
+curl_download() {
+  local url="$1" out="$2" opts=(-fL --http1.1 --connect-timeout 15 --max-time 300 --retry 1 --retry-delay 1)
+  if [ -t 2 ] && [ -z "${MANGOSTEEN_NO_PROGRESS:-}" ]; then
+    opts+=(-# --show-error)
+  else
+    opts+=(-sS)
+  fi
+  curl "${opts[@]}" -w '%{time_total}' -o "$out" "$url"
+}
+
 download_and_extract() {
-  local tmp="$1" base url sum_url expected="" ok_base=""
+  local tmp="$1" base url sum_url expected="" ok_base="" idx=0 total
+  total=$(release_bases | grep -c . || true)
   info "下载 ${TAG} / ${ASSET} ..."
   while IFS= read -r base; do
     [ -n "$base" ] || continue
+    idx=$((idx + 1))
     url="${base}/${TAG}/${ASSET}"
     sum_url="${url}.sha256"
-    local code
+    local head_file="${tmp}/head-${idx}.txt" code size_hint="" stats elapsed bytes avg_speed host
+    host=$(printf '%s' "$base" | sed -E 's#^https?://([^/]+)/.*#\1#')
+    : > "$head_file"
     # GitHub Release 资产正常会 302 到 release-assets.githubusercontent.com；
     # 某些网络只拦目标存储域名，HEAD 跟随失败但 GET 换镜像可成功，因此 3xx 不预先拒绝。
-    code=$(curl -sSLI -o /dev/null -w '%{http_code}' --connect-timeout 8 --max-time 20 "$url" 2>/dev/null || true)
+    code=$(curl -sSLI -D "$head_file" -o /dev/null -w '%{http_code}' --connect-timeout 8 --max-time 20 "$url" 2>/dev/null || true)
     case "$code" in
       200|302|303|307|308|405) ;;
-      *) warn "下载源不可达（HTTP ${code:-000}），尝试下一个：${base}"; continue ;;
+      *) warn "下载源不可达（HTTP ${code:-000}）：${host}"; continue ;;
     esac
-    if curl -fL --http1.1 --connect-timeout 15 --max-time 300 --retry 1 --retry-delay 1 -o "${tmp}/${ASSET}" "$url" 2>/dev/null; then
+    size_hint=$(awk 'tolower($1)=="content-length:" && ($2+0)>0 {v=$2} END {if (v+0>0) printf " · %.1f MB", v/1048576}' "$head_file")
+    info "[${idx}/${total}] 下载源 ${host}${size_hint}"
+    if stats=$(curl_download "$url" "${tmp}/${ASSET}"); then
+      elapsed=$(printf '%s' "$stats" | awk '{print $1}')
+      bytes=$(wc -c < "${tmp}/${ASSET}" | tr -d '[:space:]')
+      avg_speed=$(awk -v b="${bytes:-0}" -v t="${elapsed:-0}" 'BEGIN { print (t+0>0) ? b/t : 0 }')
+      ok "下载完成：$(format_size "$bytes") · $(format_size "$avg_speed")/s · $(printf '%.1fs' "${elapsed:-0}")"
       expected=""
       if curl -fsSL --http1.1 --connect-timeout 15 --retry 1 -o "${tmp}/${ASSET}.sha256" "$sum_url" 2>/dev/null; then
         expected=$(awk '{print $1}' "${tmp}/${ASSET}.sha256" | head -1 | tr '[:upper:]' '[:lower:]')
       fi
       if printf '%s' "$expected" | grep -Eq '^[0-9a-f]{64}$'; then
+        info "校验 SHA-256 ..."
         if verify_sha256 "${tmp}/${ASSET}" "$expected"; then
           ok_base="$base"
-          ok "SHA-256 校验通过（${base}）"
+          ok "SHA-256 校验通过（${host}）"
           break
         fi
         warn "资产校验未通过，尝试下一个下载源"
@@ -149,7 +180,7 @@ download_and_extract() {
       warn "未获取到有效 .sha256（${sum_url}），跳过完整性校验"
       break
     fi
-    warn "下载失败，尝试下一个源：${base}"
+    warn "下载失败，尝试下一个源：${host}"
   done < <(release_bases)
   [ -n "$ok_base" ] || fail "所有 Release 下载源均失败，可设置 MANGOSTEEN_RELEASE_BASE 指定镜像，例如：MANGOSTEEN_RELEASE_BASE=https://gh.catmak.name/https://github.com/${REPO}/releases/download"
 

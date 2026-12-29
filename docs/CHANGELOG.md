@@ -15,7 +15,7 @@
 - 所有生成与合成响应及内容下载统一附 `X-AIGC-Generated: 1`，符合《人工智能生成合成内容标识办法》。
 - WebUI 部署页模型下拉改由 `/api/model-templates` 的 `supported` 动态驱动，不再硬编码模型列表；`mangosteen models list`、`/api/model-templates`、`/api/settings` 口径统一为 15 模型 / 5 引擎。
 - CosyVoice3 bundle 内置 TorchCodec 兼容补丁，修复 `torchaudio.load` 在 FFmpeg 4 环境下的导入失败；新增 `scripts/one-click-media/test_media_capabilities.py` 统一能力测试（覆盖 6 个模型，仅标准库）。
-- `install.sh` 下载兜底优化：不再把 GitHub 资产正常 302 重定向误判为不可达，HEAD 超时放宽至 20s、GET 限时 300s，默认镜像列表新增 `gh.catmak.name`；国内网络也可显式设置 `MANGOSTEEN_RELEASE_BASE` 指定镜像。安装完成提示新增优云智算（compshare）注册登录链接与 API 密钥配置指引。
+- `install.sh` 下载兜底与体验优化：不再把 GitHub 资产正常 302 重定向误判为不可达，HEAD 超时放宽至 20s、GET 限时 300s，默认镜像列表新增 `gh.catmak.name`；国内网络也可显式设置 `MANGOSTEEN_RELEASE_BASE` 指定镜像。下载阶段新增实时进度条、候选源序号、文件大小与平均速率提示（非 TTY 自动静默，可用 `MANGOSTEEN_NO_PROGRESS=1` 关闭），并显示 SHA-256 校验状态。安装完成提示新增优云智算（compshare）注册登录链接与 API 密钥配置指引，部署示例简化为 `mangosteen deploy <模型名>`。
 - 第 3 批模型落地草案已撤销，本次不包含第 3 批 bundle。
 
 **发布产物**：`.github/workflows/release.yml` 全量构建 5 平台（macOS aarch64/x86_64、Linux x86_64/aarch64、Windows x86_64），每包附 SHA-256 校验和与 `INSTALL.txt`；一键安装脚本见 [`install.sh`](../install.sh)。

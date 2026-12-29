@@ -30,7 +30,7 @@ curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.2/install
     MANGOSTEEN_RELEASE_BASE=https://gh.catmak.name/https://github.com/zhuzhichaoTM/mangosteen/releases/download bash
 ```
 
-可用环境变量：`MANGOSTEEN_VERSION=v0.2.2` 指定版本，`MANGOSTEEN_RELEASE_BASE=<镜像前缀>` 自定义 Release 下载源（拼接规则为 `${BASE}/${TAG}/${ASSET}`），`MANGOSTEEN_INSTALL_DIR` 指定安装目录。
+下载时显示实时进度条、候选源序号、文件大小与平均速率（非 TTY 或日志重定向时自动静默）。可用环境变量：`MANGOSTEEN_VERSION=v0.2.2` 指定版本，`MANGOSTEEN_RELEASE_BASE=<镜像前缀>` 自定义 Release 下载源（拼接规则为 `${BASE}/${TAG}/${ASSET}`），`MANGOSTEEN_INSTALL_DIR` 指定安装目录，`MANGOSTEEN_NO_PROGRESS=1` 关闭下载进度条。
 
 Windows 用户请先安装 [Git Bash](https://git-scm.com/downloads) 或 [WSL](https://learn.microsoft.com/windows/wsl/install)，再在其中执行。脚本自动识别平台与架构、校验 SHA-256、配置 PATH、刷新 UI 网关并运行 `mangosteen doctor`。也可从 [Releases](https://github.com/zhuzhichaoTM/mangosteen/releases) 手动下载对应平台压缩包。
 
