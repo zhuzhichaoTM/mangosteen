@@ -245,7 +245,7 @@ jobs:
             mangosteen config init
             mangosteen doctor
             mangosteen models add ./model.gguf
-            mangosteen deploy <模型名> --context 8192
+            mangosteen deploy <模型名>
             ```
 
             详见 README.md 与 docs/DESIGN.md。

@@ -311,7 +311,7 @@ print_next_steps() {
   echo "       mangosteen cloud key compshare --secret <密钥> --public-key <公钥>"
   echo "       或编辑配置文件：mangosteen config path"
   echo "    3. 环境自检：mangosteen doctor"
-  echo "    4. 一键部署模型：mangosteen deploy <模型名> --context 8192"
+  echo "    4. 一键部署模型：mangosteen deploy <模型名>"
   echo
   case "$OS" in
     macos)  echo "  可选：本地推理引擎 brew install llama.cpp" ;;
