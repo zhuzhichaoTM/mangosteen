@@ -20,6 +20,14 @@ macOS / Linux / Windows（Git Bash 或 WSL）统一一条命令（当前基线 `
 curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.2/install.sh | bash
 ```
 
+若 GitHub Release 资产下载超时或被拦截（国内网络常见），指定加速镜像：
+
+```bash
+curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen/main/install.sh \
+  | MANGOSTEEN_VERSION=v0.2.2 \
+    MANGOSTEEN_RELEASE_BASE=https://gh.catmak.name/https://github.com/zhuzhichaoTM/mangosteen/releases/download bash
+```
+
 Windows 用户请先安装 [Git Bash](https://git-scm.com/downloads) 或 [WSL](https://learn.microsoft.com/windows/wsl/install)，再在其中执行。脚本自动识别平台与架构、校验 SHA-256、配置 PATH、刷新 UI 网关并运行 `mangosteen doctor`。也可从 [Releases](https://github.com/zhuzhichaoTM/mangosteen/releases) 手动下载对应平台压缩包。
 
 ## 快速开始

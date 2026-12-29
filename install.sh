@@ -95,6 +95,7 @@ release_bases() {
   fi
   printf '%s\n' \
     "https://github.com/${REPO}/releases/download" \
+    "https://gh.catmak.name/https://github.com/${REPO}/releases/download" \
     "https://gh-proxy.com/https://github.com/${REPO}/releases/download"
 }
 
@@ -123,12 +124,14 @@ download_and_extract() {
     url="${base}/${TAG}/${ASSET}"
     sum_url="${url}.sha256"
     local code
-    code=$(curl -sSLI -o /dev/null -w '%{http_code}' --connect-timeout 6 --max-time 12 "$url" 2>/dev/null || true)
+    # GitHub Release 资产正常会 302 到 release-assets.githubusercontent.com；
+    # 某些网络只拦目标存储域名，HEAD 跟随失败但 GET 换镜像可成功，因此 3xx 不预先拒绝。
+    code=$(curl -sSLI -o /dev/null -w '%{http_code}' --connect-timeout 8 --max-time 20 "$url" 2>/dev/null || true)
     case "$code" in
-      200|405) ;;
+      200|302|303|307|308|405) ;;
       *) warn "下载源不可达（HTTP ${code:-000}），尝试下一个：${base}"; continue ;;
     esac
-    if curl -fL --http1.1 --connect-timeout 15 --retry 1 --retry-delay 1 -o "${tmp}/${ASSET}" "$url" 2>/dev/null; then
+    if curl -fL --http1.1 --connect-timeout 15 --max-time 300 --retry 1 --retry-delay 1 -o "${tmp}/${ASSET}" "$url" 2>/dev/null; then
       expected=""
       if curl -fsSL --http1.1 --connect-timeout 15 --retry 1 -o "${tmp}/${ASSET}.sha256" "$sum_url" 2>/dev/null; then
         expected=$(awk '{print $1}' "${tmp}/${ASSET}.sha256" | head -1 | tr '[:upper:]' '[:lower:]')
@@ -148,7 +151,7 @@ download_and_extract() {
     fi
     warn "下载失败，尝试下一个源：${base}"
   done < <(release_bases)
-  [ -n "$ok_base" ] || fail "所有 Release 下载源均失败，可设置 MANGOSTEEN_RELEASE_BASE 指定镜像"
+  [ -n "$ok_base" ] || fail "所有 Release 下载源均失败，可设置 MANGOSTEEN_RELEASE_BASE 指定镜像，例如：MANGOSTEEN_RELEASE_BASE=https://gh.catmak.name/https://github.com/${REPO}/releases/download"
 
   mkdir -p "${tmp}/extract"
   if [ "$ARCHIVE_EXT" = "zip" ]; then
