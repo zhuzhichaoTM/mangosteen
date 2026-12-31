@@ -1,5 +1,19 @@
 # Mangosteen 更新日志
 
+## v0.2.3（2026-12-31）—— 显存校准、安全脱敏与部署可观测性基线
+
+**基线提交**：`main` 代码更新后重新编译发布；`Cargo.toml` workspace 版本升至 `0.2.3`，发布标签 `v0.2.5`，`install.sh` 与 README 安装基线同步。
+
+**核心变化**
+
+- **KV 显存实测校准**：新增模板字段 `kv_cache_factor` 与 `requirement_with_kv_factor` / `gpu_vram_requirement_with_kv_factor`，`qwen3.8-27b-uncensored` 声明 `0.28`，避免稀疏/混合注意力模型被「全层标准 GQA」公式高估 KV 而将 24G 卡误判放不下；部署结果同时展示实际生效上下文、KV 精度与显存明细，并打印「网关 → 本地隧道 → 远端引擎」端口链路。
+- **密钥与节点信息脱敏**：`mangosteen status` 部署表彻底移除 API Key 列（不回显原文也不显示掩码占位符）；新增 `redact_bearer` / `redact_text` / `mask_api_key`，网络错误统一逐行脱敏 IP、SSH 端点与 Bearer Token，回环地址 `127.x.x.x` 保留便于本地排障。
+- **部署效率与稳定性**：Unix 下启用 SSH ControlMaster 复用（无空格临时路径，规避 macOS `sun_path` 长度限制）；`llama-server` 探测与下载脚本补 `LD_LIBRARY_PATH` 与幂等守卫，避免每次部署重复下载解压 600MB 预编译包；新增 `StageOrderGuard` 阶段顺序闸门拦截乱序事件，`DeployPerfTrace::resume` 合并分段 trace 的全程耗时汇总。
+- **日志降噪**：成功落盘细节仅在 `MANGOSTEEN_DEBUG` 下输出，WebUI 登录页的密钥提示改为 `mangosteen config path`。
+- **发布与安装**：`v0.2.3` / `v0.2.4` 已修复 Release 下载源优先级、低速熔断与代理 URL 改写清洗；本版随代码一起提供 5 平台发布件与更新后的 `@v0.2.5` 一键安装脚本。
+
+---
+
 ## v0.2.2（2026-12-28）—— 图像与音频一键复刻基线
 
 **基线提交**：以 `main` 上第 1/2 批媒体模型全部合入后的快照重新打标（不再沿用 `v0.2.0` / `v0.2.1` 指向的 `21977c5`）；`Cargo.toml` workspace 版本升至 `0.2.2`，`install.sh` 安装命令与回退标签同步到 `v0.2.2`。

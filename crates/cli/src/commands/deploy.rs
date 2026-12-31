@@ -827,7 +827,49 @@ fn effective_context_len(plan: &mangosteen_core::plan::DeploymentPlan) -> u32 {
     plan.assessment.context_len
 }
 
-/// 打印降级轨迹与云端计费提醒；空白轨迹不应渲染成「发生算力降级：」。
+/// 云端部署展示实际生效的 KV 精度（来自模板/档位），而非本地评估横幅的默认值。
+fn effective_kv_label(plan: &mangosteen_core::plan::DeploymentPlan) -> String {
+    match plan.cloud.as_ref() {
+        Some(c) if c.engine.kv_cache_type_k == c.engine.kv_cache_type_v => {
+            c.engine.kv_cache_type_k.as_cli_value().to_string()
+        }
+        Some(c) => format!(
+            "K={} / V={}",
+            c.engine.kv_cache_type_k.as_cli_value(),
+            c.engine.kv_cache_type_v.as_cli_value()
+        ),
+        None => plan.assessment.kv_cache.as_cli_value().to_string(),
+    }
+}
+
+/// 云端部署展示按最终生效上下文与 KV 精度计算的显存需求（权重 + KV），
+/// 而不是本地评估口径（8192 上下文 + 默认 f16 KV + CPU/RAM 缓冲）。
+fn effective_resource_label(plan: &mangosteen_core::plan::DeploymentPlan) -> String {
+    if let Some(c) = plan.cloud.as_ref() {
+        if c.engine.context_size > 0 {
+            let req = mangosteen_core::estimate::requirement_with_kv_factor(
+                &plan.model,
+                c.engine.context_size,
+                c.engine.kv_cache_type_k,
+                c.engine.batch_size,
+                mangosteen_models::kv_cache_factor_for_model(&plan.model.name),
+            );
+            return format!(
+                "显存约 {}（权重 {} + KV {}）",
+                mangosteen_platform::fs::human_bytes(req.vram_bytes()),
+                mangosteen_platform::fs::human_bytes(req.weights_bytes),
+                mangosteen_platform::fs::human_bytes(req.kv_cache_bytes),
+            );
+        }
+    }
+    plan.assessment.requirement.describe()
+}
+
+/// 打印算力落位/降级轨迹与云端计费提醒。
+///
+/// 纯云端产品下 `fallback_trail` 只回填了云厂商名（如 `compshare`），
+/// 它表示「落位到哪家云」而非「算力降级」，不应渲染成告警；
+/// 只有轨迹中确实含 `local:` 等降级原因时才输出降级警告。
 fn print_fallback_and_billing_notice(plan: &mangosteen_core::plan::DeploymentPlan) {
     let trail: Vec<&str> = plan
         .fallback_trail
@@ -843,12 +885,29 @@ fn print_fallback_and_billing_notice(plan: &mangosteen_core::plan::DeploymentPla
         return;
     }
     println!();
-    if !trail.is_empty() {
+    let has_degrade_reason = trail.iter().any(|s| s.starts_with("local:"));
+    if has_degrade_reason {
         output::print_warning(&format!("发生算力降级：{}", trail.join(" → ")));
+    } else if is_cloud {
+        let provider = trail.first().copied().unwrap_or("云端");
+        output::print_info(&format!(
+            "算力落位：云端 {provider}（本地推理已交由 Ollama 承担）"
+        ));
     }
-    output::print_info(
-        "云上实例正在计费，用完请执行 `mangosteen stop <部署ID>` 或 `mangosteen stop --all`",
-    );
+    output::print_info(&format!(
+        "云上实例正在计费，用完请执行 `mangosteen stop {} --yes` 或 `mangosteen stop --all --yes`",
+        plan.id
+    ));
+}
+
+/// 解释网关入口 / 本地隧道 / 远端引擎三层端口关系，避免用户误以为端口配错。
+fn print_port_chain(plan: &mangosteen_core::plan::DeploymentPlan, gateway_port: u16) {
+    if let Some(c) = plan.cloud.as_ref() {
+        output::print_info(&format!(
+            "端口链路：网关 {gateway_port} → 本地隧道 {} → 远端引擎 {}",
+            c.local_port, c.engine_port
+        ));
+    }
 }
 
 /// 打印完整的部署结果（从台账记录）。
@@ -880,23 +939,21 @@ fn print_deploy_result_full(
         ("算力来源".into(), plan.origin.label()),
         ("落位形态".into(), placement_label),
         ("上下文".into(), effective_context_len(plan).to_string()),
-        (
-            "KV 精度".into(),
-            plan.assessment.kv_cache.as_cli_value().to_string(),
-        ),
+        ("KV 精度".into(), effective_kv_label(plan)),
         ("量化".into(), plan.assessment.quant.to_string()),
         ("后端端口".into(), port),
         (
             "OpenAI 入口".into(),
             format!("http://127.0.0.1:{}/v1", gw.config().gateway.port),
         ),
-        ("资源占用".into(), plan.assessment.requirement.describe()),
+        ("资源占用".into(), effective_resource_label(plan)),
     ]);
 
     if let Some(url) = comfyui_local_access_url(plan) {
         output::print_info(&format!("ComfyUI 本地访问：{url}"));
     }
 
+    print_port_chain(plan, gw.config().gateway.port);
     print_fallback_and_billing_notice(plan);
 }
 
@@ -928,17 +985,14 @@ fn print_deploy_result(
         ("算力来源".into(), plan.origin.label()),
         ("落位形态".into(), placement_label),
         ("上下文".into(), effective_context_len(plan).to_string()),
-        (
-            "KV 精度".into(),
-            plan.assessment.kv_cache.as_cli_value().to_string(),
-        ),
+        ("KV 精度".into(), effective_kv_label(plan)),
         ("量化".into(), plan.assessment.quant.to_string()),
         ("后端端口".into(), port),
         (
             "OpenAI 入口".into(),
             format!("http://127.0.0.1:{}/v1", gw.config().gateway.port),
         ),
-        ("资源占用".into(), plan.assessment.requirement.describe()),
+        ("资源占用".into(), effective_resource_label(plan)),
     ]);
 
     // 降级轨迹：非空时必须显眼展示（用户需要知道为什么没用本地）
@@ -946,6 +1000,7 @@ fn print_deploy_result(
         output::print_info(&format!("ComfyUI 本地访问：{url}"));
     }
 
+    print_port_chain(plan, gw.config().gateway.port);
     print_fallback_and_billing_notice(plan);
 }
 

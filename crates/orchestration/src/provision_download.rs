@@ -528,6 +528,18 @@ impl Orchestrator {
         {
             return Err(stage_fail(sink, DeployStage::Configuring, e.to_string()));
         }
+        // 严格按 STEPS：Configuring 先 Done，再上报 Installing（引擎安装）。
+        stage_done(
+            sink,
+            DeployStage::Configuring,
+            format!(
+                "节点配置完成：{}",
+                redact_node(&device.ssh.host, device.ssh.port)
+            ),
+        );
+        // sshd 加固不在此处执行（2026-11-18 用户裁决）：调整到「模型部署
+        // 成功后」统一加固——下载/启动/健康检查期间 root 通道保持可用
+        // （失败修复、依赖补装可能需要），部署成功才是真正的加固时机。
         // Installing：引擎二进制已就绪（install_engine 内已完成下载 + test -x）
         stage_enter(
             sink,
@@ -545,18 +557,7 @@ impl Orchestrator {
                 cloud_plan.engine.engine.display_name()
             ),
         );
-        // sshd 加固不在此处执行（2026-11-18 用户裁决）：调整到「模型部署
-        // 成功后」统一加固——下载/启动/健康检查期间 root 通道保持可用
-        // （失败修复、依赖补装可能需要），部署成功才是真正的加固时机。
         // 节点配置完成后才开始模型下载。
-        stage_done(
-            sink,
-            DeployStage::Configuring,
-            format!(
-                "节点配置完成：{}",
-                redact_node(&device.ssh.host, device.ssh.port)
-            ),
-        );
         // Downloading 的 enter 由 download_all_node_models 统一发出（此处不再重复 Running）。
         // 预下载模式（全引擎统一）：mangosteen 负责下载 GGUF 到 models/，
         // Strata 启动时复用已下载的文件（文件已存在则秒过）。
@@ -657,6 +658,12 @@ impl Orchestrator {
         // 端口对已在 prepare_inner 统一分配（local_port + engine_port 绑定），
         // 此处直接使用 cloud_plan 中的值，不再重新分配。
         let local_port = cloud_plan.local_port;
+        // 严格按 STEPS：Selecting 必须在 Starting / Configuring 之前 Done。
+        stage_done(
+            sink,
+            DeployStage::Selecting,
+            "节点选择完成：已确定候选规格与云侧部署目标".to_string(),
+        );
         // Starting：创建/启动云侧节点，确保节点可用、访问可达
         stage_enter(
             sink,
@@ -708,16 +715,8 @@ impl Orchestrator {
             .clone()
             .unwrap_or_else(|| "未知 IP".to_string());
         let node_ssh_port = instance.network.ssh_port.unwrap_or(22);
-        // provider 已等待实例进入 Running；先把正式 IP 告知 UI，再进行节点配置。
-        stage_done(
-            sink,
-            DeployStage::Selecting,
-            format!(
-                "GPU 节点实例已创建并运行：{} · 实例 {}",
-                redact_node(&node_ip, node_ssh_port),
-                instance.id
-            ),
-        );
+        // provider 已等待实例进入 Running；Selecting 已在 Starting 之前 Done，
+        // 此处只进入 Configuring（先选节点、后配置节点）。
         stage_enter(
             sink,
             DeployStage::Configuring,
@@ -833,6 +832,20 @@ impl Orchestrator {
         {
             return Err(stage_fail(sink, DeployStage::Configuring, e.to_string()));
         }
+        // 严格按 STEPS：Configuring 先 Done，再上报 Installing（引擎安装）。
+        perf.leave("节点配置完成");
+        stage_done(
+            sink,
+            DeployStage::Configuring,
+            format!(
+                "节点配置完成：依赖已验证，{} 引擎可执行程序已确认：{}",
+                engine_name,
+                redact_node(&node_ip, node_ssh_port)
+            ),
+        );
+        // sshd 加固不在此处执行（2026-11-18 用户裁决）：调整到「模型部署
+        // 成功后」统一加固——与 deploy_instance 路径一致，下载/启动/健康
+        // 检查期间 root 通道保持可用。
         // Installing：引擎二进制已就绪（install_engine 内已完成下载 + test -x）
         stage_enter(
             sink,
@@ -844,19 +857,6 @@ impl Orchestrator {
             DeployStage::Installing,
             format!(
                 "引擎 {} 安装确认完成：{}",
-                engine_name,
-                redact_node(&node_ip, node_ssh_port)
-            ),
-        );
-        // sshd 加固不在此处执行（2026-11-18 用户裁决）：调整到「模型部署
-        // 成功后」统一加固——与 deploy_instance 路径一致，下载/启动/健康
-        // 检查期间 root 通道保持可用。
-        perf.leave("节点配置完成");
-        stage_done(
-            sink,
-            DeployStage::Configuring,
-            format!(
-                "节点配置完成：依赖已验证，{} 引擎可执行程序已确认：{}",
                 engine_name,
                 redact_node(&node_ip, node_ssh_port)
             ),
@@ -881,7 +881,7 @@ impl Orchestrator {
             return Err(stage_fail(sink, DeployStage::Downloading, e.to_string()));
         }
         perf.leave("模型下载完成");
-        perf.finish(true);
+        perf.finish_segment(true);
         crate::perf::wall_marker("下载阶段结束，进入 gpu-profile / commit");
 
         // .enc 路径回写（2026-11-19 V100S 部署失败根因）：加密后主模型
@@ -940,18 +940,25 @@ impl Orchestrator {
                         } else {
                             plan.assessment.context_len
                         };
-                        let default_vram = self.assessor.gpu_vram_requirement(
+                        let kv_factor = mangosteen_models::kv_cache_factor(&text);
+                        let default_vram = self.assessor.gpu_vram_requirement_with_kv_factor(
                             &plan.model,
                             effective_ctx,
                             crate::template_plan::parse_kv_cache(&default_spec.cache_k),
                             default_spec.batch,
+                            kv_factor,
                         );
+                        let calibrate_note = if kv_factor < 1.0 {
+                            format!("（KV 实测校准 ×{kv_factor:.2}）")
+                        } else {
+                            String::new()
+                        };
                         let fits =
                             mangosteen_models::default_config_fits_vram(default_vram, vram_bytes);
                         if fits {
                             // 档位能支撑默认配置 → 保留默认（不应用档位覆盖）。
                             eprintln!(
-                                "[gpu-profile] 模型 {model_name} 保留默认配置：显存需求 {} ≤ 可用 {}（{}）",
+                                "[gpu-profile] 模型 {model_name} 保留默认配置：显存需求 {} ≤ 可用 {}（{}）{calibrate_note}",
                                 mangosteen_platform::fs::human_bytes(default_vram),
                                 mangosteen_platform::fs::human_bytes(vram_bytes),
                                 gpu_model,

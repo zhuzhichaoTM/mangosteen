@@ -93,6 +93,9 @@ impl Orchestrator {
     ) -> MnResult<DeploymentPlan> {
         use crate::progress::DeployStage;
 
+        // 新部署开始，重置阶段顺序闸门（按线程隔离，避免同线程连续部署串扰）。
+        crate::progress::reset_stage_order();
+
         // 部署记录永久保留，不可删除（用户裁决：台账记录用于审查）。
         // 不再调用 prune_inactive()。
         let evaluated = self.evaluate(req)?;

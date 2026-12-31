@@ -391,7 +391,28 @@ pub fn requirement(
     kv_cache: KvCacheType,
     batch_size: u32,
 ) -> ResourceRequirement {
-    let kv_bytes = (spec.kv_bytes(context_len) as f64 * kv_cache.size_factor() as f64) as u64;
+    requirement_with_kv_factor(spec, context_len, kv_cache, batch_size, 1.0)
+}
+
+/// 带 KV 实测校准系数的资源需求计算。
+///
+/// 通用「全层标准 GQA」公式会高估稀疏/混合注意力模型的 KV 占用；
+/// 模板声明 `kv_cache_factor`（如 Qwen3.8-27B 的 0.28）后按真机实测缩放 KV，
+/// 避免 24G 卡被误判为放不下而错误降档。`kv_factor` 超出 `(0, 1]` 时回落 1.0。
+pub fn requirement_with_kv_factor(
+    spec: &ModelSpec,
+    context_len: u32,
+    kv_cache: KvCacheType,
+    batch_size: u32,
+    kv_factor: f64,
+) -> ResourceRequirement {
+    let factor = if kv_factor.is_finite() && kv_factor > 0.0 && kv_factor <= 1.0 {
+        kv_factor
+    } else {
+        1.0
+    };
+    let kv_bytes =
+        (spec.kv_bytes(context_len) as f64 * kv_cache.size_factor() as f64 * factor) as u64;
     ResourceRequirement {
         weights_bytes: weights_bytes(spec),
         kv_cache_bytes: kv_bytes,
@@ -719,7 +740,18 @@ pub fn gpu_vram_requirement(
     kv_cache: KvCacheType,
     batch_size: u32,
 ) -> u64 {
-    requirement(spec, context_len, kv_cache, batch_size).vram_bytes()
+    gpu_vram_requirement_with_kv_factor(spec, context_len, kv_cache, batch_size, 1.0)
+}
+
+/// 带 KV 实测校准系数的显存需求（权重 + KV）。
+pub fn gpu_vram_requirement_with_kv_factor(
+    spec: &ModelSpec,
+    context_len: u32,
+    kv_cache: KvCacheType,
+    batch_size: u32,
+    kv_factor: f64,
+) -> u64 {
+    requirement_with_kv_factor(spec, context_len, kv_cache, batch_size, kv_factor).vram_bytes()
 }
 
 #[cfg(test)]
@@ -1088,6 +1120,24 @@ mod tests {
     }
 
     /// 显存口径 = 权重 + KV，与 requirement().vram_bytes() 一致。
+    #[test]
+    fn kv_factor_calibrates_and_clamps() {
+        let s = qwen_32b_q4();
+        let raw = gpu_vram_requirement(&s, 65536, KvCacheType::Q8_0, 2048);
+        let calibrated =
+            gpu_vram_requirement_with_kv_factor(&s, 65536, KvCacheType::Q8_0, 2048, 0.28);
+        assert!(calibrated < raw);
+        // 越界系数回落 1.0（等价于未校准）
+        assert_eq!(
+            gpu_vram_requirement_with_kv_factor(&s, 65536, KvCacheType::Q8_0, 2048, 1.5),
+            raw
+        );
+        assert_eq!(
+            gpu_vram_requirement_with_kv_factor(&s, 65536, KvCacheType::Q8_0, 2048, 0.0),
+            raw
+        );
+    }
+
     #[test]
     fn gpu_vram_requirement_is_weights_plus_kv() {
         let s = qwen_7b_q4();

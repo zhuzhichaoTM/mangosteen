@@ -143,6 +143,28 @@ pub fn is_truthy(v: &str) -> bool {
     )
 }
 
+/// 从模板正文读取 KV 实测校准系数 `kv_cache_factor`（`0 < f <= 1`），缺省 1.0。
+///
+/// 通用「全层标准 GQA」公式对稀疏/混合注意力模型会高估 KV 占用，
+/// 模板可用该字段声明真机实测缩放系数，供显存估算与 GPU 档位判定使用。
+pub fn kv_cache_factor(text: &str) -> f64 {
+    parse_raw(text)
+        .ok()
+        .and_then(|raw| {
+            raw.get("kv_cache_factor")
+                .and_then(|s| s.trim().parse::<f64>().ok())
+        })
+        .filter(|f| f.is_finite() && *f > 0.0 && *f <= 1.0)
+        .unwrap_or(1.0)
+}
+
+/// 按内置模型名取 KV 实测校准系数（无内置模板时返回 1.0）。
+pub fn kv_cache_factor_for_model(model: &str) -> f64 {
+    builtin_default_template(model)
+        .map(kv_cache_factor)
+        .unwrap_or(1.0)
+}
+
 /// 解析模板正文为原始结构。
 ///
 /// 语法子集：

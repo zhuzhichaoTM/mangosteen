@@ -43,7 +43,7 @@ const LOGIN_HTML: &str = r#"<!DOCTYPE html>
   <button type="submit">登 录</button>
 </form>
 <div id="err"></div>
-<div class="hint">API Key 查看：<code>mangosteen status</code> 或配置文件 gateway.key</div>
+<div class="hint">API Key 保存在配置文件 gateway.key（权限 600）：<code>mangosteen config path</code></div>
 <script>
 // 一键登录（2026-11-20 普通用户友好）：URL 带 ?token=xxx 时自动写入
 // localStorage 并直接刷新进控制台（CLI `ui start` 打印的链接即此格式），

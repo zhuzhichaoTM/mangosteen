@@ -74,6 +74,40 @@ impl SshTarget {
         Ok(())
     }
 
+    /// SSH ControlMaster 复用套接字路径（Unix only）。
+    ///
+    /// 按 `host:port:user` 生成稳定短哈希，避免不同目标互相串连；
+    /// Unix domain socket 路径超过 100 字节时放弃复用（防超长路径失败）。
+    ///
+    /// 不能放在 `config_dir` 下：macOS 上是 `~/Library/Application Support/...`，
+    /// 含空格会让 OpenSSH 解析 `-o ControlPath=...` 时报
+    /// `keyword controlpath extra arguments at end of line`。改放用户私有临时目录
+    /// （macOS 的 `$TMPDIR` 天然按用户隔离），并满足两项约束：
+    /// 1. 路径不能含空白；
+    /// 2. macOS `sun_path` 上限 104 字节，且 ssh 创建 listener 时会在路径后
+    ///    追加 `.XXXXXXXXXXXXXXXX`（17 字节），因此基础路径必须留出后缀余量。
+    #[cfg(unix)]
+    fn control_path(&self) -> Option<PathBuf> {
+        let base = std::env::temp_dir();
+        if base.to_string_lossy().chars().any(char::is_whitespace) {
+            return None;
+        }
+        let mut hash: u64 = 0xcbf29ce484222325;
+        let key = format!(
+            "{}:{}:{}:{}",
+            std::env::var("HOME").unwrap_or_default(),
+            self.host,
+            self.port,
+            self.user
+        );
+        for b in key.bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let path = base.join(format!("m-{hash:016x}.sock"));
+        ((path.as_os_str().len() + 18) <= 103).then_some(path)
+    }
+
     /// 生成一个临时 askpass 脚本，返回它连同密码 sidecar。
     ///
     /// 实际形态由平台层决定（`crate::ssh`）：macOS/Linux 是
@@ -188,6 +222,21 @@ impl SshTarget {
             a.push("KbdInteractiveAuthentication=yes".to_string());
             a.push("-o".to_string());
             a.push("PubkeyAuthentication=no".to_string());
+        }
+        // SSH 连接复用：厂商 SSH 入口建连常需 4~11s，一次部署内十余条短命令
+        // 若逐条新建连接会白耗 40~50s。仅对密钥认证目标启用（密码认证依赖
+        // askpass 脚本生命周期，不复用）；ControlPersist=60s 让短命 CLI 进程
+        // 间也能复用，超时自动退出，避免实例重建/指纹轮换后长期持有旧连接。
+        #[cfg(unix)]
+        if self.identity_file.is_some() {
+            if let Some(path) = self.control_path() {
+                a.push("-o".to_string());
+                a.push("ControlMaster=auto".to_string());
+                a.push("-o".to_string());
+                a.push(format!("ControlPath={}", path.display()));
+                a.push("-o".to_string());
+                a.push("ControlPersist=60".to_string());
+            }
         }
         a
     }
@@ -1009,7 +1058,9 @@ fn ssh_exec_once_opts_inner(
         ap.cleanup();
     }
     let elapsed = started.elapsed().as_secs_f64();
-    if elapsed >= 2.0 {
+    // 只报真正异常的连接/命令耗时（≥5s），避免 2~4s 的常规往返刷屏；
+    // 命令文本先经 truncate_cmd 脱敏 Bearer Token，防止回显 API Key。
+    if elapsed >= 5.0 {
         eprintln!(
             "[ssh] 慢命令 {elapsed:.1}s（超时 {timeout_secs}s）：{}",
             truncate_cmd(cmd)
@@ -1071,7 +1122,7 @@ fn ssh_exec_once_opts_inner(
                         "`{}` 失败（退出码 {:?}），远端输出：\n{}",
                         truncate_cmd(cmd),
                         out.status.code(),
-                        tail.join("\n")
+                        crate::privacy::redact_text(&tail.join("\n"))
                     )
                 }
             }
@@ -1082,12 +1133,14 @@ fn ssh_exec_once_opts_inner(
             // 时先打 `--- 启动失败，关键日志 ---`，真正原因在随后的几行。
             // 只取前 3 行会恰好把结论留下、把原因丢掉；压成一行则让多行
             // 日志（参数回显、堆栈）彻底不可读。
+            // 逐行脱敏 IP / SSH 端点 / Bearer Token，避免 `root@ip: Permission denied`
+            // 等原文顺着错误回显到终端与台账。
             let tail: Vec<&str> = real.iter().rev().take(12).rev().cloned().collect();
             format!(
                 "`{}` 失败（退出码 {:?}）：\n{}",
                 truncate_cmd(cmd),
                 out.status.code(),
-                tail.join("\n")
+                crate::privacy::redact_text(&tail.join("\n"))
             )
         };
         // 判定「值不值得重试」不能只看 stderr 是否为空。
@@ -1205,7 +1258,9 @@ fn is_transient_network_reason(reason: &str) -> bool {
 ///
 /// 不用 rsync：目标机不一定装了 rsync，而 `scp` 是 OpenSSH 自带的。
 fn truncate_cmd(cmd: &str) -> String {
-    let one_line = cmd.replace('\n', " ");
+    // 先脱敏 Bearer Token 与 IPv4 再截断，避免 `[ssh] 慢命令` 回显密钥或节点 IP。
+    let one_line =
+        crate::privacy::redact_ip(&crate::privacy::redact_bearer(cmd)).replace('\n', " ");
     if one_line.chars().count() > 120 {
         format!("{}…", one_line.chars().take(120).collect::<String>())
     } else {
@@ -1277,5 +1332,39 @@ mod hostkey_pin_tests {
             "@@@@@@@ REMOTE HOST IDENTIFICATION HAS CHANGED!"
         ));
         assert!(!is_hostkey_failure("Permission denied (publickey)."));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_path_option_has_no_whitespace() {
+        let target = SshTarget {
+            host: "example.com".to_string(),
+            port: 23,
+            user: "deploy".to_string(),
+            password: None,
+            privilege_password: None,
+            identity_file: Some(PathBuf::from("/tmp/id_test")),
+        };
+        let opts = target.base_opts();
+        // ControlPath 路径含空格会让 OpenSSH 报
+        // "keyword controlpath extra arguments at end of line"。
+        let control_paths: Vec<&str> = opts
+            .iter()
+            .filter_map(|o| o.strip_prefix("ControlPath="))
+            .collect();
+        for p in &control_paths {
+            assert!(
+                !p.chars().any(char::is_whitespace),
+                "ControlPath 含空白：{p:?}"
+            );
+        }
+        assert!(opts.iter().any(|o| o == "ControlMaster=auto"));
+        assert!(opts.iter().any(|o| o == "ControlPersist=60"));
+        if let Some(path) = target.control_path() {
+            assert!(
+                path.as_os_str().len() + 18 <= 103,
+                "ControlPath 必须为 ssh 的临时 listener 后缀留出 sun_path 余量：{path:?}"
+            );
+        }
     }
 }

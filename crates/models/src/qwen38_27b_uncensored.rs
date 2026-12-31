@@ -26,8 +26,10 @@ metrics: on
 # 值：空格分隔 key=value；未列字段沿用模板顶层值。与 default 同表（融合 MTP 头不占额外显存）。
 # 真机口径（V100S，n_ctx_slot=65536，q8_0 KV）：nvidia-smi 实测 19,152 MiB ≈ 18.7 GiB；
 # 通用估算器按「全层标准 GQA」公式高估 Qwen3.8 的 KV（估 10.6 GiB、实测约 3 GiB），
-# 因此选卡门槛以实测为准，24g 档位恢复；12g 档仍由 resource_vram_bytes 排除；
+# 故以 kv_cache_factor=0.28 校准（10.6×0.28≈2.97 GiB，合计≈18.9 GiB），
+# 避免 24G 卡被高估值误判为放不下而错误降档；12g 档仍由 resource_vram_bytes 排除；
 # 32g 79872；48g+ native 满配；P40 q4_0 KV + 关 FA + batch 512。
+kv_cache_factor: 0.28
 gpu_profiles:
   default: parallel=1 batch=2048 ubatch=512 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99
   24g: parallel=1 batch=1024 ubatch=512 cache_k=q8_0 cache_v=q8_0 flash_attn=on gpu_layers=99

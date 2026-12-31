@@ -507,3 +507,62 @@ fn llama_fetch_script_curl_fallback_recovers_from_404() {
     assert!(stdout.contains("FETCH_DONE"), "脚本未正常收尾：{stdout}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn llama_probe_and_guard_skip_existing_binary() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tmpdir("llama-probe-existing");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let installed = bin.join("llama-server");
+    std::fs::write(&installed, "#!/bin/sh\necho ok\n").unwrap();
+    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(bin.join("libllama-server-impl.so"), "").unwrap();
+
+    // 假 ldd：要求 LD_LIBRARY_PATH 指向 <workdir>/bin，且报告依赖已解析。
+    let fake_bin = root.join("fakebin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let fake_ldd = fake_bin.join("ldd");
+    std::fs::write(
+        &fake_ldd,
+        format!(
+            "#!/bin/sh\n[ \"$LD_LIBRARY_PATH\" = \"{}:\" ] || exit 9\n\
+             echo 'libllama-server-impl.so => {}'\n",
+            bin.display(),
+            bin.join("libllama-server-impl.so").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_ldd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // 隔离 PATH：宿主可能自带 /usr/local/bin/llama-server，会抢先命中
+    let path = format!("{}:/bin:/usr/bin", fake_bin.display());
+
+    let workdir = root.to_str().unwrap();
+    let bin_path = installed.to_str().unwrap();
+    let probe = llama_probe_script(workdir, bin_path);
+    let out = std::process::Command::new("bash")
+        .args(["-c", &probe])
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "探测应命中已安装二进制：stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), bin_path);
+
+    // 下载脚本守卫：即便直接走到脚本，也必须立刻返回而不执行下载体
+    let guard = llama_install_guard(workdir, bin_path);
+    let script = format!("{guard} echo SHOULD_NOT_DOWNLOAD");
+    let out = std::process::Command::new("bash")
+        .args(["-c", &script])
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), bin_path);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -32,6 +32,16 @@ speculative:
 multimodal:
   mmproj: mmproj-synthetic-F16.gguf"#;
 
+#[test]
+fn kv_cache_factor_uses_template_calibration() {
+    assert!((kv_cache_factor(uncensored()) - 0.28).abs() < 1e-9);
+    assert!((kv_cache_factor_for_model("qwen3.8-27b-uncensored") - 0.28).abs() < 1e-9);
+    assert!((kv_cache_factor("template: plain\ncontext: 8192") - 1.0).abs() < 1e-9);
+    // 越界系数不生效
+    assert!((kv_cache_factor("kv_cache_factor: 2.0") - 1.0).abs() < 1e-9);
+    assert!((kv_cache_factor("kv_cache_factor: -0.1") - 1.0).abs() < 1e-9);
+}
+
 /* ---- 语法层 ---- */
 
 #[test]

@@ -408,6 +408,34 @@ impl LlamaCppEngine {
 ///
 /// 三种都不成，返回明确的错误——**不尝试在远端编译**：那要十几分钟且
 /// 依赖 cmake/nvcc 齐全，失败面太大，不如让用户配一个可用的下载地址。
+/// 生成远端 `llama-server` 就位探测脚本。
+///
+/// 关键点：预编译包把 `libllama-server-impl.so` 放在 `<workdir>/bin`，而
+/// 动态链接器默认不会搜索二进制所在目录。旧探测直接 `ldd <installed>`，
+/// 会误报 `libllama-server-impl.so => not found`，从而每次部署都重新下载
+/// 并解压 600MB 包（实测 80s）。带上 `LD_LIBRARY_PATH=<workdir>/bin` 后
+/// 已安装的二进制可正确命中，实现幂等跳过。
+fn llama_probe_script(workdir: &str, installed: &str) -> String {
+    let bin_dir = format!("{workdir}/bin");
+    format!(
+        "if command -v llama-server >/dev/null 2>&1; then command -v llama-server; \
+         elif [ -x {installed} ] && [ -f {bin_dir}/libllama-server-impl.so ] \
+         && ! LD_LIBRARY_PATH={bin_dir}:${{LD_LIBRARY_PATH:-}} ldd {installed} 2>&1 | grep -q 'not found'; \
+         then echo {installed}; fi"
+    )
+}
+
+/// 下载脚本开头的幂等守卫：环境中已有可用的 `llama-server` 时直接返回，
+/// 不触发任何下载、解压与目录清理（覆盖绕过 `ensure_llama_server` 探测的调用路径）。
+fn llama_install_guard(workdir: &str, installed: &str) -> String {
+    let bin_dir = format!("{workdir}/bin");
+    format!(
+        "if [ -x {installed} ] && [ -f {bin_dir}/libllama-server-impl.so ] \
+         && ! LD_LIBRARY_PATH={bin_dir}:${{LD_LIBRARY_PATH:-}} ldd {installed} 2>&1 | grep -q 'not found'; \
+         then echo {installed}; exit 0; fi; "
+    )
+}
+
 pub fn ensure_llama_server_from_archive(
     target: &SshTarget,
     workdir: &str,
@@ -416,15 +444,7 @@ pub fn ensure_llama_server_from_archive(
     sha256: &str,
 ) -> MnResult<String> {
     let installed = format!("{workdir}/bin/llama-server");
-    let probe = remote::ssh_exec(
-        target,
-        &format!(
-            "if command -v llama-server >/dev/null 2>&1; then command -v llama-server; \
-             elif [ -x {installed} ] && [ -f {workdir}/bin/libllama-server-impl.so ] \
-             && ! ldd {installed} 2>&1 | grep -q 'not found'; then echo {installed}; fi"
-        ),
-        60,
-    )?;
+    let probe = remote::ssh_exec(target, &llama_probe_script(workdir, &installed), 60)?;
     if !probe.trim().is_empty() {
         return Ok(probe.trim().to_string());
     }
@@ -440,16 +460,8 @@ pub fn ensure_llama_server(
 ) -> MnResult<String> {
     let installed = format!("{workdir}/bin/llama-server");
 
-    // 1 + 2：一次命令同时探测两处
-    let probe = remote::ssh_exec(
-        target,
-        &format!(
-            "if command -v llama-server >/dev/null 2>&1; then command -v llama-server; \
-             elif [ -x {installed} ] && ! ldd {installed} 2>&1 | grep -q 'not found'; \
-             then echo {installed}; fi"
-        ),
-        60,
-    )?;
+    // 1 + 2：一次命令同时探测两处（PATH 与上次安装位置）
+    let probe = remote::ssh_exec(target, &llama_probe_script(workdir, &installed), 60)?;
     let found = probe.trim();
     if !found.is_empty() {
         return Ok(found.to_string());
@@ -516,8 +528,10 @@ pub fn ensure_llama_server(
             .join(" ")
     };
     let fetch = llama_fetch_script(&q_tmp, &q_file, &q_raw, &proxy_list, sha256);
+    let guard = llama_install_guard(workdir, &installed);
     let script = format!(
-        "set -e; \
+        "{guard}\
+         set -e; \
          mkdir -p {workdir}/bin {workdir}/tmp; \
          cd {workdir}/tmp; \
          {fetch}; \

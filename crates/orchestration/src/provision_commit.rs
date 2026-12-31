@@ -72,8 +72,8 @@ impl Orchestrator {
         }
 
         let launch_config = self.cloud_launch_config(&cloud_plan)?;
-        // 性能统计：启动模型子阶段全程计时（唯一 perf 实例，避免嵌套汇总）
-        let mut perf = DeployPerfTrace::new(&id);
+        // 性能统计：续接同一部署的计时（准备阶段已有前置 trace，最终汇总合并两段）
+        let mut perf = DeployPerfTrace::resume(&id);
         perf.enter("启动模型(拉引擎+健康检查)");
         //
         // 云厂商实例在创建时已由 `SelectionConstraints.min_vram_bytes` 按规格
@@ -266,9 +266,21 @@ impl Orchestrator {
             if !already_running {
                 loop {
                     attempt_num += 1;
-                    // 调试：打印实际执行的远端探测命令
+                    // 探测摘要默认不含命令原文（curl 命令带 Bearer API Key，
+                    // 违反「密钥绝不回显原文」红线）；仅 MANGOSTEEN_DEBUG 开启时
+                    // 打印脱敏后的完整命令供排障。
                     if attempt_num == 1 {
-                        eprintln!("[ready-poll] DEBUG: executing remote probe: {}", ready_cmd);
+                        if std::env::var_os("MANGOSTEEN_DEBUG").is_some() {
+                            eprintln!(
+                                "[ready-poll] DEBUG: executing remote probe: {}",
+                                mangosteen_platform::privacy::redact_bearer(&ready_cmd)
+                            );
+                        } else {
+                            eprintln!(
+                                "[ready-poll] probing remote engine (port={engine_port}, tls={tls_on}, auth={})",
+                                if probe.needs_api_key { "bearer" } else { "none" }
+                            );
+                        }
                     }
                     if let Ok(out) = mangosteen_engine::remote::ssh_exec(&ssh, &ready_cmd, 30) {
                         eprintln!(
@@ -529,36 +541,16 @@ impl Orchestrator {
             return Err(stage_fail(sink, DeployStage::Launching, e.to_string()));
         }
         perf.leave("健康检查通过");
-        // ---- Validating：模型会话测试（隧道健康检查通过后、set Ready 前）----
-        stage_enter(sink, DeployStage::Validating, "正在进行模型会话质量评估...");
-        let validation = crate::validate::validate_model_session(
-            local_port,
-            &crate::validate::validating_model_name(&cloud_plan),
-            cloud_plan.engine.api_key.as_deref(),
-            cloud_plan.tls,
-            cloud_plan
-                .tls_cert_path
-                .as_deref()
-                .map(std::path::Path::new),
+        // 严格按 STEPS：Launching 先 Done，再 Tunneling，最后 Validating。
+        stage_done(
+            sink,
+            DeployStage::Launching,
+            format!(
+                "推理进程已就绪（{} 通过）· 节点 {}",
+                mangosteen_engine::engine_capabilities(cloud_plan.engine.engine).health_path,
+                redact_ssh(&format!("{}@{}", ssh.user, ssh.host))
+            ),
         );
-        match validation {
-            Ok(v) if v.usable => {
-                stage_done(sink, DeployStage::Validating, v.detail);
-            }
-            Ok(v) => {
-                // 会话测试未通过：不回滚，标记 warning，继续流向 Ready
-                stage_done_warn(sink, DeployStage::Validating, v.detail.clone());
-                // 将 warning 写入台账，供 deployments() 接口透出
-                if let Some(mut rec) = self.state.get(&id)? {
-                    rec.validation_warning = Some(v.detail);
-                    let _ = self.state.upsert(rec);
-                }
-            }
-            Err(e) => {
-                stage_done_warn(sink, DeployStage::Validating, format!("会话测试异常：{e}"));
-            }
-        }
-
         // sshd 加固（2026-11-18 用户裁决：root 密码与密钥的禁止时机调整到
         // 「模型部署成功后」）：部署完全成功（健康检查通过）才禁用 root——
         // 下载/启动/健康检查期间 root 通道保持可用（失败修复、依赖补装、
@@ -610,19 +602,40 @@ impl Orchestrator {
             format!("本地网关已接通远端模型：127.0.0.1:{local_port}"),
         );
 
+        // ---- Validating：模型会话测试（隧道复核通过后、set Ready 前）----
+        stage_enter(sink, DeployStage::Validating, "正在进行模型会话质量评估...");
+        let validation = crate::validate::validate_model_session(
+            local_port,
+            &crate::validate::validating_model_name(&cloud_plan),
+            cloud_plan.engine.api_key.as_deref(),
+            cloud_plan.tls,
+            cloud_plan
+                .tls_cert_path
+                .as_deref()
+                .map(std::path::Path::new),
+        );
+        match validation {
+            Ok(v) if v.usable => {
+                stage_done(sink, DeployStage::Validating, v.detail);
+            }
+            Ok(v) => {
+                // 会话测试未通过：不回滚，标记 warning，继续流向 Ready
+                stage_done_warn(sink, DeployStage::Validating, v.detail.clone());
+                // 将 warning 写入台账，供 deployments() 接口透出
+                if let Some(mut rec) = self.state.get(&id)? {
+                    rec.validation_warning = Some(v.detail);
+                    let _ = self.state.upsert(rec);
+                }
+            }
+            Err(e) => {
+                stage_done_warn(sink, DeployStage::Validating, format!("会话测试异常：{e}"));
+            }
+        }
+
         // 性能统计：启动阶段完成（含隧道复核）
         perf.finish(true);
 
         self.state.set_status(&id, DeploymentStatus::Ready, None)?;
-        stage_done(
-            sink,
-            DeployStage::Launching,
-            format!(
-                "推理进程已就绪（{} 通过）· 节点 {}",
-                mangosteen_engine::engine_capabilities(cloud_plan.engine.engine).health_path,
-                redact_ssh(&format!("{}@{}", ssh.user, ssh.host))
-            ),
-        );
         // 隧道建立完成后再落一次节点信息：此后 UI 展示的 IP／端口
         // 就是「当前真正可连的地址」，而不是 prepare 阶段的占位值。
         // 同时把 TLS 协商结果（cloud_plan.tls / tls_cert_path）一并

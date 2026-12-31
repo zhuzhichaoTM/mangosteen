@@ -742,7 +742,7 @@ pub fn harden_sshd_after_node_config(
     // .ssh_password），供 ssh_exec_with_sudo 的 su 提权使用。
     eprintln!(
         "[cloud] ✓ 实例 {} sshd 加固完成：root 密码与密钥均已禁用，仅保留 deploy 密钥认证（su 提权可用）",
-        mangosteen_core::privacy::redact_ip(ssh_host)
+        mangosteen_platform::privacy::redact_node(ssh_host, 22)
     );
     Ok(())
 }

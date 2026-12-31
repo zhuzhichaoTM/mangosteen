@@ -468,6 +468,18 @@ impl Assessor {
     ) -> u64 {
         estimate::gpu_vram_requirement(spec, context_len, kv, batch)
     }
+
+    /// 带模板 KV 实测校准系数的显存需求（权重 + KV）。
+    pub fn gpu_vram_requirement_with_kv_factor(
+        &self,
+        spec: &ModelSpec,
+        context_len: u32,
+        kv: KvCacheType,
+        batch: u32,
+        kv_factor: f64,
+    ) -> u64 {
+        estimate::gpu_vram_requirement_with_kv_factor(spec, context_len, kv, batch, kv_factor)
+    }
 }
 
 #[cfg(test)]

@@ -28,7 +28,8 @@
 //! [perf]   总计           138.7s
 //! ```
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// 进程级统一起点：CLI deploy 与网关编排库处于同一进程，但历史上存在
@@ -38,6 +39,33 @@ static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 
 fn process_start() -> Instant {
     *PROCESS_START.get_or_init(Instant::now)
+}
+
+/// 按部署 ID 汇总的进程级阶段历史：准备阶段与提交阶段由两个 trace 实例
+/// 分段承担，最终汇总必须合并两段，否则后一段会把前一段耗时误报为「未覆盖」。
+type StageHistory = HashMap<String, Vec<(String, f64)>>;
+
+static STAGE_HISTORY: OnceLock<Mutex<StageHistory>> = OnceLock::new();
+
+fn stage_history() -> &'static Mutex<StageHistory> {
+    STAGE_HISTORY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_stage(deploy_id: &str, label: &str, secs: f64) {
+    if let Ok(mut history) = stage_history().lock() {
+        history
+            .entry(deploy_id.to_string())
+            .or_default()
+            .push((label.to_string(), secs));
+    }
+}
+
+fn stages_for(deploy_id: &str) -> Vec<(String, f64)> {
+    stage_history()
+        .lock()
+        .ok()
+        .and_then(|history| history.get(deploy_id).cloned())
+        .unwrap_or_default()
 }
 
 fn elapsed_tag() -> String {
@@ -138,13 +166,25 @@ pub struct DeployPerfTrace {
 }
 
 impl DeployPerfTrace {
-    /// 创建全程计时器。
+    /// 创建全程计时器（部署准备阶段）。
     pub fn new(deploy_id: &str) -> Self {
         eprintln!(
             "[perf] {} ══ 部署开始 ({deploy_id}, epoch={}) ══",
             elapsed_tag(),
             epoch_secs()
         );
+        Self {
+            deploy_id: deploy_id.to_string(),
+            stages: Vec::new(),
+            current: None,
+            finished: false,
+        }
+    }
+
+    /// 续接同一部署的后续阶段（准备与提交分属两个 trace 实例）。
+    /// 不再重复打印「部署开始」，阶段耗时并入同一份全程汇总。
+    pub fn resume(deploy_id: &str) -> Self {
+        eprintln!("[perf] {} ══ 续接部署阶段 ({deploy_id}) ══", elapsed_tag());
         Self {
             deploy_id: deploy_id.to_string(),
             stages: Vec::new(),
@@ -176,6 +216,7 @@ impl DeployPerfTrace {
         if let Some((label, start)) = self.current.take() {
             let secs = start.elapsed().as_secs_f64();
             self.stages.push((label, secs));
+            record_stage(&self.deploy_id, label, secs);
             eprintln!(
                 "[perf] {} ✓ 阶段 {} 耗时 {:.1}s ({})",
                 elapsed_tag(),
@@ -202,6 +243,21 @@ impl DeployPerfTrace {
         );
     }
 
+    /// 前置阶段结束：结算计时但不打印完整汇总，避免与后续阶段重复出表。
+    /// 全程汇总由 `resume` 出的 trace 在 `finish` 时一次性输出。
+    pub fn finish_segment(&mut self, ok: bool) {
+        self.leave_current();
+        self.finished = true;
+        let total = process_start().elapsed().as_secs_f64();
+        eprintln!(
+            "[perf] {} {} 前置阶段完成（累计 {:.1}s，全程汇总将在部署结束时输出）({})",
+            elapsed_tag(),
+            if ok { "✓" } else { "✗" },
+            total,
+            self.deploy_id
+        );
+    }
+
     /// 部署结束（成功或失败），输出全程汇总。
     pub fn finish(&mut self, ok: bool) {
         self.leave_current();
@@ -210,10 +266,11 @@ impl DeployPerfTrace {
     }
 
     fn print_summary(&self, ok: bool) {
-        // 以进程统一起点计算墙钟总计，确保与 CLI 端到端时间一致；
-        // 未覆盖 = 墙钟 - 本 trace 已记录阶段，直接暴露计时盲区。
+        // 合并同一部署在各分段 trace 中记录的阶段，避免后段把前段耗时
+        // 误报为「未覆盖」；未覆盖 = 墙钟 - 已记录阶段，仍暴露真实计时盲区。
+        let stages = stages_for(&self.deploy_id);
         let total = process_start().elapsed().as_secs_f64();
-        let covered: f64 = self.stages.iter().map(|(_, s)| *s).sum();
+        let covered: f64 = stages.iter().map(|(_, s)| *s).sum();
         let uncovered = (total - covered).max(0.0);
         eprintln!(
             "[perf] {} ═══ 部署耗时汇总 ({}) {} ═══",
@@ -222,13 +279,12 @@ impl DeployPerfTrace {
             if ok { "成功" } else { "失败" }
         );
         // 柱状图宽度基准：最长的阶段占 40 字符
-        let max = self
-            .stages
+        let max = stages
             .iter()
             .map(|(_, s)| *s)
             .fold(uncovered, f64::max)
             .max(0.001);
-        for (label, secs) in &self.stages {
+        for (label, secs) in &stages {
             let bar_len = ((secs / max) * 40.0).round() as usize;
             let bar = "█".repeat(bar_len);
             eprintln!("[perf] {label:<10} {:>8.1}s  {bar}", secs);
@@ -287,5 +343,22 @@ mod tests {
         assert_eq!(trace.stages.len(), 2);
         assert!(trace.stages[0].1 >= 0.02);
         assert!(trace.stages[1].1 >= 0.02);
+    }
+
+    #[test]
+    fn perf_trace_merges_stages_across_instances() {
+        let id = "dep-perf-resume-test";
+        let mut first = DeployPerfTrace::new(id);
+        first.enter("前置阶段");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        first.finish_segment(true);
+        let mut second = DeployPerfTrace::resume(id);
+        second.enter("提交阶段");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        second.finish(true);
+        let stages = stages_for(id);
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0].0, "前置阶段");
+        assert_eq!(stages[1].0, "提交阶段");
     }
 }

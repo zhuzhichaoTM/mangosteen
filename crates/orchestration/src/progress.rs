@@ -38,6 +38,74 @@
 //! GGUF 文件，因此部署阶段列表不再包含“模型量化”。
 
 use mangosteen_core::MnError;
+use std::cell::RefCell;
+
+/// 阶段顺序闸门：按 [`DeployStage::STEPS`] 单调推进，拒绝阶段回退与重复 Done。
+///
+/// 背景：阶段事件分散在 provision_core / provision_download / provision_commit
+/// 多个模块上报，历史上出现「Configuring 完成后又补发 Selecting Done」以及
+/// 「Installing 先于 Configuring Done」等时序倒退，导致 UI 步骤条与终端日志
+/// 与既定工序不一致。闸门作为最后一道防线，只放行符合工序的事件。
+#[derive(Debug, Default)]
+pub struct StageOrderGuard {
+    /// 已到达的最高阶段序号（允许同阶段多次 Running 进度更新）。
+    current: Option<usize>,
+    /// 已完成阶段，Done 后不允许再次进入或重复完成。
+    done: [bool; DeployStage::STEPS.len()],
+}
+
+impl StageOrderGuard {
+    /// 判断一条阶段事件是否符合工序，符合时更新内部状态。
+    pub fn allow(&mut self, stage: DeployStage, outcome: StageOutcome) -> bool {
+        // Ready / Failed 是终态，不占步骤位。
+        let Some(idx) = DeployStage::STEPS.iter().position(|s| *s == stage) else {
+            return true;
+        };
+        if self.done[idx] {
+            return false;
+        }
+        if matches!(
+            outcome,
+            StageOutcome::Done | StageOutcome::Skipped | StageOutcome::Failed
+        ) {
+            // 终态只能关闭当前阶段，不允许跳跃完成（如跳过 Configuring 直接 Done Installing）。
+            if let Some(cur) = self.current {
+                if cur != idx {
+                    return false;
+                }
+            }
+            self.current = Some(idx);
+            self.done[idx] = true;
+            return true;
+        }
+        if let Some(cur) = self.current {
+            if idx < cur {
+                return false;
+            }
+        }
+        self.current = Some(idx);
+        true
+    }
+}
+
+thread_local! {
+    static STAGE_GUARD: RefCell<StageOrderGuard> = const {
+        RefCell::new(StageOrderGuard {
+            current: None,
+            done: [false; DeployStage::STEPS.len()],
+        })
+    };
+}
+
+/// 新一轮部署开始时重置当前线程的阶段闸门。
+pub fn reset_stage_order() {
+    STAGE_GUARD.with(|g| *g.borrow_mut() = StageOrderGuard::default());
+}
+
+fn stage_event_allowed(stage: DeployStage, outcome: StageOutcome) -> bool {
+    STAGE_GUARD.with(|g| g.borrow_mut().allow(stage, outcome))
+}
+
 /// 部署阶段。
 ///
 /// 顺序即 [`DeployStage::STEPS`] 的顺序；`Ready` / `Failed` 是终态，
@@ -222,8 +290,12 @@ pub type ProgressSink<'a> = &'a (dyn Fn(DeployStage, StageOutcome, String) + Sen
 pub fn noop_sink(_stage: DeployStage, _outcome: StageOutcome, _detail: String) {}
 
 /// 上报「进入阶段」，自动带 `[stage:<id>] enter` 关键词，并同时输出终端日志。
+/// 乱序事件（阶段回退 / 已完成阶段再次进入）会被闸门拦截，不污染 UI 与日志。
 pub fn stage_enter(sink: ProgressSink<'_>, stage: DeployStage, detail: impl Into<String>) {
     let d = detail.into();
+    if !stage_event_allowed(stage, StageOutcome::Running) {
+        return;
+    }
     sink(stage, StageOutcome::Running, d.clone());
     eprintln!("[stage:{}] enter {}", stage.id(), d);
 }
@@ -231,6 +303,9 @@ pub fn stage_enter(sink: ProgressSink<'_>, stage: DeployStage, detail: impl Into
 /// 上报「阶段完成」，自动带 `[stage:<id>] done` 关键词，并同时输出终端日志。
 pub fn stage_done(sink: ProgressSink<'_>, stage: DeployStage, detail: impl Into<String>) {
     let d = detail.into();
+    if !stage_event_allowed(stage, StageOutcome::Done) {
+        return;
+    }
     sink(stage, StageOutcome::Done, d.clone());
     eprintln!("[stage:{}] done {}", stage.id(), d);
 }
@@ -239,6 +314,9 @@ pub fn stage_done(sink: ProgressSink<'_>, stage: DeployStage, detail: impl Into<
 /// 用于 Validating 会话测试未通过但部署仍标 Ready 的场景。
 pub fn stage_done_warn(sink: ProgressSink<'_>, stage: DeployStage, detail: impl Into<String>) {
     let d = format!("warning：{}", detail.into());
+    if !stage_event_allowed(stage, StageOutcome::Done) {
+        return;
+    }
     sink(stage, StageOutcome::Done, d.clone());
     eprintln!("[stage:{}] done {}", stage.id(), d);
 }
@@ -250,8 +328,10 @@ pub fn stage_fail(
     detail: impl Into<String>,
 ) -> MnError {
     let d = detail.into();
-    sink(stage, StageOutcome::Failed, d.clone());
-    eprintln!("[stage:{}] fail {}", stage.id(), d);
+    if stage_event_allowed(stage, StageOutcome::Failed) {
+        sink(stage, StageOutcome::Failed, d.clone());
+        eprintln!("[stage:{}] fail {}", stage.id(), d);
+    }
     MnError::bad_request(format!("阶段 {} 失败：{}", stage.id(), d))
 }
 
@@ -315,6 +395,35 @@ mod tests {
             assert!(!seen.contains(&s.id()), "id 重复：{}", s.id());
             seen.push(s.id());
         }
+    }
+
+    #[test]
+    fn stage_order_guard_enforces_monotonic_progression() {
+        let mut g = StageOrderGuard::default();
+        assert!(g.allow(DeployStage::Assessing, StageOutcome::Running));
+        assert!(g.allow(DeployStage::Assessing, StageOutcome::Done));
+        // 重复 Done 与已完成阶段再次进入都必须拒绝
+        assert!(!g.allow(DeployStage::Assessing, StageOutcome::Done));
+        assert!(!g.allow(DeployStage::Assessing, StageOutcome::Running));
+        // 同阶段允许多次 Running 进度更新
+        assert!(g.allow(DeployStage::Selecting, StageOutcome::Running));
+        assert!(g.allow(DeployStage::Selecting, StageOutcome::Running));
+        assert!(g.allow(DeployStage::Selecting, StageOutcome::Done));
+        // 阶段回退（在 Configuring 之后补发 Selecting Done）必须拒绝
+        assert!(g.allow(DeployStage::Configuring, StageOutcome::Running));
+        assert!(!g.allow(DeployStage::Selecting, StageOutcome::Done));
+        assert!(g.allow(DeployStage::Configuring, StageOutcome::Running));
+        assert!(g.allow(DeployStage::Configuring, StageOutcome::Done));
+        assert!(g.allow(DeployStage::Installing, StageOutcome::Running));
+        assert!(g.allow(DeployStage::Installing, StageOutcome::Done));
+        // 不允许跳跃完成（跳过 Installing 直接 Done Downloading）
+        assert!(!g.allow(DeployStage::Downloading, StageOutcome::Done));
+        assert!(g.allow(DeployStage::Downloading, StageOutcome::Running));
+        assert!(g.allow(DeployStage::Downloading, StageOutcome::Done));
+        // 显式重置（新一轮部署）后重新从 Assessing 开始
+        g = StageOrderGuard::default();
+        assert!(g.allow(DeployStage::Assessing, StageOutcome::Running));
+        assert!(g.allow(DeployStage::Assessing, StageOutcome::Done));
     }
 
     #[test]

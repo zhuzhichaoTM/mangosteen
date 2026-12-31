@@ -96,6 +96,65 @@ pub fn run(args: Args) -> MnResult<i32> {
     Ok(0)
 }
 
+/// 部署表格列：不展示 API Key（安全红线：终端不回显密钥，也不显示掩码占位符）。
+/// 需要密钥时请查看本机 `gateway.key` 配置文件。
+const DEPLOY_COLUMNS: &[&str] = &[
+    "部署 ID",
+    "模型",
+    "算力来源",
+    "状态",
+    "运行状态",
+    "本地端口",
+    "远端端口",
+    "健康",
+];
+
+/// 活跃部署行（与 DEPLOY_COLUMNS 一一对应）。
+fn active_row(a: &mangosteen_gateway::ActiveDeployment) -> Vec<String> {
+    vec![
+        a.id.clone(),
+        a.model.clone(),
+        a.origin.label(),
+        a.status.as_str().to_string(),
+        a.run_status.as_str().to_string(),
+        a.port.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+        a.remote_port
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".into()),
+        if a.ready { "就绪" } else { "未就绪" }.to_string(),
+    ]
+}
+
+/// 历史部署行（与 DEPLOY_COLUMNS 一一对应）。
+fn inactive_row(r: &mangosteen_core::state::DeploymentRecord) -> Vec<String> {
+    let model_id = mangosteen_core::model::ModelEntry::derive_id(
+        &r.plan.model.name,
+        r.plan.model.quant,
+        r.plan.model.alias.as_deref(),
+    );
+    vec![
+        r.plan.id.clone(),
+        model_id,
+        r.plan.origin.label(),
+        r.status.as_str().to_string(),
+        r.run_status.as_str().to_string(),
+        r.plan
+            .local_access_port()
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".into()),
+        r.plan
+            .cloud
+            .as_ref()
+            .map(|c| c.engine_port.to_string())
+            .unwrap_or_else(|| "-".into()),
+        if r.run_status == mangosteen_core::state::RunStatus::Active {
+            "就绪".to_string()
+        } else {
+            "未就绪".to_string()
+        },
+    ]
+}
+
 /// 打印全部部署表（包含 active 和非 active 部署）。
 fn print_all_deployments(
     active: &[mangosteen_gateway::ActiveDeployment],
@@ -114,38 +173,8 @@ fn print_all_deployments(
     if !active.is_empty() {
         println!("{}", output::bold("活跃部署（正在运行）："));
         println!();
-        let rows: Vec<Vec<String>> = active
-            .iter()
-            .map(|a| {
-                vec![
-                    a.id.clone(),
-                    a.model.clone(),
-                    a.origin.label(),
-                    a.status.as_str().to_string(),
-                    a.run_status.as_str().to_string(),
-                    a.port.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
-                    a.remote_port
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| "-".into()),
-                    a.api_key.clone().unwrap_or_else(|| "-".into()),
-                    if a.ready { "就绪" } else { "未就绪" }.to_string(),
-                ]
-            })
-            .collect();
-        output::print_table(
-            &[
-                "部署 ID",
-                "模型",
-                "算力来源",
-                "状态",
-                "运行状态",
-                "本地端口",
-                "远端端口",
-                "API Key",
-                "健康",
-            ],
-            &rows,
-        );
+        let rows: Vec<Vec<String>> = active.iter().map(active_row).collect();
+        output::print_table(DEPLOY_COLUMNS, &rows);
         println!();
     }
 
@@ -164,57 +193,8 @@ fn print_all_deployments(
     if !inactive.is_empty() {
         println!("{}", output::bold("历史部署（已停止/失败/销毁）："));
         println!();
-        let rows: Vec<Vec<String>> = inactive
-            .iter()
-            .map(|r| {
-                let model_id = mangosteen_core::model::ModelEntry::derive_id(
-                    &r.plan.model.name,
-                    r.plan.model.quant,
-                    r.plan.model.alias.as_deref(),
-                );
-                let local_port = r.plan.local_access_port();
-                let remote_port = r.plan.cloud.as_ref().map(|c| c.engine_port);
-                let api_key_full = r
-                    .plan
-                    .cloud
-                    .as_ref()
-                    .and_then(|c| c.api_key.clone())
-                    .unwrap_or_else(|| "-".into());
-                vec![
-                    r.plan.id.clone(),
-                    model_id,
-                    r.plan.origin.label(),
-                    r.status.as_str().to_string(),
-                    r.run_status.as_str().to_string(),
-                    local_port
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| "-".into()),
-                    remote_port
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| "-".into()),
-                    api_key_full,
-                    if r.run_status == mangosteen_core::state::RunStatus::Active {
-                        "就绪".to_string()
-                    } else {
-                        "未就绪".to_string()
-                    },
-                ]
-            })
-            .collect();
-        output::print_table(
-            &[
-                "部署 ID",
-                "模型",
-                "算力来源",
-                "状态",
-                "运行状态",
-                "本地端口",
-                "远端端口",
-                "API Key",
-                "健康",
-            ],
-            &rows,
-        );
+        let rows: Vec<Vec<String>> = inactive.iter().map(|r| inactive_row(r)).collect();
+        output::print_table(DEPLOY_COLUMNS, &rows);
     }
 }
 
@@ -248,5 +228,31 @@ mod tests {
                 .unwrap();
         let e = reject_unknown_options(&a, ALLOWED).unwrap_err();
         assert!(e.to_string().contains("--formt"), "got {e}");
+    }
+
+    #[test]
+    fn deploy_table_never_shows_api_key_or_mask() {
+        assert!(!DEPLOY_COLUMNS.iter().any(|c| c.contains("API Key")));
+        let secret = "47732cbb4f1ca0419b73d451c8988e1638c24b75b73c74aed3dd0b44527eca8a";
+        let a = mangosteen_gateway::ActiveDeployment {
+            id: "dep-test-qwen".into(),
+            model: "qwen3.8-27b-uncensored".into(),
+            origin: mangosteen_core::plan::ComputeOrigin::Cloud {
+                provider: "compshare".into(),
+                instance_id: "uhost-test".into(),
+            },
+            status: mangosteen_core::state::DeploymentStatus::Ready,
+            ready: true,
+            run_status: mangosteen_core::state::RunStatus::Active,
+            port: Some(11435),
+            remote_port: Some(8080),
+            tls: true,
+            api_key: Some(secret.into()),
+        };
+        let row = active_row(&a);
+        assert_eq!(row.len(), DEPLOY_COLUMNS.len());
+        let joined = row.join("|");
+        assert!(!joined.contains(secret), "状态表不得回显密钥原文");
+        assert!(!joined.contains("********"), "状态表不得显示掩码占位符");
     }
 }

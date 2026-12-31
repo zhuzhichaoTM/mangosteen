@@ -219,8 +219,8 @@ impl Orchestrator {
             StageOutcome::Running,
             match &device {
                 Some(d) => format!(
-                    "进入节点选择：评估资源需求已确定，等待节点连接：{}:{}",
-                    d.device.host, d.device.port
+                    "进入节点选择：评估资源需求已确定，等待节点连接：{}",
+                    redact_node(&d.device.host, d.device.port)
                 ),
                 None => format!(
                     "进入节点选择：评估资源需求已确定，等待创建满足显存 ≥ {} 的 GPU 节点",
@@ -307,19 +307,9 @@ impl Orchestrator {
                         eprintln!("[cloud] ⚠ 实例 {id} fallback_trail 回填台账失败：{e}");
                     }
                 }
-                sink(
-                    DeployStage::Selecting,
-                    StageOutcome::Done,
-                    format!("节点创建完成：{}", redact_node(&p.ssh.host, p.ssh.port)),
-                );
-                sink(
-                    DeployStage::Configuring,
-                    StageOutcome::Done,
-                    format!(
-                        "节点配置完成：{}",
-                        redact_ssh(&format!("{}@{}:{}", p.ssh.user, p.ssh.host, p.ssh.port))
-                    ),
-                );
+                // Selecting::Done 与 Configuring::Done 已由 prepare_vendor_node /
+                // prepare_device_node 在各自工序完成点发出；此处不再补发，
+                // 否则会出现「配置完成后又回到选择完成」的时序倒退与重复 Done。
                 Ok(PreparedDeployment::Cloud(Box::new(p)))
             }
             Err(e) => {

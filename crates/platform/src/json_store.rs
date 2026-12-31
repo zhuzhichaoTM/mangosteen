@@ -76,8 +76,11 @@ where
 
     /// 写入（原子替换 + 私有权限）。
     ///
-    /// `quiet=true` 时跳过详细日志（供批量内部调用）。
+    /// 成功落盘的 `save:` 细节只在 `MANGOSTEEN_DEBUG=1` 时输出：一次部署会
+    /// 触发十余次全量状态写入，逐条刷屏会淹没阶段进度；失败始终打印。
+    /// `quiet` 参数保留以兼容既有调用点。
     pub fn save(&self, value: &T, quiet: bool) -> MnResult<()> {
+        let _ = quiet;
         if self.backup && self.path.is_file() {
             if let Ok(prev) = std::fs::read(&self.path) {
                 let bak = self.path.with_extension("json.bak");
@@ -88,7 +91,8 @@ where
         }
         let text = serde_json::to_string_pretty(value)
             .map_err(|e| MnError::config(self.domain, format!("序列化失败：{e}")))?;
-        if !quiet {
+        let debug = std::env::var_os("MANGOSTEEN_DEBUG").is_some();
+        if debug {
             eprintln!(
                 "[{}] save: path={:?} text_len={}",
                 self.domain,
@@ -97,14 +101,16 @@ where
             );
         }
         let result = crate::fs::atomic_write_private(&self.path, text.as_bytes());
-        if !quiet {
-            match &result {
-                Ok(()) => eprintln!("[{}] save: written OK path={:?}", self.domain, self.path),
-                Err(e) => eprintln!(
-                    "[{}] save: WRITE FAILED path={:?} error={:?}",
-                    self.domain, self.path, e
-                ),
+        match &result {
+            Ok(()) => {
+                if debug {
+                    eprintln!("[{}] save: written OK path={:?}", self.domain, self.path);
+                }
             }
+            Err(e) => eprintln!(
+                "[{}] save: WRITE FAILED path={:?} error={:?}",
+                self.domain, self.path, e
+            ),
         }
         result.map_err(|e| MnError::config(self.domain, format!("写入失败：{e}")))
     }

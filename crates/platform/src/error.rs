@@ -291,7 +291,13 @@ impl fmt::Display for MnError {
                 write!(f, "无可用云端算力节点：{reason}")
             }
             MnError::Network { stage, reason } => {
-                write!(f, "网络操作失败（{stage}）：{reason}")
+                // 兜底脱敏：所有网络错误统一经 privacy 过滤，防止任何调用点
+                // 把节点 IP / SSH 端点 / Bearer Token 顺着错误回显到终端。
+                write!(
+                    f,
+                    "网络操作失败（{stage}）：{}",
+                    crate::privacy::redact_text(reason)
+                )
             }
             MnError::AccessDenied { path, reason } => {
                 write!(f, "拒绝访问 {}：{reason}", path.display())
@@ -316,6 +322,19 @@ impl From<std::io::Error> for MnError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_error_display_redacts_ip_and_bearer() {
+        let e = MnError::Network {
+            stage: "节点配置环境 / 确认远端连接".into(),
+            reason: "远端 root@117.50.121.76:23 无法执行命令\nroot@117.50.121.76: Permission denied (publickey).\nAuthorization: Bearer secret-token-123".into(),
+        };
+        let text = e.to_string();
+        assert!(!text.contains("117.50.121.76"));
+        assert!(!text.contains("secret-token-123"));
+        assert!(text.contains("root@***:***"));
+        assert!(text.contains("Bearer ***"));
+    }
 
     #[test]
     fn retryable_matrix() {

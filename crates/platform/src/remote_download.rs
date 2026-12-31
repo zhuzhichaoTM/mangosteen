@@ -1227,19 +1227,19 @@ pub fn confirm_remote_reachable(target: &SshTarget) -> MnResult<()> {
             }
         }
     }
+    let endpoint =
+        crate::privacy::redact_ssh(&format!("{}@{}:{}", target.user, target.host, target.port));
+    let last_reason = crate::privacy::redact_text(&last_reason);
     Err(MnError::Network {
         stage: "节点配置环境 / 确认远端连接".to_string(),
         reason: format!(
-            "远端 {user}@{host}:{port} 无法执行命令（认证失败 {auth_fails} 次上限 {AUTH_ATTEMPTS}；\
+            "远端 {endpoint} 无法执行命令（认证失败 {auth_fails} 次上限 {AUTH_ATTEMPTS}；\
              连接层失败 {conn_fails} 次上限 {CONN_ATTEMPTS} × {conn}s）：{last_reason}。\
              常见原因：实例刚开机 sshd 尚未就绪、厂商端口转发未生效、\
              凭据未同步（认证类错误请查密码/公钥）、安全组拦截、实例已被关机或销毁",
             AUTH_ATTEMPTS = AUTH_ATTEMPTS,
             CONN_ATTEMPTS = CONN_ATTEMPTS,
             conn = CONN_WAIT.as_secs(),
-            user = target.user,
-            host = target.host,
-            port = target.port,
         ),
     })
 }

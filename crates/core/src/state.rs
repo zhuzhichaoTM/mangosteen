@@ -307,7 +307,9 @@ impl StateStore {
         );
         match self.save(&state, true) {
             Ok(()) => {
-                eprintln!("[state] upsert: saved OK id={} path={:?}", id, self.path());
+                if std::env::var_os("MANGOSTEEN_DEBUG").is_some() {
+                    eprintln!("[state] upsert: saved OK id={} path={:?}", id, self.path());
+                }
                 Ok(())
             }
             Err(e) => {
@@ -427,12 +429,14 @@ impl StateStore {
         let out = rec.clone();
         match self.save(&state, false) {
             Ok(()) => {
-                eprintln!(
-                    "[state] set_status: saved OK id={id} old={:?} new={:?} path={:?}",
-                    old_status,
-                    next,
-                    self.path()
-                );
+                if std::env::var_os("MANGOSTEEN_DEBUG").is_some() {
+                    eprintln!(
+                        "[state] set_status: saved OK id={id} old={:?} new={:?} path={:?}",
+                        old_status,
+                        next,
+                        self.path()
+                    );
+                }
             }
             Err(e) => {
                 eprintln!(

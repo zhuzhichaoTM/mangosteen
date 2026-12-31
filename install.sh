@@ -2,14 +2,14 @@
 # Mangosteen 一键安装脚本 —— macOS / Linux / Git Bash / WSL
 #
 # 用法（推荐：jsDelivr CDN 锁定 tag，返回原始脚本、无代理改写与缓存滞后）：
-#   curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.4/install.sh | bash
+#   curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.5/install.sh | bash
 # 备用（实时跟随 main，实测不改写脚本文本）：
 #   curl -fsSL https://ghproxy.net/https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
 # 注意：不要用 gh.catmak.name 获取 install.sh 本体，它会改写脚本文本中的 GitHub URL
 #       （注入 https://127.0.0.1:12080/https://）并缓存旧版；该域名仅用于下载 Release 压缩包。
 #
 # 可选环境变量：
-#   MANGOSTEEN_VERSION=v0.2.4      指定 Release 版本（默认 latest）
+#   MANGOSTEEN_VERSION=v0.2.5      指定 Release 版本（默认 latest）
 #   MANGOSTEEN_INSTALL_DIR=/path   指定安装目录（默认 $HOME/.local/bin）
 #   MANGOSTEEN_NO_INIT=1           跳过 config init
 #   MANGOSTEEN_NO_UI=1             跳过安装后自动重启刷新 UI 网关
@@ -22,7 +22,7 @@
 set -euo pipefail
 
 REPO="zhuzhichaoTM/mangosteen"
-FALLBACK_TAG="v0.2.4"
+FALLBACK_TAG="v0.2.5"
 
 # 某些 GitHub 文本代理会改写脚本中的 URL（例如注入 https://127.0.0.1:<port>/https://），
 # 清洗后恢复标准 GitHub 地址，保证脚本即使经这类代理获取也能正常下载。

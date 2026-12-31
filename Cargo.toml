@@ -81,7 +81,7 @@ float_cmp_const = "warn"
 redundant_type_annotations = "warn"
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 rust-version = "1.75"
 license = "Apache-2.0"
