@@ -73,7 +73,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          # Apple Silicon runner 常因容量排队；Intel Mac 原生支持向 aarch64-apple-darwin
+          # 交叉编译（本机已实测双架构均可产出），统一用 macos-15-intel 避免发布卡在队列。
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             archive: tar.gz
           - os: macos-15-intel
