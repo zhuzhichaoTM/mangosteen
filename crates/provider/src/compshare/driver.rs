@@ -832,14 +832,18 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
             .iter()
             .filter(|z| z.is_ready_for_deploy("System"))
             .collect();
-        for z in &zones.zones {
-            if !z.is_ready_for_deploy("System") {
-                eprintln!(
-                    "[cloud] ⚠ 跳过不可部署可用区 {}/{}（{}，不支持系统镜像或非虚机）",
-                    z.region,
-                    z.zone,
-                    z.resource_kind()
-                );
+        // 这类区是平台固定元数据，用户无法通过 CLI 改变，常规输出无需逐条刷屏；
+        // 仅在 MANGOSTEEN_DEBUG 下保留诊断明细，供排查可用区过滤时使用。
+        if std::env::var_os("MANGOSTEEN_DEBUG").is_some() {
+            for z in &zones.zones {
+                if !z.is_ready_for_deploy("System") {
+                    eprintln!(
+                        "[cloud] ⚠ 跳过不可部署可用区 {}/{}（{}，不支持系统镜像或非虚机）",
+                        z.region,
+                        z.zone,
+                        z.resource_kind()
+                    );
+                }
             }
         }
         // 跨区域并发查询：原先串行遍历 5 个区，每区都要 available_types +

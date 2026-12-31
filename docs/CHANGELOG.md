@@ -1,5 +1,11 @@
 # Mangosteen 更新日志
 
+## v0.2.4（2026-12-31）—— 云端可用区过滤日志降噪
+
+- `mangosteen cloud cheapest` / `cloud pick` 等命令不再逐条打印「跳过不可部署可用区（容器，不支持系统镜像或非虚机）」这类用户无法干预的固定元数据告警；诊断明细仅在 `MANGOSTEEN_DEBUG` 下输出。发布标签 `v0.2.6`，`install.sh` 与 README 安装基线同步。
+
+---
+
 ## v0.2.3（2026-12-31）—— 显存校准、安全脱敏与部署可观测性基线
 
 **基线提交**：`main` 代码更新后重新编译发布；`Cargo.toml` workspace 版本升至 `0.2.3`，发布标签 `v0.2.5`，`install.sh` 与 README 安装基线同步。
