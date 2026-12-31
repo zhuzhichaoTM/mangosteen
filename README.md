@@ -14,7 +14,7 @@
 
 ## 安装
 
-macOS / Linux / Windows（Git Bash 或 WSL）统一一条命令（当前基线 `v0.2.3`，二进制版本 `0.2.3`）：
+macOS / Linux / Windows（Git Bash 或 WSL）统一一条命令（当前发布基线 `v0.2.3`，二进制版本 `0.2.2`）：
 
 ```bash
 curl -fsSL https://gh.catmak.name/https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
