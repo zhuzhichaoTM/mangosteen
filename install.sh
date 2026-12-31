@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # Mangosteen 一键安装脚本 —— macOS / Linux / Git Bash / WSL
 #
-# 用法（推荐：实测可直接执行的 CDN 源，@main 有缓存滞后故绑定 tag）：
-#   curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.2/install.sh | bash
-# 备用（实时跟随 main）：
-#   curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
+# 用法（实时跟随 main，实测可直接执行）：
+#   curl -fsSL https://gh.catmak.name/https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
+# 备用（jsDelivr CDN，绑定 tag 避免缓存滞后）：
+#   curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.3/install.sh | bash
 #
 # 可选环境变量：
-#   MANGOSTEEN_VERSION=v0.2.2      指定 Release 版本（默认 latest）
+#   MANGOSTEEN_VERSION=v0.2.3      指定 Release 版本（默认 latest）
 #   MANGOSTEEN_INSTALL_DIR=/path   指定安装目录（默认 $HOME/.local/bin）
 #   MANGOSTEEN_NO_INIT=1           跳过 config init
 #   MANGOSTEEN_NO_UI=1             跳过安装后自动重启刷新 UI 网关
 #   MANGOSTEEN_NO_DOCTOR=1         跳过 doctor 自检
 #   MANGOSTEEN_API_BASE=...        自定义 GitHub API 地址（用于镜像/代理）
-#   MANGOSTEEN_RELEASE_BASE=...    指定 Release 下载镜像（默认自动探测官方源与 gh-proxy 回退）
+#   MANGOSTEEN_RELEASE_BASE=...    指定 Release 下载镜像（默认优先稳定镜像，官方源兜底）
 #   MANGOSTEEN_NO_LINK=1           跳过向已在 PATH 中的系统目录创建软链接
 #   MANGOSTEEN_NO_PROGRESS=1       关闭下载进度条（非 TTY 环境自动静默）
 
@@ -21,7 +21,7 @@ set -euo pipefail
 
 REPO="zhuzhichaoTM/mangosteen"
 API_BASE="${MANGOSTEEN_API_BASE:-https://api.github.com}"
-FALLBACK_TAG="v0.2.2"
+FALLBACK_TAG="v0.2.3"
 VERSION="${MANGOSTEEN_VERSION:-latest}"
 INSTALL_DIR="${MANGOSTEEN_INSTALL_DIR:-$HOME/.local/bin}"
 TMP_DIR=""
@@ -88,16 +88,17 @@ resolve_tag() {
 
 # ---------- 3. 下载并校验 ----------
 # GitHub Release 资产会 302 到 release-assets.githubusercontent.com，
-# 部分网络只能访问 github.com 而无法访问该资产域名。内置多源探测 + 自动回退。
+# 国内部分网络无法访问该资产域名。按实测稳定性与速率排序，官方源放最后兜底。
 release_bases() {
   if [ -n "${MANGOSTEEN_RELEASE_BASE:-}" ]; then
     printf '%s\n' "$MANGOSTEEN_RELEASE_BASE"
     return 0
   fi
   printf '%s\n' \
-    "https://github.com/${REPO}/releases/download" \
     "https://gh.catmak.name/https://github.com/${REPO}/releases/download" \
-    "https://gh-proxy.com/https://github.com/${REPO}/releases/download"
+    "https://ghproxy.net/https://github.com/${REPO}/releases/download" \
+    "https://gh-proxy.com/https://github.com/${REPO}/releases/download" \
+    "https://github.com/${REPO}/releases/download"
 }
 
 verify_sha256() {
@@ -127,7 +128,8 @@ format_size() {
 
 # 进度条走 stderr，统计走 stdout；非 TTY / 显式关闭时静默，避免日志刷屏
 curl_download() {
-  local url="$1" out="$2" opts=(-fL --http1.1 --connect-timeout 15 --max-time 300 --retry 1 --retry-delay 1)
+  # 低速保护：持续 12s 低于 30 KB/s 即判定该源不可用，快速切到下一个镜像
+  local url="$1" out="$2" opts=(-fL --http1.1 --connect-timeout 15 --max-time 180 --speed-limit 30000 --speed-time 12 --retry 0)
   if [ -t 2 ] && [ -z "${MANGOSTEEN_NO_PROGRESS:-}" ]; then
     opts+=(-# --show-error)
   else
