@@ -156,39 +156,27 @@ Apache-2.0
 
 内置 15 个模型模板（编译期自动发现），除 `minimax-h3` 与 6 个图像/音频媒体模型豁免外，8 个对话模型均满足 ≥ 64K 上下文。显卡报价为优云智算（compshare）参考时价，实时价格以 `mangosteen cloud cheapest` 为准。
 
-| 模型 ID | 引擎 | 上下文 | 已验证显卡（参考时价） | 验证状态与真机测试记录 |
-|---|---|---|---|---|
-| `qwen3-0.6b-vllm-smoke` | vLLM | 65536 | RTX 3080Ti 12G（¥0.700/h） | ✅ `/v1/models`、普通对话、60,014 prompt tokens 长输入、Agent 工具调用、`/v1/messages`、WorkBuddy / Claude 接入；零下载复用 0.6s、端到端 13m29s |
-| `qwen2.5-0.5b` | llama.cpp | 262144 | V100S 32G（¥1.340/h） | ✅ chat / tools / anthropic 全 200，工具调用 `get_weather({"city":"北京"})` |
-| `qwen3.8-27b` | llama.cpp | 65536 | V100S 32G（¥1.340/h） | ✅ chat / tools / anthropic 全 200，工具调用正确 |
-| `qwen3.8-27b-uncensored` | llama.cpp | 65536 | RTX 4090-48G（¥3.270–3.610/h） | ✅ chat / tools / anthropic 全 200，工具调用正确 |
-| `qwen3.6-35b-a3b` | Strata | 65536 → 262144 | RTX 4090-48G（¥3.270–3.610/h） | ✅ chat / tools / anthropic 全 200（1024 token 预算下工具调用正确） |
-| `qwen4-35b-a3b` | Strata | 65536 → 262144 | RTX 3090 24G（¥1.130/h，139G 盘） | ✅ 会话质量评估 200、普通对话、Agent 工具调用、WorkBuddy 接入；aria2c 预取权重跳过重复下载 |
-| `qwen3.8-flash-next-125b` | Strata | 65536 | RTX 3090 24G（¥1.130/h，139G 盘） | ✅ `/v1/models`、普通对话、Agent 工具调用、WorkBuddy 接入 |
-| `qwen4-35b-a3b-fp8` | vLLM | 131072 | RTX 4090-48G（¥3.270–3.610/h） | ✅ 已验证；FP8 KV / indexer、工具调用 |
-| `minimax-h3` | ComfyUI | 4096（占位） | RTX 4090-48G（¥3.270–3.610/h）、RTX 4090 24G（¥2.030–2.250/h）、RTX 3090 24G（¥1.130/h） | ✅ 已验证；7 条作者工作流、音视频生成（豁免 64K 红线） |
+| 模型 ID | 能力 | 引擎 | 上下文 | 已验证显卡（参考时价） | 验证状态与真机测试记录 |
+|---|---|---|---|---|---|
+| `qwen3-0.6b-vllm-smoke` | 轻量对话 / Agent 工具调用（vLLM 冒烟） | vLLM | 65536 | RTX 3080Ti 12G（¥0.700/h） | ✅ `/v1/models`、普通对话、60,014 prompt tokens 长输入、Agent 工具调用、`/v1/messages`、WorkBuddy / Claude 接入；零下载复用 0.6s、端到端 13m29s |
+| `qwen2.5-0.5b` | 轻量对话 / Agent 工具调用 | llama.cpp | 262144 | V100S 32G（¥1.340/h） | ✅ chat / tools / anthropic 全 200，工具调用 `get_weather({"city":"北京"})` |
+| `qwen3.8-27b` | 对话 / Agent 工具调用 | llama.cpp | 65536 | V100S 32G（¥1.340/h） | ✅ chat / tools / anthropic 全 200，工具调用正确 |
+| `qwen3.8-27b-uncensored` | 对话 / Agent 工具调用（无审查变体） | llama.cpp | 65536 | RTX 4090-48G（¥3.270–3.610/h） | ✅ chat / tools / anthropic 全 200，工具调用正确 |
+| `qwen3.6-35b-a3b` | 对话 / Agent 工具调用（MoE） | Strata | 65536 → 262144 | RTX 4090-48G（¥3.270–3.610/h） | ✅ chat / tools / anthropic 全 200（1024 token 预算下工具调用正确） |
+| `qwen4-35b-a3b` | 对话 / 会话质量评估 / Agent 工具调用 | Strata | 65536 → 262144 | RTX 3090 24G（¥1.130/h，139G 盘） | ✅ 会话质量评估 200、普通对话、Agent 工具调用、WorkBuddy 接入；aria2c 预取权重跳过重复下载 |
+| `qwen3.8-flash-next-125b` | 对话 / Agent 工具调用（MoE 大模型） | Strata | 65536 | RTX 3090 24G（¥1.130/h，139G 盘） | ✅ `/v1/models`、普通对话、Agent 工具调用、WorkBuddy 接入 |
+| `qwen4-35b-a3b-fp8` | 对话 / Agent 工具调用（FP8 量化） | vLLM | 131072 | RTX 4090-48G（¥3.270–3.610/h） | ✅ 已验证；FP8 KV / indexer、工具调用 |
+| `minimax-h3` | 视频生成（7 条作者工作流） | ComfyUI | 4096（占位，豁免） | RTX 4090-48G（¥3.270–3.610/h）、RTX 4090 24G（¥2.030–2.250/h）、RTX 3090 24G（¥1.130/h） | ✅ 已验证；音视频生成、独立目录 `ComfyUI` / 远端 8188 / `venv-h3` |
+| `sdxl-base` | 文生图 / 图生图（SDXL 生态基座，支持 LoRA / ControlNet） | ComfyUI | —（豁免） | RTX 4090 24G（¥2.030–2.250/h） | ✅ `/v1/images/generations` → `GET /v1/images/{id}/content` 出 PNG 与 `X-AIGC-Generated: 1` 校验；独立目录 `ComfyUI-sdxl` / 8189 / `venv-sdxl` |
+| `z-image-turbo` | 8~9 步高速中文文生图（中文文字渲染） | ComfyUI | —（豁免） | RTX 4090 24G（¥2.030–2.250/h） | ✅ 官方少步出图工作流、PNG 与 AIGC 标识校验；独立目录 `ComfyUI-zimage` / 8190 / `venv-zimage` |
+| `qwen-image-edit-2511` | 中文指令改图 / 局部重绘 | ComfyUI | —（豁免） | RTX 4090 24G（¥2.030–2.250/h） | ✅ 中文指令改图（`first_frame` + `edit_mode=edit`）、PNG 与 AIGC 标识校验；独立目录 `ComfyUI-qwen-edit` / 8191 / `venv-qwen-edit` |
+| `kokoro-82m` | 轻量多语种 TTS（CPU 兜底） | audio-service | —（豁免） | 已真机部署（显卡未记录） | ✅ `/v1/audio/speech` 合成 WAV（非静音 RMS、AIGC 标识）；`audio-runtime` + `audio-models/8001` / 8001 / `venv-audio-8001` |
+| `whisper-large-v3-turbo` | 多语种 ASR / 翻译 | audio-service | —（豁免） | 已真机部署（显卡未记录） | ✅ `/v1/audio/transcriptions` 转写 JSON；`audio-runtime` + `audio-models/8002` / 8002 / `venv-audio-8002` |
+| `cosyvoice3-0.5b` | 零样本音色克隆 TTS（3 秒参考音频、流式 PCM） | audio-service | —（豁免） | 已真机部署（显卡未记录） | ✅ 音色注册→合成→删除闭环、克隆与流式 PCM 全部通过；`cosyvoice3-runtime` + `cosyvoice3-models/8003` / 8003 / `venv-audio-8003` |
 
-> 其他可选规格：RTX 5090 32G（¥3.960–4.550/h，未验证）。显存不足 64K 门槛的卡在选卡阶段直接排除（含历史测试卡 RTX 2080 11G）；vLLM 0.31.0 在引擎级排除 V100 / V100S / P40 / P100 / K80（CC ≤ 7.0，无对应内核）。15 个内置模型（8 个对话 LLM + 6 个图像/音频模型 + 1 个视频模型）中 12 个命中只读卷 `/model` 实现零下载。完整规格、模板契约与排障记录见 [`docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md`](docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md)，权重清单见 [`docs/MODEL-FILES-MANIFEST.md`](docs/MODEL-FILES-MANIFEST.md)。
+> 其他可选规格：RTX 5090 32G（¥3.960–4.550/h，未验证）。显存不足 64K 门槛的卡在选卡阶段直接排除（含历史测试卡 RTX 2080 11G）；vLLM 0.31.0 在引擎级排除 V100 / V100S / P40 / P100 / K80（CC ≤ 7.0，无对应内核）。15 个内置模型（8 个对话 LLM + 6 个图像/音频模型 + 1 个视频模型）中 12 个命中只读卷 `/model` 实现零下载；6 个媒体模型全部复用 `/model` 只读共享卷，并通过内嵌 `deploy-bundle.tar.gz`（SHA256 强校验 + SSH stdin 上传）一键部署，7 条路径各自独立目录、独立 venv、独立远端端口，同节点可共存。
 
-## 图像生成/编辑与音频与语音一键复刻
-
-在 `minimax-h3` 视频基线之外，新增 6 个图像/音频模型，全部复用 `/model` 只读共享卷零下载，
-通过内嵌 `deploy-bundle.tar.gz`（SHA256 强校验 + SSH stdin 上传）一键部署，彼此完全独立：
-
-| 模型 ID | 能力 | 引擎 | 远端端口 | 独立目录 / venv |
-|---|---|---|---|---|
-| `sdxl-base` | 文生图 / 图生图 | ComfyUI | 8189 | `ComfyUI-sdxl` / `venv-sdxl` |
-| `z-image-turbo` | 8~9 步高速中文文生图 | ComfyUI | 8190 | `ComfyUI-zimage` / `venv-zimage` |
-| `qwen-image-edit-2511` | 中文指令改图 / 局部重绘 | ComfyUI | 8191 | `ComfyUI-qwen-edit` / `venv-qwen-edit` |
-| `kokoro-82m` | 轻量多语种 TTS | audio-service | 8001 | `audio-runtime` + `audio-models/8001` / `venv-audio-8001` |
-| `whisper-large-v3-turbo` | 多语种 ASR | audio-service | 8002 | `audio-runtime` + `audio-models/8002` / `venv-audio-8002` |
-| `cosyvoice3-0.5b` | 零样本音色克隆 TTS | audio-service | 8003 | `cosyvoice3-runtime` + `cosyvoice3-models/8003` / `venv-audio-8003` |
-
-网关统一收口 OpenAI 风格媒体接口：`/v1/images/generations`、`GET /v1/images/{id}/content`、
-`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations`；
-请求头 `x-model` 或 body `model` 均可指定模型，本地隧道端口按活跃部署全局唯一分配，
-所有生成与合成响应统一附 `X-AIGC-Generated: 1` 显式标识（《人工智能生成合成内容标识办法》）。
-统一能力测试（覆盖 6 个模型，仅标准库）：
+**媒体接口与能力测试**：网关统一收口 OpenAI 风格接口 `/v1/images/generations`、`GET /v1/images/{id}/content`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations`；请求头 `x-model` 或 body `model` 指定模型，本地隧道端口按活跃部署全局唯一分配，所有生成与合成响应统一附 `X-AIGC-Generated: 1` 显式标识（《人工智能生成合成内容标识办法》）。统一能力测试（覆盖 6 个模型，仅标准库）：
 
 ```bash
 python3 scripts/one-click-media/test_media_capabilities.py \
@@ -197,5 +185,4 @@ python3 scripts/one-click-media/test_media_capabilities.py \
   --save-dir /tmp/mangosteen-media-samples
 ```
 
-复刻源脚本与隔离细节见 [`scripts/one-click-media/README.md`](scripts/one-click-media/README.md)，
-方案与场景分析见 [`docs/IMAGE-AND-AUDIO-EXPANSION-PLAN.md`](docs/IMAGE-AND-AUDIO-EXPANSION-PLAN.md)。
+完整规格、模板契约与排障记录见 [`docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md`](docs/MODELS-AND-DEPLOYMENT-ARCHIVE.md)，权重清单见 [`docs/MODEL-FILES-MANIFEST.md`](docs/MODEL-FILES-MANIFEST.md)，复刻源脚本与隔离细节见 [`scripts/one-click-media/README.md`](scripts/one-click-media/README.md)，方案与场景分析见 [`docs/IMAGE-AND-AUDIO-EXPANSION-PLAN.md`](docs/IMAGE-AND-AUDIO-EXPANSION-PLAN.md)。
