@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Mangosteen 一键安装脚本 —— macOS / Linux / Git Bash / WSL
 #
-# 用法（实时跟随 main，实测可直接执行）：
-#   curl -fsSL https://gh.catmak.name/https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
-# 备用（jsDelivr CDN，绑定 tag 避免缓存滞后）：
-#   curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.3/install.sh | bash
+# 用法（推荐：jsDelivr CDN 锁定 tag，返回原始脚本、无代理改写与缓存滞后）：
+#   curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.4/install.sh | bash
+# 备用（实时跟随 main，实测不改写脚本文本）：
+#   curl -fsSL https://ghproxy.net/https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
+# 注意：不要用 gh.catmak.name 获取 install.sh 本体，它会改写脚本文本中的 GitHub URL
+#       （注入 https://127.0.0.1:12080/https://）并缓存旧版；该域名仅用于下载 Release 压缩包。
 #
 # 可选环境变量：
-#   MANGOSTEEN_VERSION=v0.2.3      指定 Release 版本（默认 latest）
+#   MANGOSTEEN_VERSION=v0.2.4      指定 Release 版本（默认 latest）
 #   MANGOSTEEN_INSTALL_DIR=/path   指定安装目录（默认 $HOME/.local/bin）
 #   MANGOSTEEN_NO_INIT=1           跳过 config init
 #   MANGOSTEEN_NO_UI=1             跳过安装后自动重启刷新 UI 网关
@@ -20,8 +22,16 @@
 set -euo pipefail
 
 REPO="zhuzhichaoTM/mangosteen"
-API_BASE="${MANGOSTEEN_API_BASE:-https://api.github.com}"
-FALLBACK_TAG="v0.2.3"
+FALLBACK_TAG="v0.2.4"
+
+# 某些 GitHub 文本代理会改写脚本中的 URL（例如注入 https://127.0.0.1:<port>/https://），
+# 清洗后恢复标准 GitHub 地址，保证脚本即使经这类代理获取也能正常下载。
+sanitize_url() {
+  printf '%s\n' "$1" | sed -E 's#https?://127\.0\.0\.1:[0-9]+/https://#https://#g'
+}
+
+RAW_API_BASE="${MANGOSTEEN_API_BASE:-https://api.github.com}"
+API_BASE="$(sanitize_url "$RAW_API_BASE")"
 VERSION="${MANGOSTEEN_VERSION:-latest}"
 INSTALL_DIR="${MANGOSTEEN_INSTALL_DIR:-$HOME/.local/bin}"
 TMP_DIR=""
@@ -32,6 +42,10 @@ info()  { printf '\033[36m→\033[0m %s\n' "$*"; }
 ok()    { printf '\033[32m✓\033[0m %s\n' "$*"; }
 warn()  { printf '\033[33m⚠\033[0m %s\n' "$*"; }
 fail()  { printf '\033[31m✗\033[0m %s\n' "$*" >&2; exit 1; }
+
+if [ "$API_BASE" != "$RAW_API_BASE" ]; then
+  warn "检测到代理改写脚本 URL，已自动清洗：${RAW_API_BASE}"
+fi
 
 for tool in curl tar; do
   command -v "$tool" >/dev/null 2>&1 || fail "缺少必需命令：${tool}"
@@ -91,14 +105,17 @@ resolve_tag() {
 # 国内部分网络无法访问该资产域名。按实测稳定性与速率排序，官方源放最后兜底。
 release_bases() {
   if [ -n "${MANGOSTEEN_RELEASE_BASE:-}" ]; then
-    printf '%s\n' "$MANGOSTEEN_RELEASE_BASE"
+    sanitize_url "$MANGOSTEEN_RELEASE_BASE"
     return 0
   fi
-  printf '%s\n' \
+  local base
+  for base in \
     "https://gh.catmak.name/https://github.com/${REPO}/releases/download" \
     "https://ghproxy.net/https://github.com/${REPO}/releases/download" \
     "https://gh-proxy.com/https://github.com/${REPO}/releases/download" \
-    "https://github.com/${REPO}/releases/download"
+    "https://github.com/${REPO}/releases/download"; do
+    sanitize_url "$base"
+  done
 }
 
 verify_sha256() {
@@ -357,7 +374,7 @@ print_next_steps() {
     echo "  提示：当前已打开的终端请执行  source ${WRITTEN_PROFILE:-$HOME/.zshrc}  或重新打开终端"
     echo "        （临时生效：export PATH=\"${INSTALL_DIR}:\$PATH\"）"
   fi
-  echo "  文档：https://github.com/${REPO}#readme"
+  echo "  文档：$(sanitize_url "https://github.com/${REPO}#readme")"
   echo
 }
 
