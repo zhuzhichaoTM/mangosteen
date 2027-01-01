@@ -387,6 +387,48 @@ impl Orchestrator {
         // 管理动作没有部署上下文（无 CloudPlan）：走 provider 的管理入口。
         o.power_on_managed(provider, instance_id)
     }
+
+    // ---- 闲置止损单点能力（策略判定全部在 core::monitor，此处仅转发） ----
+
+    /// 设置云端定时关机（幂等覆盖）。`deadline_unix` 为绝对截止时刻。
+    pub fn schedule_instance_stop(
+        &self,
+        provider: &str,
+        instance_id: &str,
+        deadline_unix: i64,
+    ) -> MnResult<i64> {
+        let cloud = self.cloud();
+        let o = cloud.as_ref().ok_or_else(|| MnError::NoViableCandidate {
+            reason: "未配置任何可用的云服务商".to_string(),
+        })?;
+        o.schedule_stop(provider, instance_id, deadline_unix)
+    }
+
+    /// 取消云端定时关机。
+    pub fn cancel_instance_scheduled_stop(
+        &self,
+        provider: &str,
+        instance_id: &str,
+    ) -> MnResult<()> {
+        let cloud = self.cloud();
+        let o = cloud.as_ref().ok_or_else(|| MnError::NoViableCandidate {
+            reason: "未配置任何可用的云服务商".to_string(),
+        })?;
+        o.cancel_scheduled_stop(provider, instance_id)
+    }
+
+    /// 取实例的 SSH 目标（供远端 GPU 三态探针复用，调用方需缓存以免限频）。
+    pub fn cloud_ssh_target(
+        &self,
+        provider: &str,
+        instance_id: &str,
+    ) -> MnResult<mangosteen_platform::remote::SshTarget> {
+        let cloud = self.cloud();
+        let o = cloud.as_ref().ok_or_else(|| MnError::NoViableCandidate {
+            reason: "未配置任何可用的云服务商".to_string(),
+        })?;
+        o.service_target(provider, instance_id)
+    }
 }
 
 /// 云端实例 SSH 登录信息（厂商 API 实时查询结果）。

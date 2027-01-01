@@ -531,6 +531,50 @@ echo stopped"#,
         )
     }
 
+    /// 队列探针：`/queue` 的 `queue_running` / `queue_pending` 非空即 Busy。
+    fn probe_activity(
+        &self,
+        host: &str,
+        local_port: u16,
+        _api_key: Option<&str>,
+        tls: bool,
+    ) -> mangosteen_core::monitor::ActivityState {
+        use mangosteen_core::monitor::ActivityState;
+        let Some((status, body)) = mangosteen_platform::process::http_get_local(
+            mangosteen_platform::process::HttpGetLocalParams {
+                host,
+                port: local_port,
+                path: "/queue",
+                token: "",
+                per_op: std::time::Duration::from_secs(2),
+                max_bytes: 64 * 1024,
+                tls,
+            },
+        ) else {
+            return ActivityState::Unknown;
+        };
+        if status != 200 {
+            return ActivityState::Unknown;
+        }
+        match serde_json::from_str::<serde_json::Value>(&body) {
+            Ok(v) => {
+                let busy = v
+                    .get("queue_running")
+                    .and_then(|x| x.as_array())
+                    .is_some_and(|a| !a.is_empty())
+                    || v.get("queue_pending")
+                        .and_then(|x| x.as_array())
+                        .is_some_and(|a| !a.is_empty());
+                if busy {
+                    ActivityState::Busy
+                } else {
+                    ActivityState::Idle
+                }
+            }
+            Err(_) => ActivityState::Unknown,
+        }
+    }
+
     fn probe_ready(
         &self,
         _bind_host: &str,

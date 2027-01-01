@@ -45,6 +45,8 @@ pub mod openai;
 
 /// 部署超时看门狗（`provisioning` 超时 → failed + 回收节点）。
 pub mod deploywatch;
+/// 闲置算力止损后台执行器（策略与状态唯一真相源在 `core::monitor`）。
+pub mod idlewatch;
 pub mod protocol;
 mod pull_worker;
 pub mod pulljobs;

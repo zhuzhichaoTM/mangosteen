@@ -12,7 +12,7 @@ use crate::commands::{build_gateway, load_config, reject_unknown_options};
 use crate::output;
 
 /// `status` 允许的选项。
-const ALLOWED: &[&str] = &["config", "json", "quiet"];
+const ALLOWED: &[&str] = &["config", "json", "quiet", "cost"];
 
 /// `status` 入口。
 pub fn run(args: Args) -> MnResult<i32> {
@@ -50,6 +50,7 @@ pub fn run(args: Args) -> MnResult<i32> {
                 "port": r.plan.local_access_port(),
                 "remote_port": r.plan.cloud.as_ref().map(|c| c.engine_port),
                 "ready": r.run_status == mangosteen_core::state::RunStatus::Active,
+                "monitor": monitor_view(&gw, r),
             })).collect::<Vec<_>>(),
         });
         println!(
@@ -84,6 +85,46 @@ pub fn run(args: Args) -> MnResult<i32> {
     println!("{}", output::bold("全部部署"));
     println!();
     print_all_deployments(&st.active, &all_records);
+    if args.has("cost") {
+        println!();
+        println!("{}", output::bold("闲置止损（自动关机倒计时 / 费用上界）"));
+        println!();
+        let rows: Vec<Vec<String>> = all_records
+            .iter()
+            .filter(|r| r.status == mangosteen_core::state::DeploymentStatus::Ready)
+            .map(|r| {
+                let v = monitor_view(&gw, r);
+                let soft = v
+                    .get("remaining_soft_secs")
+                    .and_then(|x| x.as_u64())
+                    .map(|s| format!("{}s", s))
+                    .unwrap_or_else(|| "-".into());
+                let hard = v
+                    .get("remaining_hard_secs")
+                    .and_then(|x| x.as_u64())
+                    .map(|s| format!("{}s", s))
+                    .unwrap_or_else(|| "-".into());
+                let cost = v
+                    .get("est_cost_so_far_yuan")
+                    .and_then(|x| x.as_f64())
+                    .map(|c| format!("¥{c:.2}"))
+                    .unwrap_or_else(|| "-".into());
+                vec![r.plan.id.clone(), soft, hard, cost]
+            })
+            .collect();
+        if rows.is_empty() {
+            println!("  {}", output::dim("当前没有运行中的计费部署"));
+        } else {
+            output::print_table(
+                &["部署 ID", "软回收倒计时", "云端硬上限", "已计费上界"],
+                &rows,
+            );
+            println!(
+                "  {}",
+                output::dim("无真实业务请求达到阈值即自动关闭；可用 `mangosteen hold <部署ID> --minutes 30` 延期")
+            );
+        }
+    }
     println!();
     println!(
         "  {}",
@@ -94,6 +135,48 @@ pub fn run(args: Args) -> MnResult<i32> {
     );
     println!();
     Ok(0)
+}
+
+/// 从台账监控态计算展示视图（策略口径统一在 `core::monitor`）。
+fn monitor_view(
+    gw: &mangosteen_gateway::Gateway,
+    r: &mangosteen_core::state::DeploymentRecord,
+) -> serde_json::Value {
+    let now = mangosteen_core::time::now_unix();
+    let idle_secs = r
+        .monitor
+        .as_ref()
+        .and_then(|s| s.last_activity_at)
+        .map(|at| (now - at).max(0) as u64)
+        .unwrap_or(0);
+    let view =
+        mangosteen_core::monitor::IdleMonitor::view(mangosteen_core::monitor::MonitorViewParams {
+            cfg: &gw.config().cost_guard,
+            state: r.monitor.as_ref(),
+            now,
+            idle_secs,
+            is_media: r
+                .plan
+                .cloud
+                .as_ref()
+                .and_then(|c| mangosteen_core::engine_catalog::get(c.engine.engine))
+                .is_some_and(|d| d.media_provider.is_some()),
+            price_per_hour: r.plan.cloud.as_ref().and_then(|c| c.max_price_per_hour),
+        });
+    serde_json::json!({
+        "enabled": view.enabled,
+        "auto_stop_after_secs": view.auto_stop_after_secs,
+        "hard_ttl_secs": view.hard_ttl_secs,
+        "last_activity_at": view.last_activity_at,
+        "ready_at": view.ready_at,
+        "hard_stop_at": view.hard_stop_at,
+        "uptime_secs": view.uptime_secs,
+        "remaining_soft_secs": view.remaining_soft_secs,
+        "remaining_hard_secs": view.remaining_hard_secs,
+        "est_cost_so_far_yuan": view.est_cost_so_far_yuan,
+        "auto_stop_reason": view.auto_stop_reason,
+        "idle_hits": view.idle_hits,
+    })
 }
 
 /// 部署表格列：不展示 API Key（安全红线：终端不回显密钥，也不显示掩码占位符）。
@@ -207,9 +290,15 @@ fn print_status_help() {
     println!("{}", output::bold("选项"));
     println!("  {:<w$}  以 JSON 输出（便于脚本处理）", "--json", w = 22);
     println!("  {:<w$}  抑制 banner 与进度提示", "--quiet", w = 22);
+    println!(
+        "  {:<w$}  显示自动关机倒计时与累计费用上界",
+        "--cost",
+        w = 22
+    );
     println!();
     println!("{}", output::bold("示例"));
     println!("  mangosteen status");
+    println!("  mangosteen status --cost");
     println!("  mangosteen status --json");
     println!();
     println!("输出包含：版本、硬件信息、云服务商、活跃部署列表（ID、模型、算力来源、状态、端口、健康）。");

@@ -472,6 +472,89 @@ pub fn has_gpu_processes(target: &SshTarget) -> MnResult<bool> {
     Ok(count > 0)
 }
 
+/// 远端 GPU 活动三态（闲置止损辅助信号）。
+///
+/// `Unknown` 表示 SSH / `nvidia-smi` 不可用或非 NVIDIA 卡，
+/// 上层必须保守观望，不允许据此自动关机。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuActivity {
+    Busy,
+    Idle,
+    Unknown,
+}
+
+/// 单次 SSH 同时采集 GPU 利用率与计算进程数，返回三态快照。
+///
+/// 单次命令内完成两次查询并按节点缓存，避免多部署共享节点时重复 SSH。
+/// 判据以**算力利用率**为准：任一卡 `utilization.gpu >= 5%` 即 `Busy`；
+/// 利用率可解析且全部 <5% 即 `Idle`——vLLM / llama.cpp 加载权重后
+/// compute app 会 7×24 常驻，绝不能仅凭「进程数 >0」判 Busy（否则永不回收）。
+/// 利用率不可解析时进程数 0 判 `Idle`，其余 `Unknown`。
+pub fn gpu_activity_snapshot(target: &SshTarget) -> GpuActivity {
+    let cmd = "nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null || true; \
+               echo '---'; \
+               nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | wc -l";
+    let Ok(output) = ssh_exec(target, cmd, 20) else {
+        return GpuActivity::Unknown;
+    };
+    parse_gpu_activity(&output)
+}
+
+/// 解析 `gpu_activity_snapshot` 的双段输出（纯函数，便于单测）。
+fn parse_gpu_activity(output: &str) -> GpuActivity {
+    let Some((util_part, count_part)) = output.split_once("---") else {
+        return GpuActivity::Unknown;
+    };
+    let mut saw_util = false;
+    for line in util_part.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(util) = line.parse::<u32>() else {
+            return GpuActivity::Unknown;
+        };
+        saw_util = true;
+        if util >= 5 {
+            return GpuActivity::Busy;
+        }
+    }
+    let Ok(count) = count_part.trim().parse::<u32>() else {
+        return GpuActivity::Unknown;
+    };
+    if saw_util {
+        // 利用率有效：常驻推理进程不算算力在用。
+        GpuActivity::Idle
+    } else if count == 0 {
+        GpuActivity::Idle
+    } else {
+        GpuActivity::Unknown
+    }
+}
+
+#[cfg(test)]
+mod gpu_activity_tests {
+    use super::*;
+
+    #[test]
+    fn resident_process_with_zero_util_is_idle() {
+        assert_eq!(parse_gpu_activity("0\n---\n1\n"), GpuActivity::Idle);
+        assert_eq!(parse_gpu_activity("3\n0\n---\n2\n"), GpuActivity::Idle);
+    }
+
+    #[test]
+    fn high_util_is_busy() {
+        assert_eq!(parse_gpu_activity("0\n27\n---\n1\n"), GpuActivity::Busy);
+    }
+
+    #[test]
+    fn missing_util_with_resident_process_is_unknown() {
+        assert_eq!(parse_gpu_activity("\n---\n1\n"), GpuActivity::Unknown);
+        assert_eq!(parse_gpu_activity("bad\n---\n0\n"), GpuActivity::Unknown);
+        assert_eq!(parse_gpu_activity("nonsense"), GpuActivity::Unknown);
+    }
+}
+
 /// SSH 快速探活：**单次连接、无应用层重试**。
 ///
 /// ## 为什么不用 `ssh_exec`

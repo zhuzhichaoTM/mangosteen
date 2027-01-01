@@ -1,5 +1,17 @@
 # Mangosteen 更新日志
 
+## v0.2.5（2027-01-01）—— 闲置算力自动止损与真实云端 E2E 验收
+
+**基线提交**：`main` 代码更新后重新编译发布；`Cargo.toml` workspace 版本升至 `0.2.5`，发布标签 `v0.2.7`，`install.sh` 与 README 安装基线同步。
+
+- **闲置算力自动止损**（策略唯一真相源 `crates/core/src/monitor.rs`）：默认 10min 无真实业务请求自动复用 `Orchestrator::stop()` 停进程、关隧道、关云实例；3×60s 迟滞 + 360s 网关活跃宽限 + 4h 云端定时关机硬保险（活跃限频续期）；媒体类默认 30min。
+- **三态信号采集**（`crates/gateway/src/idlewatch.rs`）：网关 `/v1/*` 活跃度与 inflight、引擎插件活跃度探针（llama.cpp `/slots`、vLLM `/metrics`、ComfyUI `/queue`，兼容自签 TLS）、`gpu_activity_snapshot()` 以 GPU 利用率判忙；`MANGOSTEEN_DEBUG_IDLE_WATCH` 可选诊断日志。
+- **CLI / API**：新增 `deploy --idle-timeout / --ttl`、`status --cost`、`hold <部署ID> --minutes N / --off`；`/api/deployments`、`/api/status` 透传 `monitor` 视图；`docs/IDLE-COST-GUARD-DESIGN.md` 与 `docs/COMMANDS.md` 同步。
+- **稳定性修复**：`on_activity()` 仅接受严格更新的活动时间以防旧时间戳重放清零迟滞；`idlewatch` 先持久化 Reap 决策再执行 `stop()` 并校验最新台账状态避免并发覆盖；补充 `BOOLEAN_FLAGS` 中 `cost`/`off`；`llama_cpp.rs` 的 `EnginePlugin` impl 拆到 `llama_cpp_plugin.rs` 守住 C11 行数上限。
+- **真实云端 2 轮验收**：`qwen2.5-0.5b` 与 `qwen3.8-27b-uncensored` 各 2 轮默认策略闭环全部通过——活跃访问 9/9 全 200 无误删，静置后 521~563s 命中 `idle_soft`、实例停机且台账稳定。
+
+---
+
 ## v0.2.4（2026-12-31）—— 云端可用区过滤日志降噪
 
 - `mangosteen cloud cheapest` / `cloud pick` 等命令不再逐条打印「跳过不可部署可用区（容器，不支持系统镜像或非虚机）」这类用户无法干预的固定元数据告警；诊断明细仅在 `MANGOSTEEN_DEBUG` 下输出。发布标签 `v0.2.6`，`install.sh` 与 README 安装基线同步。

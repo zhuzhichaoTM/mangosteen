@@ -40,6 +40,7 @@
 //! | [`net`] | 算力执行层·云端网络工具集 | 端口映射、隧道、存储映射描述 |
 //! | [`state`] | 业务基础·部署台账 | 部署台账持久化 |
 //! | [`models`] | 业务基础·模型台账 | 模型台账：登记/哈希/删除/版本 |
+//! | [`monitor`] | 业务基础·闲置算力止损监控域 | 监控策略、活跃度寄存器、纯判定引擎（唯一真相源） |
 //! | [`quantize`] | 业务基础·模型量化 | 可选量化工具能力 |
 //! | [`remote_model_download`] | 业务基础·远端模型下载 | 执行：格式识别 + 候选 URL 测速择优 + 续传/校验 |
 //! | [`source`] | 业务基础·模型源解析 | 模型源（ModelScope/HF/私有）领域模型 |
@@ -63,6 +64,7 @@ pub mod gguf;
 pub mod hardware;
 pub mod model;
 pub mod models;
+pub mod monitor;
 pub mod net;
 pub mod plan;
 pub mod policy;

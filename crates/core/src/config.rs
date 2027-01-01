@@ -1086,6 +1086,9 @@ pub struct Config {
     /// 平台化媒体生成（图像 / 视频）路由配置。
     #[serde(default, skip_serializing_if = "is_default_value")]
     pub media: MediaConfig,
+    /// 闲置算力自动止损策略（全部阈值与判定实现见 `core::monitor`）。
+    #[serde(default, skip_serializing_if = "is_default_value")]
+    pub cost_guard: crate::monitor::CostGuardConfig,
 }
 
 /// 平台化媒体生成配置（不锁定任何具体后端）。
@@ -1197,6 +1200,7 @@ impl Config {
         self.scheduler.validate()?;
         self.local.validate()?;
         self.storage.validate()?;
+        self.cost_guard.validate()?;
         for (k, p) in &self.providers {
             p.validate(k)?;
         }
@@ -1335,6 +1339,7 @@ impl Config {
             remote_inference: None,
             remote_inferences: Vec::new(),
             media: MediaConfig::default(),
+            cost_guard: crate::monitor::CostGuardConfig::default(),
         }
     }
 }

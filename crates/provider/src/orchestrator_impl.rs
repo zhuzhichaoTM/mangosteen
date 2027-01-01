@@ -687,6 +687,25 @@ impl CloudOrchestrator {
         }
     }
 
+    /// 设置云端定时关机（幂等覆盖），返回厂商生效的截止 Unix 秒。
+    pub fn schedule_stop(
+        &self,
+        provider: &str,
+        instance_id: &str,
+        deadline_unix: i64,
+    ) -> MnResult<i64> {
+        self.registry
+            .get(provider)?
+            .schedule_stop(instance_id, deadline_unix)
+    }
+
+    /// 取消云端定时关机。
+    pub fn cancel_scheduled_stop(&self, provider: &str, instance_id: &str) -> MnResult<()> {
+        self.registry
+            .get(provider)?
+            .cancel_scheduled_stop(instance_id)
+    }
+
     /// 开机实例并等待 Running（**管理动作**：无部署上下文，不绑定引擎端口）。
     ///
     /// 供编排层「云端节点」管理页调用——那里只有 (provider, instance_id)，

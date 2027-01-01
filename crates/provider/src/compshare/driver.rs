@@ -1119,6 +1119,17 @@ impl<T: Transport> ProviderDriver for CompshareDriver<T> {
             }
         }
     }
+
+    /// 云端定时关机硬保险：把绝对截止时刻换算为厂商要求的相对秒数。
+    fn schedule_stop(&self, instance_id: &str, deadline_unix: i64) -> MnResult<i64> {
+        let after_secs = deadline_unix - mangosteen_core::time::now_unix();
+        CompshareDriver::schedule_stop(self, instance_id, after_secs)
+    }
+
+    /// 取消云端定时关机。
+    fn cancel_scheduled_stop(&self, instance_id: &str) -> MnResult<()> {
+        CompshareDriver::cancel_scheduled_stop(self, instance_id)
+    }
 }
 
 /// 地域作用域：把 scoped client 与 region/zone 打包，供跨地域创建链路复用。

@@ -106,6 +106,10 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "watch",
     // `deploy minimax-h3 --accept`：部署后执行 7 工作流全量出片验收
     "accept",
+    // 闲置止损相关布尔开关：`status --cost`、`hold <部署ID> --off`。
+    // 不加进这里会被当成带值选项，报「--cost / --off 缺少值」。
+    "cost",
+    "off",
 ];
 
 /// 值可可选的选项：`--x <值>` 取值，裸写 `--x` 视为开关。
@@ -200,6 +204,7 @@ fn commands() -> &'static [(&'static str, &'static str)] {
         ("deploy", "部署模型到云端"),
         ("stop", "停止部署并释放资源"),
         ("status", "查看网关与部署状态"),
+        ("hold", "临时延期或关闭自动止损"),
         ("cloud", "云端算力管理"),
         ("device", "自定义节点管理"),
         ("models", "模型配置模板管理"),
@@ -242,6 +247,7 @@ pub fn run(argv: Vec<String>) -> MnResult<i32> {
         "deploy" => crate::commands::deploy::run(args),
         "stop" => crate::commands::stop::run(args),
         "status" => crate::commands::status::run(args),
+        "hold" => crate::commands::hold::run(args),
         "cloud" => crate::commands::cloud::run(args),
         "device" => crate::commands::device::run(args),
         "models" => crate::commands::models::run(args),
@@ -270,6 +276,7 @@ pub fn run(argv: Vec<String>) -> MnResult<i32> {
                         "deploy" => crate::commands::deploy::run(sub),
                         "stop" => crate::commands::stop::run(sub),
                         "status" => crate::commands::status::run(sub),
+                        "hold" => crate::commands::hold::run(sub),
                         "cloud" => crate::commands::cloud::run(sub),
                         "device" => crate::commands::device::run(sub),
                         "models" => crate::commands::models::run(sub),
@@ -486,6 +493,13 @@ mod tests {
         assert!(args.has("watch"));
         assert_eq!(args.get("context"), Some("4096"));
         assert_eq!(args.positionals.len(), 2);
+
+        // 闲置止损开关：`status --cost`、`hold <ID> --off`
+        let args = a(&["status", "--cost"]);
+        assert!(args.has("cost"));
+        let args = a(&["hold", "dep-1", "--off"]);
+        assert!(args.has("off"));
+        assert_eq!(args.pos(1), Some("dep-1"));
     }
 
     #[test]

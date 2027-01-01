@@ -99,6 +99,10 @@ pub struct DeploymentRecord {
     /// 旧记录无此字段（`serde(default)` 兜底为 `None`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_warning: Option<String>,
+
+    /// 闲置算力止损监控态（策略与判定实现收敛在 `core::monitor`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<crate::monitor::MonitorState>,
 }
 
 /// 运行状态：active（运行中）/unactive（未运行）
@@ -130,6 +134,7 @@ impl DeploymentRecord {
             updated_at: mangosteen_platform::time::now_unix(),
             config_template: None,
             validation_warning: None,
+            monitor: None,
         }
     }
 

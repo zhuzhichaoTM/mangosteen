@@ -688,6 +688,47 @@ impl EnginePlugin for VllmEngine {
         })
     }
 
+    /// 指标探针：`/metrics` 的 `num_requests_running` 非零即 Busy。
+    fn probe_activity(
+        &self,
+        host: &str,
+        local_port: u16,
+        api_key: Option<&str>,
+        tls: bool,
+    ) -> mangosteen_core::monitor::ActivityState {
+        use mangosteen_core::monitor::ActivityState;
+        let Some((status, body)) = mangosteen_platform::process::http_get_local(
+            mangosteen_platform::process::HttpGetLocalParams {
+                host,
+                port: local_port,
+                path: "/metrics",
+                token: api_key.unwrap_or(""),
+                per_op: std::time::Duration::from_secs(2),
+                max_bytes: 256 * 1024,
+                tls,
+            },
+        ) else {
+            return ActivityState::Unknown;
+        };
+        if status != 200 {
+            return ActivityState::Unknown;
+        }
+        for line in body.lines() {
+            if line.contains("num_requests_running") {
+                if let Some(value) = line.split_whitespace().last() {
+                    if let Ok(n) = value.parse::<f64>() {
+                        return if n > 0.0 {
+                            ActivityState::Busy
+                        } else {
+                            ActivityState::Idle
+                        };
+                    }
+                }
+            }
+        }
+        ActivityState::Unknown
+    }
+
     /// 停止：进程名 + pid 文件兜底（同节点可多 vLLM 实例时按端口区分）。
     fn stop(&self, target: &SshTarget, workdir: &str) -> MnResult<()> {
         self.stop_on_port(target, workdir, 8000)

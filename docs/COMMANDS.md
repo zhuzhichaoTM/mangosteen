@@ -17,7 +17,7 @@
 | `./scripts/build-macos.sh` | macOS 双架构发布构建（macOS 宿主机） |
 | `./scripts/build-all.sh` | macOS + Windows 全平台发布构建（macOS + Docker） |
 
-**版本号**：`Cargo.toml` `[workspace.package] version = "0.2.2"`（对应 tag `v0.2.2`），需改版本时直接改该行，其余 crate 继承 `version.workspace = true`。
+**版本号**：`Cargo.toml` `[workspace.package] version = "0.2.5"`（对应 tag `v0.2.7`），需改版本时直接改该行，其余 crate 继承 `version.workspace = true`。
 
 **输出路径**：`target/release/mangosteen`（发布件）。
 
@@ -77,6 +77,7 @@ mangosteen deploy qwen2.5-0.5b --gpu-model 3080TI --max-price 1.0 --watch
 mangosteen deploy qwen2.5-0.5b --device dev-001 --template default   # 指定自定义节点
 mangosteen deploy qwen2.5-0.5b --context 16384 --watch   # 调整上下文
 mangosteen deploy qwen2.5-0.5b --gpu-model V100S --alias qwen-05b --watch   # API 别名
+mangosteen deploy qwen2.5-0.5b --gpu-model V100S --idle-timeout 10m --ttl 4h --watch  # 闲置止损覆写
 ```
 
 部署成功后通过 `http://127.0.0.1:<本地端口>/v1` 调用（端口由 `status` 显示）。
@@ -97,6 +98,9 @@ mangosteen deploy minimax-h3 --gpu-model RTX3090 --image compshareImage-1t1vuerl
 
 ```bash
 mangosteen status                    # 查看网关与部署状态（ready/active）
+mangosteen status --cost             # 查看自动关机倒计时、云端硬上限与已计费上界
+mangosteen hold dep-xxx --minutes 30 # 临时推迟自动关机 30 分钟（并同步延长云端定时关机）
+mangosteen hold dep-xxx --off        # 显式关闭该部署自动止损（不推荐，需手动 stop）
 mangosteen stop dep-xxx-qwen2.5-0.5b --yes   # 停止单个部署
 mangosteen stop --all --yes          # 停止全部活跃部署（停止计费，保留实例）
 
@@ -105,6 +109,14 @@ mangosteen cloud instances start compshare/uhost-xxxx   # 开机
 mangosteen cloud instances stop compshare/uhost-xxxx    # 关机
 mangosteen cloud instances destroy compshare/uhost-xxxx --yes   # 删除实例（彻底停止计费）
 ```
+
+#### 闲置算力自动止损（默认开启，策略实现在 `crates/core/src/monitor.rs`）
+
+- 默认约 **10 分钟**无真实业务请求即自动 `stop()`（停进程 → 关隧道 → 关实例，停止 GPU 计费），媒体类默认 30 分钟；
+- 云端定时关机硬上限默认 **4 小时**，有真实活跃时自动限频续期；即使本机网关退出/休眠，云端也会到期关机；
+- 评测与长任务可用 `--idle-timeout 30m --ttl 8h` 或 `mangosteen hold <部署ID> --minutes 30` 临时放宽；
+- 全局参数在 `config.toml` 的 `[cost_guard]` 段调整（全部字段有默认值，旧配置无需修改）；
+- `mangosteen status --cost` 可查看倒计时与按预算价估算的费用上界。
 
 ### 4.5 Web UI
 

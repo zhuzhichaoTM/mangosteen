@@ -546,6 +546,27 @@ pub trait ProviderDriver: Send + Sync {
         let _ = instance_id;
         Ok(None)
     }
+
+    /// 设置云端定时关机（绝对截止 Unix 秒），作为「忘记关机」的硬保险。
+    ///
+    /// 返回厂商实际生效的截止 Unix 秒。默认实现返回不支持错误；
+    /// 只有提供定时关机接口的厂商需要覆盖（如 compshare）。
+    ///
+    /// 实现约束：幂等（重复调用为覆盖而非叠加），且拒绝距当前过近的截止时间。
+    fn schedule_stop(&self, instance_id: &str, deadline_unix: i64) -> MnResult<i64> {
+        let _ = (instance_id, deadline_unix);
+        Err(MnError::Provider {
+            provider: self.name().to_string(),
+            code: "scheduled_stop_unsupported".to_string(),
+            message: "该服务商不支持云端定时关机，止损仅依赖本地监控".to_string(),
+        })
+    }
+
+    /// 取消云端定时关机。默认无操作（未设置过定时关机的厂商直接成功）。
+    fn cancel_scheduled_stop(&self, instance_id: &str) -> MnResult<()> {
+        let _ = instance_id;
+        Ok(())
+    }
 }
 
 /// 驱动注册表。配置驱动的动态加载点。

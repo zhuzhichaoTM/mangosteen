@@ -280,6 +280,7 @@ mod tests {
             remote_inference: None,
             remote_inferences: Default::default(),
             media: Default::default(),
+            cost_guard: Default::default(),
         }
     }
 

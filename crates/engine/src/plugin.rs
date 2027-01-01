@@ -208,6 +208,21 @@ pub trait EnginePlugin: std::fmt::Debug + Send + Sync {
         }
     }
 
+    /// 经本地隧道探测引擎是否有进行中的推理/生成任务（闲置止损辅助信号）。
+    ///
+    /// 覆盖用户「直连 `127.0.0.1:<本地端口>/v1`」绕过网关 HTTP 的观测盲区。
+    /// 默认返回 `Unknown`：未适配的引擎不会因「测不准」被自动回收，
+    /// 最终止损交由云端定时关机硬保险。各插件按自身队列/指标接口覆写。
+    fn probe_activity(
+        &self,
+        _host: &str,
+        _local_port: u16,
+        _api_key: Option<&str>,
+        _tls: bool,
+    ) -> mangosteen_core::monitor::ActivityState {
+        mangosteen_core::monitor::ActivityState::Unknown
+    }
+
     /// 启动前自检（可选）。
     ///
     /// 默认放行。典型用途：检查引擎是否已安装 / 守护进程是否在跑，

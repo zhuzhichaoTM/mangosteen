@@ -5,8 +5,49 @@
 
 use crate::http::server::*;
 use crate::openai::ErrorResponse;
+use mangosteen_core::monitor::{IdleMonitor, MonitorViewParams};
+use mangosteen_core::state::DeploymentRecord;
 
 impl GatewayServer {
+    /// 闲置止损展示视图（仅读台账与纯函数，不触发任何网络探测）。
+    pub(crate) fn monitor_view(&self, r: &DeploymentRecord) -> serde_json::Value {
+        let now = mangosteen_core::time::now_unix();
+        let idle_secs = self
+            .activity
+            .lock()
+            .ok()
+            .and_then(|a| a.idle_secs(&r.plan.id, now))
+            .or_else(|| {
+                r.monitor
+                    .as_ref()
+                    .and_then(|s| s.last_activity_at)
+                    .map(|at| (now - at).max(0) as u64)
+            })
+            .unwrap_or(0);
+        let view = IdleMonitor::view(MonitorViewParams {
+            cfg: &self.gateway.config().cost_guard,
+            state: r.monitor.as_ref(),
+            now,
+            idle_secs,
+            is_media: crate::idlewatch::is_media_record(r),
+            price_per_hour: r.plan.cloud.as_ref().and_then(|c| c.max_price_per_hour),
+        });
+        serde_json::json!({
+            "enabled": view.enabled,
+            "auto_stop_after_secs": view.auto_stop_after_secs,
+            "hard_ttl_secs": view.hard_ttl_secs,
+            "last_activity_at": view.last_activity_at,
+            "ready_at": view.ready_at,
+            "hard_stop_at": view.hard_stop_at,
+            "uptime_secs": view.uptime_secs,
+            "remaining_soft_secs": view.remaining_soft_secs,
+            "remaining_hard_secs": view.remaining_hard_secs,
+            "est_cost_so_far_yuan": view.est_cost_so_far_yuan,
+            "auto_stop_reason": view.auto_stop_reason,
+            "idle_hits": view.idle_hits,
+        })
+    }
+
     /// 部署预估：不创建任何资源，只回答「会发生什么、要花多少钱」。
     ///
     /// UI 的确认弹窗靠它拿数据。**这个接口绝不产生费用**——
@@ -180,6 +221,7 @@ impl GatewayServer {
                             // 最近更新时间：UI 用它判断哪个部署记录是「最新方案」
                             "updated_at": r.updated_at,
                             "fallback_trail": r.plan.fallback_trail,
+                            "monitor": self.monitor_view(&r),
                         })
                     })
                     .collect();
@@ -201,6 +243,7 @@ impl GatewayServer {
                     "error": r.error,
                     "fallback_trail": r.plan.fallback_trail,
                     "assessment": r.plan.assessment,
+                    "monitor": self.monitor_view(&r),
                 });
                 Response::json(200, &payload)
             }

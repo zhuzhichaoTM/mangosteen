@@ -58,6 +58,9 @@ const ALLOWED: &[&str] = &[
     "accept",
     // 云端系统镜像覆写（优先于模板 image_id，与配置文档四层优先级一致）
     "image",
+    // 闲置算力自动止损（单次部署覆写 core::monitor 策略）
+    "idle-timeout",
+    "ttl",
 ];
 
 /// 轮询间隔（秒）。
@@ -135,6 +138,16 @@ fn print_deploy_help() {
         "  {:<w$}  MiniMax-H3 部署后执行 7 工作流全量出片验收",
         "--accept",
         w = 22
+    );
+    println!(
+        "  {:<w$}  无业务多久后自动关闭（默认 10m，可 5m/15m/30m）",
+        "--idle-timeout <时长>",
+        w = 24
+    );
+    println!(
+        "  {:<w$}  云端定时关机绝对上限（默认 4h，活跃自动续期）",
+        "--ttl <时长>",
+        w = 24
     );
     println!();
     println!("{}", output::bold("示例"));
@@ -397,6 +410,7 @@ fn execute(args: Args) -> MnResult<i32> {
 
     // 部署已进入 provisioning 或 ready 状态，获取部署 ID
     let deploy_id = plan.id.clone();
+    apply_monitor_policy(&gw, &deploy_id, &args)?;
 
     if watch {
         // 周期性轮询查看进度
@@ -1130,6 +1144,79 @@ fn set_template_scalar(text: &str, key: &str, value: &str) -> String {
     }
 }
 
+/// 把 `--idle-timeout` / `--ttl` 写入台账监控态的单次覆写策略。
+///
+/// 策略判定仍只由 `core::monitor` 负责；这里仅持久化用户选择，
+/// 由 `idlewatch` 在下一轮同步云端定时关机。
+fn apply_monitor_policy(
+    gw: &mangosteen_gateway::Gateway,
+    deploy_id: &str,
+    args: &Args,
+) -> MnResult<()> {
+    let idle = match args.get("idle-timeout") {
+        Some(v) => Some(parse_duration_secs("--idle-timeout", v)?),
+        None => None,
+    };
+    let ttl = match args.get("ttl") {
+        Some(v) => Some(parse_duration_secs("--ttl", v)?),
+        None => None,
+    };
+    if idle.is_none() && ttl.is_none() {
+        return Ok(());
+    }
+    let cfg = &gw.config().cost_guard;
+    let idle_secs = idle.unwrap_or(cfg.auto_stop_after_secs);
+    let ttl_secs = ttl.unwrap_or(cfg.hard_ttl_secs);
+    let policy = mangosteen_core::monitor::AutoStopPolicy {
+        enabled: true,
+        auto_stop_after_secs: idle_secs,
+        hard_ttl_secs: ttl_secs,
+    };
+    let mut test_cfg = cfg.clone();
+    test_cfg.auto_stop_after_secs = idle_secs;
+    test_cfg.hard_ttl_secs = ttl_secs;
+    test_cfg.validate()?;
+    let mut record = gw
+        .state()
+        .get(deploy_id)?
+        .ok_or_else(|| MnError::bad_request(format!("部署 `{deploy_id}` 不存在")))?;
+    record
+        .monitor
+        .get_or_insert_with(mangosteen_core::monitor::MonitorState::default)
+        .policy_override = Some(policy);
+    gw.state().upsert(record)?;
+    output::print_info(&format!(
+        "闲置止损策略：无业务 {idle_secs}s 后回收，云端硬上限 {ttl_secs}s"
+    ));
+    Ok(())
+}
+
+/// 解析 `10m` / `4h` / `600s` / `600` 形式的时间。
+fn parse_duration_secs(flag: &str, raw: &str) -> MnResult<u64> {
+    let v = raw.trim().to_ascii_lowercase();
+    let (num, mul) = if let Some(n) = v.strip_suffix('h') {
+        (n, 3600u64)
+    } else if let Some(n) = v.strip_suffix('m') {
+        (n, 60u64)
+    } else if let Some(n) = v.strip_suffix('s') {
+        (n, 1u64)
+    } else {
+        (v.as_str(), 1u64)
+    };
+    let secs = num
+        .parse::<u64>()
+        .map_err(|_| {
+            MnError::bad_request(format!(
+                "{flag} 时间格式无效：`{raw}`（示例：10m / 4h / 600s）"
+            ))
+        })?
+        .saturating_mul(mul);
+    if secs == 0 {
+        return Err(MnError::bad_request(format!("{flag} 必须大于 0")));
+    }
+    Ok(secs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1271,5 +1358,15 @@ mod tests {
             crate::cli::parse_args(&["deploy".to_string(), "m".to_string(), "--nope".to_string()]);
         // --nope 是布尔开关形式，会被当成带值选项而缺值 → 解析期报错
         assert!(args.is_err() || execute(args.unwrap()).is_err());
+    }
+
+    #[test]
+    fn parse_duration_secs_supports_units() {
+        assert_eq!(parse_duration_secs("--idle-timeout", "10m").unwrap(), 600);
+        assert_eq!(parse_duration_secs("--ttl", "4h").unwrap(), 14_400);
+        assert_eq!(parse_duration_secs("--ttl", "600s").unwrap(), 600);
+        assert_eq!(parse_duration_secs("--ttl", "600").unwrap(), 600);
+        assert!(parse_duration_secs("--idle-timeout", "abc").is_err());
+        assert!(parse_duration_secs("--idle-timeout", "0").is_err());
     }
 }

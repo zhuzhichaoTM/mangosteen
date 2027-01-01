@@ -504,6 +504,8 @@ pub struct HttpGetLocalParams<'a> {
     pub token: &'a str,
     pub per_op: Duration,
     pub max_bytes: usize,
+    /// 本地隧道是否启用了自签 TLS（P1 TLS 部署为 true）。
+    pub tls: bool,
 }
 
 pub fn http_get_local(p: HttpGetLocalParams<'_>) -> Option<(u16, String)> {
@@ -514,6 +516,7 @@ pub fn http_get_local(p: HttpGetLocalParams<'_>) -> Option<(u16, String)> {
         token,
         per_op,
         max_bytes,
+        tls,
     } = p;
     use std::io::{Read, Write};
     use std::net::TcpStream;
@@ -524,6 +527,9 @@ pub fn http_get_local(p: HttpGetLocalParams<'_>) -> Option<(u16, String)> {
         return None;
     }
     let addr = format!("{host}:{port}");
+    if tls {
+        return http_get_local_tls(&p);
+    }
     let Ok(sock) = addr.parse() else {
         return None;
     };
@@ -559,6 +565,49 @@ pub fn http_get_local(p: HttpGetLocalParams<'_>) -> Option<(u16, String)> {
     let text = String::from_utf8_lossy(&buf);
     let (head, body) = text.split_once("\r\n\r\n")?;
     let status = head.split_whitespace().nth(1)?.parse().ok()?;
+    Some((status, body.to_string()))
+}
+
+/// 回环 HTTPS 探针（本地隧道自签证书）。
+///
+/// 复用平台层统一 curl 参数（禁重定向、绕代理、超时），`-k` 仅作用于
+/// 回环地址上的自签证书；调用前已由 `http_get_local` 校验 host 必须是 loopback。
+fn http_get_local_tls(p: &HttpGetLocalParams<'_>) -> Option<(u16, String)> {
+    use std::process::Command;
+
+    let timeout_secs = p.per_op.as_secs().max(1);
+    let mut cmd = Command::new("curl");
+    cmd.args(crate::curl::args(timeout_secs))
+        .arg("-k")
+        .arg("-w")
+        .arg("\n%{http_code}")
+        .arg("--max-filesize")
+        .arg(p.max_bytes.max(1).to_string());
+    if !p.token.trim().is_empty() {
+        cmd.arg("-H")
+            .arg(format!("Authorization: Bearer {}", p.token.trim()));
+    }
+    let scheme = if p.host == "::1" {
+        "https://[::1]"
+    } else {
+        "https://"
+    };
+    let url = if p.host == "::1" {
+        format!("{scheme}:{}{}", p.port, p.path)
+    } else {
+        format!("{scheme}{}:{}{}", p.host, p.port, p.path)
+    };
+    cmd.arg(url);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (body, status) = text.rsplit_once('\n')?;
+    let status = status.trim().parse().ok()?;
+    if body.len() > p.max_bytes {
+        return None;
+    }
     Some((status, body.to_string()))
 }
 
@@ -1270,6 +1319,7 @@ mod tests {
             token: "sk-test-123",
             per_op: Duration::from_secs(2),
             max_bytes: 4 * 1024 * 1024,
+            tls: false,
         });
         assert_eq!(got, Some((200, body.to_string())));
         drop(handle);
@@ -1298,6 +1348,7 @@ mod tests {
             token: "bad-key",
             per_op: Duration::from_secs(2),
             max_bytes: 4096,
+            tls: false,
         });
         assert_eq!(got.map(|(s, _)| s), Some(401));
         drop(handle);
@@ -1313,6 +1364,7 @@ mod tests {
             token: "k",
             per_op: Duration::from_millis(200),
             max_bytes: 4096,
+            tls: false,
         });
         assert!(got.is_none());
     }
@@ -1327,6 +1379,7 @@ mod tests {
             token: "k",
             per_op: Duration::from_millis(200),
             max_bytes: 4096,
+            tls: false,
         });
         assert!(got.is_none());
     }

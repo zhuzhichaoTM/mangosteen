@@ -85,6 +85,12 @@ pub struct GatewayServer {
     ///
     /// Arc 共享给所有工作线程。
     pub(crate) rate_limiter: std::sync::Arc<std::sync::Mutex<RateLimiter>>,
+    /// 闲置止损：真实业务请求活跃度寄存器（策略定义在 `core::monitor`）。
+    pub(crate) activity:
+        std::sync::Arc<std::sync::Mutex<mangosteen_core::monitor::ActivityRegistry>>,
+    /// 闲置止损：`model_id -> deployment_id` 索引，由 idlewatch 周期刷新。
+    pub(crate) model_index:
+        std::sync::Arc<std::sync::RwLock<std::collections::BTreeMap<String, String>>>,
 }
 
 /// P2 推理速率限制器（2026-11-21）。
@@ -210,6 +216,7 @@ impl GatewayServer {
                 .expect("spawn restore thread");
         }
         let backend_snapshot = Arc::new(RwLock::new(std::collections::BTreeMap::new()));
+        let model_index = Arc::new(RwLock::new(std::collections::BTreeMap::new()));
         // 只读台账，把**全部**已就绪模型一次性做成业务转发快照。
         //
         // 绝不能调用 `active_backend()`：它只返回一个模型，而且会触发
@@ -232,6 +239,9 @@ impl GatewayServer {
                             record.plan.model.quant,
                             record.plan.model.alias.as_deref(),
                         );
+                        if let Ok(mut idx) = model_index.write() {
+                            idx.insert(model_id.clone(), record.plan.id.clone());
+                        }
                         snapshot.insert(
                             model_id.clone(),
                             BackendTarget {
@@ -298,6 +308,10 @@ impl GatewayServer {
             runtime_probe: None,
             upstream_guard: std::sync::Arc::new(std::sync::Mutex::new(UpstreamGuard::new())),
             rate_limiter: std::sync::Arc::new(std::sync::Mutex::new(RateLimiter::new())),
+            activity: std::sync::Arc::new(std::sync::Mutex::new(
+                mangosteen_core::monitor::ActivityRegistry::new(),
+            )),
+            model_index,
             sessions: mangosteen_session::SessionStore::new(
                 mangosteen_platform::paths::sessions_file(
                     &mangosteen_platform::paths::real_env as &dyn Fn(&str) -> Option<String>,
@@ -359,6 +373,11 @@ impl GatewayServer {
         // 不放在构造函数里是为了与「测试不启用网络探测」的约定一致——
         // e2e 测试走的是 without_runtime_probe 路径，不会意外触发回收。
         crate::deploywatch::spawn_deploy_watchdog(Arc::clone(&self.gateway));
+        crate::idlewatch::IdleWatch::spawn(
+            Arc::clone(&self.gateway),
+            Arc::clone(&self.activity),
+            Arc::clone(&self.model_index),
+        );
         self.runtime_probe = Some(probe);
         self
     }
@@ -462,6 +481,9 @@ impl GatewayServer {
             return Ok(());
         }
 
+        // 闲置止损：仅真实业务请求打点（管理接口与探活不续命）。
+        let activity_id = self.note_business_activity(&req);
+
         // ---- 流式推理请求：必须走直通路径 ----
         //
         // 不能先 `route()` 再 `write_all`：`Response.body` 是 `Vec<u8>`，
@@ -472,10 +494,17 @@ impl GatewayServer {
         // 「点发送 → 卡 10 秒 → 突然整段出现」；这 10 秒里点「停止」
         // 也没用，因为网关还阻塞在读上游。
         if is_stream_request(&req) {
-            return self.relay_stream(stream, &req);
+            let result = self.relay_stream(stream, &req);
+            if let Some(id) = activity_id.as_deref() {
+                self.end_activity(id);
+            }
+            return result;
         }
 
         let resp = self.route(&req);
+        if let Some(id) = activity_id.as_deref() {
+            self.end_activity(id);
+        }
         audit_log(&peer, &req, resp.status);
         let mut s = stream;
         s.write_all(&resp.to_bytes())
@@ -485,6 +514,42 @@ impl GatewayServer {
         // 这是刻意的简化：无需维护每连接的 keep-alive 状态机，
         // 配合固定 worker 池足以支撑单机个人场景。
         Ok(())
+    }
+
+    /// 记录一次真实业务请求，返回其归属的 deployment_id（供请求结束后减 inflight）。
+    ///
+    /// 白名单只含 `/v1/*` 业务接口；`/v1/models`、`/health`、`/api/*`
+    /// 均为 UI / 监控轮询，绝不能给闲置节点续命。
+    fn note_business_activity(&self, req: &ParsedRequest) -> Option<String> {
+        let path = req.path.as_str();
+        if !path.starts_with("/v1/") || path == "/v1/models" {
+            return None;
+        }
+        let index = self.model_index.read().ok()?;
+        if index.is_empty() {
+            return None;
+        }
+        let candidate = crate::idlewatch::model_hint(&req.body).or_else(|| {
+            // 请求体未指定模型（如部分音频接口 / 媒体任务轮询）：
+            // 仅当快照中只有一个后端时才能无歧义归属。
+            let snap = self.backend_snapshot.read().ok()?;
+            (snap.len() == 1)
+                .then(|| snap.keys().next().cloned())
+                .flatten()
+        })?;
+        let id = index.get(&candidate)?.clone();
+        if let Ok(mut activity) = self.activity.lock() {
+            activity.begin(&id, mangosteen_core::time::now_unix());
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    fn end_activity(&self, deployment_id: &str) {
+        if let Ok(mut activity) = self.activity.lock() {
+            activity.end(deployment_id);
+        }
     }
 
     /// 校验 API Key。

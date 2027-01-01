@@ -17,6 +17,7 @@ pub mod connect;
 pub mod deploy;
 pub mod device;
 pub mod doctor;
+pub mod hold;
 pub mod models;
 pub mod status;
 pub mod stop;

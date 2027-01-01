@@ -75,7 +75,9 @@ impl GatewayServer {
         let gw = self.gateway.as_ref();
         match gw.status() {
             Ok(s) => {
-                let mut active: Vec<serde_json::Value> = s.active.iter().map(|a| serde_json::json!({
+                let mut active: Vec<serde_json::Value> = s.active.iter().map(|a| {
+                    let record = gw.get_deployment(&a.id).ok().flatten();
+                    let mut item = serde_json::json!({
                     "id": a.id,
                     "model": a.model,
                     "origin": a.origin.label(),
@@ -97,7 +99,12 @@ impl GatewayServer {
                     "status": a.status.as_str(),
                     "port": a.port,
                     "ready": a.ready,
-                })).collect();
+                    });
+                    if let Some(r) = record.as_ref() {
+                        item["monitor"] = self.monitor_view(r);
+                    }
+                    item
+                }).collect();
                 let mut remotes = gw.config().remote_inferences.clone();
                 if let Some(remote) = gw.config().remote_inference.clone() {
                     remotes.push(remote);

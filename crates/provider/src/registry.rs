@@ -334,6 +334,7 @@ mod tests {
             remote_inference: None,
             remote_inferences: Vec::new(),
             media: Default::default(),
+            cost_guard: Default::default(),
         }
     }
 

@@ -48,6 +48,7 @@ pub mod audio_service;
 pub mod comfyui;
 pub mod comfyui_bundle;
 pub mod llama_cpp;
+pub mod llama_cpp_plugin;
 pub mod node;
 pub mod plugin;
 pub mod remote;
