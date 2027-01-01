@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Mangosteen 一键安装脚本 —— macOS / Linux / Git Bash / WSL
 #
-# 用法（推荐：jsDelivr CDN 锁定 tag，返回原始脚本、无代理改写与缓存滞后）：
-#   curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@v0.2.7/install.sh | bash
-# 备用（实时跟随 main，实测不改写脚本文本）：
+# 用法（固定命令，默认安装最新 Release，后续发版无需更换下载指令）：
+#   curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@main/install.sh | bash
+# 备用（实时跟随 main，无 CDN 缓存滞后，实测不改写脚本文本）：
 #   curl -fsSL https://ghproxy.net/https://raw.githubusercontent.com/zhuzhichaoTM/mangosteen/main/install.sh | bash
 # 注意：不要用 gh.catmak.name 获取 install.sh 本体，它会改写脚本文本中的 GitHub URL
 #       （注入 https://127.0.0.1:12080/https://）并缓存旧版；该域名仅用于下载 Release 压缩包。
 #
 # 可选环境变量：
-#   MANGOSTEEN_VERSION=v0.2.7      指定 Release 版本（默认 latest）
+#   MANGOSTEEN_VERSION=v0.2.7      锁定指定 Release 版本（默认 latest，即始终下载最新）
 #   MANGOSTEEN_INSTALL_DIR=/path   指定安装目录（默认 $HOME/.local/bin）
 #   MANGOSTEEN_NO_INIT=1           跳过 config init
 #   MANGOSTEEN_NO_UI=1             跳过安装后自动重启刷新 UI 网关
@@ -22,7 +22,6 @@
 set -euo pipefail
 
 REPO="zhuzhichaoTM/mangosteen"
-FALLBACK_TAG="v0.2.7"
 
 # 某些 GitHub 文本代理会改写脚本中的 URL（例如注入 https://127.0.0.1:<port>/https://），
 # 清洗后恢复标准 GitHub 地址，保证脚本即使经这类代理获取也能正常下载。
@@ -84,20 +83,33 @@ detect_platform() {
 }
 
 # ---------- 2. 解析 Release 版本 ----------
+# 单一真相源：始终向 GitHub 查询最新 Release，不内置任何硬编码版本号，
+# 这样发版时无需修改安装脚本或用户的安装指令。
 resolve_tag() {
   if [ "$VERSION" != "latest" ]; then
     TAG="$VERSION"
     case "$TAG" in v*) ;; *) TAG="v${TAG}" ;; esac
     return 0
   fi
-  local api_json
+  local api_json url_effective redirect_tag candidate
   api_json=$(curl -fsSL --connect-timeout 15 --retry 2 \
     "${API_BASE}/repos/${REPO}/releases/latest" 2>/dev/null || true)
   TAG=$(printf '%s' "$api_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1 || true)
-  if [ -z "$TAG" ]; then
-    warn "无法从 GitHub API 获取最新版本（可能限流或网络受限），使用内置版本 ${FALLBACK_TAG}"
-    TAG="$FALLBACK_TAG"
-  fi
+  [ -n "$TAG" ] && return 0
+
+  # API 限流/不可达时，用 releases/latest 的 302 重定向兜底（镜像同步支持该跳转）
+  for candidate in \
+    "https://github.com/${REPO}/releases/latest" \
+    "https://ghproxy.net/https://github.com/${REPO}/releases/latest"; do
+    candidate=$(sanitize_url "$candidate")
+    url_effective=$(curl -sSIL -o /dev/null -w '%{url_effective}' --connect-timeout 10 --max-time 20 "$candidate" 2>/dev/null || true)
+    redirect_tag=$(printf '%s' "$url_effective" | sed -n 's#.*/releases/tag/\([^/?#]*\).*#\1#p')
+    if [ -n "$redirect_tag" ]; then
+      TAG="$redirect_tag"
+      return 0
+    fi
+  done
+  fail "无法解析最新 Release 版本（网络受限或限流），请稍后重试，或显式指定 MANGOSTEEN_VERSION=<tag>"
 }
 
 # ---------- 3. 下载并校验 ----------

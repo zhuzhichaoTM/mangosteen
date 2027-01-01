@@ -2,8 +2,9 @@
 
 ## v0.2.5（2027-01-01）—— 闲置算力自动止损与真实云端 E2E 验收
 
-**基线提交**：`main` 代码更新后重新编译发布；`Cargo.toml` workspace 版本升至 `0.2.5`，发布标签 `v0.2.7`，`install.sh` 与 README 安装基线同步。
+**基线提交**：`main` 代码更新后重新编译发布；`Cargo.toml` workspace 版本升至 `0.2.5`，发布标签 `v0.2.7`。
 
+- **安装命令恒定、默认最新**：`install.sh` 移除硬编码 `FALLBACK_TAG`，改用 GitHub API + `releases/latest` 重定向动态解析最新 Release；README / COMMANDS 统一固定 `@main` 安装命令，后续发版不再更换下载指令（需要锁定旧版时用 `MANGOSTEEN_VERSION=<tag>`）。
 - **闲置算力自动止损**（策略唯一真相源 `crates/core/src/monitor.rs`）：默认 10min 无真实业务请求自动复用 `Orchestrator::stop()` 停进程、关隧道、关云实例；3×60s 迟滞 + 360s 网关活跃宽限 + 4h 云端定时关机硬保险（活跃限频续期）；媒体类默认 30min。
 - **三态信号采集**（`crates/gateway/src/idlewatch.rs`）：网关 `/v1/*` 活跃度与 inflight、引擎插件活跃度探针（llama.cpp `/slots`、vLLM `/metrics`、ComfyUI `/queue`，兼容自签 TLS）、`gpu_activity_snapshot()` 以 GPU 利用率判忙；`MANGOSTEEN_DEBUG_IDLE_WATCH` 可选诊断日志。
 - **CLI / API**：新增 `deploy --idle-timeout / --ttl`、`status --cost`、`hold <部署ID> --minutes N / --off`；`/api/deployments`、`/api/status` 透传 `monitor` 视图；`docs/IDLE-COST-GUARD-DESIGN.md` 与 `docs/COMMANDS.md` 同步。

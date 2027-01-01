@@ -37,14 +37,20 @@
 
 ## 三、更新版本与发布
 
-1. 改 `Cargo.toml` 的 `version = "0.2.2"` 为新版本，同步刷新 `install.sh` 安装链接与 `FALLBACK_TAG`、`README.md`、`docs/CHANGELOG.md`；
+**用户安装命令恒定不变**（默认下载最新 Release，发版无需更换指令，也不要在 `install.sh` 中内置回退版本号）：
+
+```bash
+curl -fsSL https://fastly.jsdelivr.net/gh/zhuzhichaoTM/mangosteen@main/install.sh | bash
+```
+
+1. 改 `Cargo.toml` 的 `version = "0.2.5"` 为新版本，并更新 `docs/CHANGELOG.md`；**不要修改 `install.sh` 的版本号或 README 安装命令**（脚本通过 GitHub API / `releases/latest` 重定向动态解析最新 tag）；
 2. `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings`；
 3. `cargo test --workspace` 与 `cargo test -p mangosteen-cli --test layering -- --nocapture` 全绿；
 4. 本地 `./scripts/build-release.sh --all-native` 生成 macOS 双架构包，或用 `cargo build --release -p mangosteen-cli` 产物 `target/release/mangosteen`；
 5. 打 tag 并推送触发 `.github/workflows/release.yml` 全量构建五平台并发布 GitHub Release（每包附 `.sha256`）：
 
 ```bash
-git tag -a v0.2.2 -m "Mangosteen v0.2.2"
+git tag -a v0.2.8 -m "Mangosteen v0.2.8"
 git push origin main --follow-tags
 ```
 
